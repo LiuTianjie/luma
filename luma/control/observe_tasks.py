@@ -58,8 +58,11 @@ def task_query(params: dict) -> dict:
         raise LumaError("invalid outcome")
     query["until"] = min(_number(params, "until", int(time.time()), 1, 2**40), int(time.time()))
     query["since"] = _number(params, "since", query["until"]-query["hours"]*3600, 1, 2**40)
-    if not 0 < query["until"]-query["since"] <= 72*3600:
+    window_seconds = query["until"] - query["since"]
+    if not 0 < window_seconds <= 72 * 3600:
         raise LumaError("time range must be between 1 second and 72 hours")
+    # The SDK needs whole hours. ScopedClient still enforces the exact bounds.
+    query["hours"] = (window_seconds + 3599) // 3600
     query["min_duration_ms"] = _number(params, "min_duration_ms", 0, 0, 259200000)
     query["trace_id"] = str(params.get("trace_id", "")).lower()
     if query["trace_id"] and not re.fullmatch(r"[0-9a-f]{32}", query["trace_id"]):

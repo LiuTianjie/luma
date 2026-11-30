@@ -66,6 +66,22 @@ class TaskHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(slots.locked())
 
     @unittest.skipUnless(ObserveClient, "Control query extra requires Python 3.10+")
+    async def test_event_read_includes_failures_near_start_of_explicit_window(self):
+        since = 1_700_000_000
+        until = since + 6 * 3600 + 30
+        failure_time = since + 60
+
+        async def read(_client, _kind, _path, params):
+            if params["start"] <= failure_time <= params["end"]:
+                return json.dumps({"event": "task.failure", "timestamp": failure_time}).encode()
+            return b""
+
+        query = observe_tasks.task_query({"app": "orders", "since": since, "until": until, "outcome": "problem"})
+        with patch.object(ObserveClient, "request", new=read):
+            result = await observe_tasks._read("events", query)
+        self.assertEqual([event["event"] for event in result["items"]], ["task_failure"])
+
+    @unittest.skipUnless(ObserveClient, "Control query extra requires Python 3.10+")
     async def test_trace_detail_uses_sdk_to_exclude_other_applications(self):
         trace_id = "a" * 32
         def batch(app, span_id):
