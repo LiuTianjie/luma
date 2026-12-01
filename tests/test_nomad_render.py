@@ -617,7 +617,8 @@ port: 3000
         self.assertIn("--entrypoints.tcp-3306.address=:3306", args)
         self.assertTrue(any("acme.email=ops@example.com" in a for a in args))
         self.assertTrue(any("providers.nomad=true" in a for a in args))
-        self.assertIn("--providers.nomad.watch=true", args)
+        self.assertIn("--providers.nomad.watch=false", args)
+        self.assertIn("--providers.nomad.refreshinterval=5s", args)
         self.assertIn("--accesslog=true", args)
         self.assertIn("--accesslog.format=json", args)
         self.assertIn(

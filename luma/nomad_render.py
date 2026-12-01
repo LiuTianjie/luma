@@ -76,6 +76,13 @@ TRAEFIK_WEBSECURE_READ_TIMEOUT = "6h"
 # the ingress node and scrapes/receives over 127.0.0.1.
 TRAEFIK_METRICS_ADDRESS = "127.0.0.1:8082"
 TRAEFIK_OTLP_HTTP_ENDPOINT = "http://127.0.0.1:4318"
+# Poll on a fixed cadence. A broken Nomad event stream can cause Traefik to
+# reload the catalog repeatedly and the resulting RPCs can wake Nomad
+# heartbeats early on client nodes.
+_TRAEFIK_NOMAD_POLL_ARGS = (
+    "--providers.nomad.watch=false",
+    "--providers.nomad.refreshinterval=5s",
+)
 
 EDGE_EXPOSURES = {"cn-edge", "external-edge", "node-edge"}
 # Nomad service tag that hands a router to the Traefik running on that node.
@@ -127,7 +134,7 @@ def render_traefik_job(
         "--providers.nomad=true",
         f"--providers.nomad.endpoint.address={nomad_addr}",
         "--providers.nomad.exposedByDefault=false",
-        "--providers.nomad.watch=true",
+        *_TRAEFIK_NOMAD_POLL_ARGS,
         "--accesslog=true",
         "--accesslog.format=json",
         # Behind Alibaba Cloud ESA the TCP peer is an ESA node; keep the real
@@ -320,7 +327,7 @@ def render_node_traefik_job(
         "--providers.nomad=true",
         f"--providers.nomad.endpoint.address={nomad_addr}",
         "--providers.nomad.exposedByDefault=false",
-        "--providers.nomad.watch=true",
+        *_TRAEFIK_NOMAD_POLL_ARGS,
         f"--providers.nomad.prefix={NODE_EDGE_TAG_PREFIX}",
         f"--providers.nomad.constraints=Tag(`{NODE_EDGE_TAG}={node}`)",
         "--accesslog=true",

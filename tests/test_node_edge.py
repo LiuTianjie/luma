@@ -150,6 +150,8 @@ class NodeEdgeRenderTests(unittest.TestCase):
         task = job["TaskGroups"][0]["Tasks"][0]
         self.assertIn("--providers.nomad.constraints=Tag(`luma.edge=tx-sh-1`)", task["Config"]["args"])
         self.assertIn("--providers.nomad.prefix=lumaedge", task["Config"]["args"])
+        self.assertIn("--providers.nomad.watch=false", task["Config"]["args"])
+        self.assertIn("--providers.nomad.refreshinterval=5s", task["Config"]["args"])
         self.assertIn("--certificatesresolvers.letsencrypt-http.acme.httpchallenge.entrypoint=web", task["Config"]["args"])
         self.assertIn("--certificatesresolvers.letsencrypt-http.acme.storage=/letsencrypt/acme.json", task["Config"]["args"])
         self.assertEqual(task["Config"]["mount"], [{"type": "volume", "target": "/letsencrypt", "source": "traefik-node-tx-sh-1_letsencrypt"}])
