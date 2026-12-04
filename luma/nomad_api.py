@@ -131,9 +131,12 @@ def deploy_to_nomad(
     therefore never make a new rollout look healthy.
 
     Nomad may return either an empty EvalID or a no-op evaluation with
-    JobModifyIndex 0 for an unchanged registration.  Both paths still verify
-    the returned JobModifyIndex on the job itself and the allocations for its
-    exact current JobVersion before returning success.
+    JobModifyIndex 0 for an unchanged registration.  Nomad 2.1.x also returns
+    existingJob.ModifyIndex as JobRegisterResponse.JobModifyIndex on an
+    unchanged registration, which can be higher than Job.JobModifyIndex after
+    status/stability updates.  Both paths still verify the live job's exact
+    JobModifyIndex, spec identity, and allocations for its exact current
+    JobVersion before returning success.
     """
     client = NomadApi(nomad_addr(config, state), token=_token(state))
     try:
@@ -170,10 +173,18 @@ def deploy_to_nomad(
             "rollout cannot be correlated safely"
         )
 
+    effective_modify_index = target_modify_index
+    noop_registration = not bool(eval_id)
+
     def check_cancel() -> None:
         if cancel_requested and cancel_requested():
             try:
-                detail = _cancel_rollout(client, job_id=job_id, target_modify_index=target_modify_index, noop=not bool(eval_id))
+                detail = _cancel_rollout(
+                    client,
+                    job_id=job_id,
+                    target_modify_index=effective_modify_index,
+                    noop=noop_registration,
+                )
             except LumaError as exc:
                 raise NomadCancellationError(f"Could not confirm Nomad cancellation for {slug}: {exc}") from exc
             raise NomadRolloutError(f"Nomad rollout canceled for {slug}: {detail}")
@@ -186,23 +197,33 @@ def deploy_to_nomad(
             job_id=job_id,
             slug=slug,
             eval_id=eval_id,
-            target_modify_index=target_modify_index,
+            target_modify_index=effective_modify_index,
             deadline=deadline,
             timeout_seconds=timeout_seconds,
             check_cancel=check_cancel,
         )
         deployment_id = str(evaluation.get("DeploymentID") or "").strip()
 
+    eval_modify_index = (
+        _positive_index(evaluation.get("JobModifyIndex"))
+        if isinstance(evaluation, dict)
+        else None
+    )
     target_job = _read_target_job(
         client,
         job_id=job_id,
         slug=slug,
-        target_modify_index=target_modify_index,
+        target_modify_index=effective_modify_index,
+        submitted_job=job if eval_modify_index is None else None,
     )
+    resolved_modify_index = _positive_index(target_job.get("JobModifyIndex"))
+    if resolved_modify_index is not None and resolved_modify_index != effective_modify_index:
+        effective_modify_index = resolved_modify_index
+        noop_registration = True
     target_version = _nonnegative_int(target_job.get("Version"))
     if target_version is None:
         raise LumaError(
-            f"Nomad job {slug} is missing Version for JobModifyIndex {target_modify_index}"
+            f"Nomad job {slug} is missing Version for JobModifyIndex {effective_modify_index}"
         )
     expected_groups = _desired_group_counts_from_job(target_job, slug=slug)
 
@@ -213,20 +234,21 @@ def deploy_to_nomad(
             job_id=job_id,
             slug=slug,
             deployment_id=deployment_id,
-            target_modify_index=target_modify_index,
+            target_modify_index=effective_modify_index,
             target_version=target_version,
             deadline=deadline,
             timeout_seconds=timeout_seconds,
             check_cancel=check_cancel,
         )
     else:
-        # Empty EvalID is Nomad's normal no-op response.  A matching deployment
-        # may nevertheless still be converging from an earlier identical
-        # registration, so monitor it rather than trusting old allocations.
+        # Empty EvalID or an unchanged no-op registration did not create a new
+        # deployment, but a matching deployment may still be converging from an
+        # earlier identical registration; monitor it rather than trusting old
+        # allocations.
         matching = _target_deployment(
             client,
             job_id=job_id,
-            target_modify_index=target_modify_index,
+            target_modify_index=effective_modify_index,
             target_version=target_version,
         )
         if matching is not None:
@@ -243,7 +265,7 @@ def deploy_to_nomad(
                     job_id=job_id,
                     slug=slug,
                     deployment_id=deployment_id,
-                    target_modify_index=target_modify_index,
+                    target_modify_index=effective_modify_index,
                     target_version=target_version,
                     deadline=deadline,
                     timeout_seconds=timeout_seconds,
@@ -275,7 +297,7 @@ def deploy_to_nomad(
         client,
         job_id=job_id,
         slug=slug,
-        target_modify_index=target_modify_index,
+        target_modify_index=effective_modify_index,
         target_version=target_version,
         expected_groups=expected_groups,
         deadline=deadline,
@@ -288,12 +310,13 @@ def deploy_to_nomad(
         from .nomad_secrets import prune_job_variables
         prune_job_variables(client, target_job)
 
-    if not eval_id:
-        suffix = f", deployment {deployment_id}" if deployment_id else ""
-        return (
-            f"Nomad job {slug} already healthy "
-            f"(no-op, v{target_version}, {healthy_allocations} allocations{suffix})"
-        )
+    if noop_registration:
+        parts = [f"no-op, v{target_version}", f"{healthy_allocations} allocations"]
+        if eval_id:
+            parts.append(f"eval {eval_id}")
+        if deployment_id:
+            parts.append(f"deployment {deployment_id}")
+        return f"Nomad job {slug} already healthy ({', '.join(parts)})"
     suffix = f", deployment {deployment_id}" if deployment_id else ""
     return (
         f"Nomad job {slug} rollout healthy "
@@ -627,12 +650,91 @@ def _rollout_terminal_error(
     )
 
 
+def _normalized_task_spec(task: Mapping[str, Any]) -> Dict[str, Any]:
+    config = task.get("Config") if isinstance(task.get("Config"), Mapping) else {}
+    env = task.get("Env") if isinstance(task.get("Env"), Mapping) else {}
+    meta = task.get("Meta") if isinstance(task.get("Meta"), Mapping) else {}
+    return {
+        "driver": str(task.get("Driver") or ""),
+        "config": {
+            key: config.get(key) or None
+            for key in ("image", "command", "args", "entrypoint", "work_dir")
+        },
+        "env": {str(k): str(v) for k, v in env.items()},
+        "meta": {str(k): str(v) for k, v in meta.items()},
+    }
+
+
+def _live_job_matches_submitted_spec(
+    live_job: Mapping[str, Any],
+    submitted_job: Mapping[str, Any],
+) -> bool:
+    if bool(live_job.get("Stop")) != bool(submitted_job.get("Stop")):
+        return False
+    submitted_meta = submitted_job.get("Meta") if isinstance(submitted_job.get("Meta"), Mapping) else {}
+    live_meta = live_job.get("Meta") if isinstance(live_job.get("Meta"), Mapping) else {}
+    if {str(k): str(v) for k, v in submitted_meta.items()} != {str(k): str(v) for k, v in live_meta.items()}:
+        return False
+    submitted_groups = submitted_job.get("TaskGroups")
+    live_groups = live_job.get("TaskGroups")
+    if not isinstance(submitted_groups, list) or not isinstance(live_groups, list):
+        return False
+
+    def group_map(groups: List[Any]) -> Dict[str, Dict[str, Any]] | None:
+        result: Dict[str, Dict[str, Any]] = {}
+        for group in groups:
+            if not isinstance(group, Mapping):
+                return None
+            name = str(group.get("Name") or "").strip()
+            raw_count = group.get("Count")
+            count = _nonnegative_int(1 if raw_count is None else raw_count)
+            if not name or count is None or name in result:
+                return None
+            tasks: Dict[str, Dict[str, Any]] = {}
+            for task in group.get("Tasks") or []:
+                if not isinstance(task, Mapping):
+                    return None
+                task_name = str(task.get("Name") or "").strip()
+                if not task_name or task_name in tasks:
+                    return None
+                tasks[task_name] = _normalized_task_spec(task)
+            result[name] = {"count": count, "tasks": tasks}
+        return result
+
+    submitted_map = group_map(submitted_groups)
+    live_map = group_map(live_groups)
+    return bool(submitted_map) and submitted_map == live_map
+
+
+def _is_unchanged_registration_job(
+    live_job: Mapping[str, Any],
+    *,
+    submitted_job: Mapping[str, Any],
+    target_modify_index: int,
+) -> bool:
+    # Nomad 2.1.x returns existingJob.ModifyIndex as JobRegisterResponse.JobModifyIndex
+    # when !specChanged.  ModifyIndex advances on status/stability updates while
+    # Job.JobModifyIndex stays at the last spec change, so GET /v1/job/{id} reports
+    # JobModifyIndex < target_modify_index <= ModifyIndex.  A real spec change at
+    # target_modify_index would have JobModifyIndex >= target_modify_index for every
+    # snapshot with ModifyIndex >= target_modify_index, and a superseded rollout has
+    # JobModifyIndex > target_modify_index.
+    actual_index = _positive_index(live_job.get("JobModifyIndex"))
+    modify_index = _positive_index(live_job.get("ModifyIndex"))
+    if actual_index is None or modify_index is None:
+        return False
+    if not (actual_index < target_modify_index <= modify_index):
+        return False
+    return _live_job_matches_submitted_spec(live_job, submitted_job)
+
+
 def _read_target_job(
     client: "NomadApi",
     *,
     job_id: str,
     slug: str,
     target_modify_index: int,
+    submitted_job: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     job = client.request("GET", f"/v1/job/{_q(job_id)}")
     if not isinstance(job, dict):
@@ -645,6 +747,15 @@ def _read_target_job(
         )
     actual_index = _positive_index(job.get("JobModifyIndex"))
     if actual_index != target_modify_index:
+        if (
+            submitted_job is not None
+            and _is_unchanged_registration_job(
+                job,
+                submitted_job=submitted_job,
+                target_modify_index=target_modify_index,
+            )
+        ):
+            return job
         rendered = str(actual_index) if actual_index is not None else "missing"
         raise LumaError(
             f"Nomad rollout superseded for {slug}: current JobModifyIndex {rendered}, "

@@ -315,6 +315,274 @@ class NomadApiTests(unittest.TestCase):
                 self.assertIn("v2", msg)
                 self.assertIn("eval eval-noop", msg)
 
+    def test_deploy_unchanged_registration_accepts_nomad_2_1_modify_index_response(self):
+        submitted_job = {
+            "ID": "app",
+            "Name": "app",
+            "Meta": {"luma.managed": "true"},
+            "TaskGroups": [
+                {
+                    "Name": "app",
+                    "Count": 1,
+                    "Tasks": [
+                        {
+                            "Name": "app",
+                            "Driver": "docker",
+                            "Config": {"image": "registry.internal/app@sha256:abc"},
+                            "Env": {"MODE": "worker"},
+                        }
+                    ],
+                }
+            ],
+        }
+        live_job = {
+            **submitted_job,
+            "Version": 113,
+            "JobModifyIndex": 473008,
+            "ModifyIndex": 473017,
+            "Stop": False,
+            "Status": "running",
+        }
+        fake = _FakeApi(
+            {
+                "POST /v1/jobs": {"EvalID": "eval-noop", "JobModifyIndex": 473017},
+                "GET /v1/evaluation/eval-noop": {
+                    "ID": "eval-noop",
+                    "JobID": "app",
+                    "JobModifyIndex": 0,
+                    "Status": "complete",
+                },
+                "GET /v1/job/app": live_job,
+                "GET /v1/job/app/deployments": [
+                    _deployment(version=113, modify_index=473008)
+                ],
+                "GET /v1/job/app/allocations": [
+                    _allocation(alloc_id="alloc-v113", version=113)
+                ],
+            }
+        )
+        with mock.patch.object(nomad_api, "NomadApi", return_value=fake):
+            msg = nomad_api.deploy_to_nomad(
+                cfg(),
+                json.dumps({"Job": submitted_job}),
+                {},
+                slug="app",
+            )
+        self.assertIn("already healthy", msg)
+        self.assertIn("no-op", msg)
+        self.assertIn("v113", msg)
+        self.assertIn("eval eval-noop", msg)
+
+    def test_deploy_unchanged_registration_waits_for_matching_inflight_deployment(self):
+        submitted_job = {
+            "ID": "app",
+            "Name": "app",
+            "TaskGroups": [
+                {
+                    "Name": "app",
+                    "Count": 1,
+                    "Tasks": [
+                        {
+                            "Name": "app",
+                            "Driver": "docker",
+                            "Config": {"image": "registry.internal/app@sha256:abc"},
+                        }
+                    ],
+                }
+            ],
+        }
+        live_job = {
+            **submitted_job,
+            "Version": 113,
+            "JobModifyIndex": 473008,
+            "ModifyIndex": 473017,
+        }
+        fake = _FakeApi(
+            {
+                "POST /v1/jobs": {"EvalID": "eval-noop", "JobModifyIndex": 473017},
+                "GET /v1/evaluation/eval-noop": {
+                    "ID": "eval-noop",
+                    "JobID": "app",
+                    "JobModifyIndex": 0,
+                    "Status": "complete",
+                },
+                "GET /v1/job/app": live_job,
+                "GET /v1/job/app/deployments": [
+                    _deployment(status="running", version=113, modify_index=473008)
+                ],
+                "GET /v1/deployment/deployment-123": _sequence(
+                    _deployment(status="successful", version=113, modify_index=473008),
+                ),
+                "GET /v1/job/app/allocations": [
+                    _allocation(alloc_id="alloc-v113", version=113)
+                ],
+            }
+        )
+        with mock.patch.object(nomad_api, "NomadApi", return_value=fake), mock.patch.object(
+            nomad_api.time, "sleep", return_value=None
+        ):
+            msg = nomad_api.deploy_to_nomad(
+                cfg(),
+                json.dumps({"Job": submitted_job}),
+                {},
+                slug="app",
+            )
+        self.assertIn("already healthy", msg)
+        self.assertIn("deployment deployment-123", msg)
+
+    def test_deploy_unchanged_registration_still_rejects_subsequent_supersede(self):
+        submitted_job = {
+            "ID": "app",
+            "Name": "app",
+            "TaskGroups": [
+                {
+                    "Name": "app",
+                    "Count": 1,
+                    "Tasks": [
+                        {
+                            "Name": "app",
+                            "Driver": "docker",
+                            "Config": {"image": "registry.internal/app@sha256:abc"},
+                        }
+                    ],
+                }
+            ],
+        }
+        live_job = {
+            **submitted_job,
+            "Version": 113,
+            "JobModifyIndex": 473008,
+            "ModifyIndex": 473017,
+        }
+        newer_job = {
+            **submitted_job,
+            "Version": 114,
+            "JobModifyIndex": 473099,
+            "ModifyIndex": 473099,
+        }
+        fake = _FakeApi(
+            {
+                "POST /v1/jobs": {"EvalID": "eval-noop", "JobModifyIndex": 473017},
+                "GET /v1/evaluation/eval-noop": {
+                    "ID": "eval-noop",
+                    "JobID": "app",
+                    "JobModifyIndex": 0,
+                    "Status": "complete",
+                },
+                "GET /v1/job/app": _sequence(live_job, newer_job),
+                "GET /v1/job/app/deployments": [],
+            }
+        )
+        with mock.patch.object(nomad_api, "NomadApi", return_value=fake):
+            with self.assertRaisesRegex(LumaError, r"rollout superseded.*473099.*473008"):
+                nomad_api.deploy_to_nomad(
+                    cfg(),
+                    json.dumps({"Job": submitted_job}),
+                    {},
+                    slug="app",
+                )
+
+    def test_deploy_rejects_mismatched_job_modify_index_when_stale_spec_differs_or_superseded(self):
+        submitted_job = {
+            "ID": "app",
+            "Name": "app",
+            "TaskGroups": [
+                {
+                    "Name": "app",
+                    "Count": 1,
+                    "Tasks": [
+                        {
+                            "Name": "app",
+                            "Driver": "docker",
+                            "Config": {"image": "registry.internal/app@sha256:new"},
+                        }
+                    ],
+                }
+            ],
+        }
+        cases = [
+            (
+                "stale_modify_index",
+                {
+                    **submitted_job,
+                    "Version": 113,
+                    "JobModifyIndex": 473008,
+                    "ModifyIndex": 473008,
+                },
+                0,
+                r"rollout superseded.*473008.*473017",
+            ),
+            (
+                "spec_mismatch_image",
+                {
+                    "ID": "app",
+                    "Name": "app",
+                    "Version": 113,
+                    "JobModifyIndex": 473008,
+                    "ModifyIndex": 473017,
+                    "TaskGroups": [
+                        {
+                            "Name": "app",
+                            "Count": 1,
+                            "Tasks": [
+                                {
+                                    "Name": "app",
+                                    "Driver": "docker",
+                                    "Config": {"image": "registry.internal/app@sha256:old"},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                0,
+                r"rollout superseded.*473008.*473017",
+            ),
+            (
+                "non_noop_eval_index",
+                {
+                    **submitted_job,
+                    "Version": 113,
+                    "JobModifyIndex": 473008,
+                    "ModifyIndex": 473017,
+                },
+                473017,
+                r"rollout superseded.*473008.*473017",
+            ),
+            (
+                "newer_job_modify_index",
+                {
+                    **submitted_job,
+                    "Version": 114,
+                    "JobModifyIndex": 473020,
+                    "ModifyIndex": 473020,
+                },
+                0,
+                r"rollout superseded.*473020.*473017",
+            ),
+        ]
+        for label, live_job, eval_modify_index, pattern in cases:
+            with self.subTest(case=label):
+                fake = _FakeApi(
+                    {
+                        "POST /v1/jobs": {"EvalID": "eval-1", "JobModifyIndex": 473017},
+                        "GET /v1/evaluation/eval-1": {
+                            "ID": "eval-1",
+                            "JobID": "app",
+                            "JobModifyIndex": eval_modify_index,
+                            "Status": "complete",
+                        },
+                        "GET /v1/job/app": live_job,
+                    }
+                )
+                with mock.patch.object(nomad_api, "NomadApi", return_value=fake):
+                    with self.assertRaisesRegex(LumaError, pattern):
+                        nomad_api.deploy_to_nomad(
+                            cfg(),
+                            json.dumps({"Job": submitted_job}),
+                            {},
+                            slug="app",
+                        )
+
     def test_deploy_still_rejects_mismatched_evaluation_job_modify_index(self):
         fake = _FakeApi(
             {
