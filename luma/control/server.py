@@ -130,6 +130,7 @@ from .dashboard_queries import SCOPES as DASHBOARD_SCOPES, service_summary as _d
 from .metrics_api import handle_metrics_history_batch
 from .metrics import history_metadata, load_history, load_history_snapshot, record_samples, retention_seconds, sustained_breach
 from .observe import handle_observe_apps
+from .log_filters import LogFilterConflict
 from .log_query import handle_log_query
 from .monitoring import CONTENT_TYPE as METRICS_CONTENT_TYPE, peer_is_loopback, render_metrics, require_metrics_token
 from . import dashboard_auth
@@ -15633,6 +15634,7 @@ async def _asgi_health(_: Request) -> JSONResponse:
                 "service-proxy",
                 "dashboard",
                 "historical-log-query-v1",
+                "saved-log-filters-v1",
                 "service-remove",
                 "node-agent-storage",
                 "terminal",
@@ -16325,6 +16327,10 @@ async def _asgi_authenticated_post(request: Request) -> Response:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Retry-After"] = "60"
         return response
+    except LogFilterConflict as exc:
+        return _asgi_error(409, exc, code="log_filter_conflict")
+    except LogUnavailable as exc:
+        return _asgi_error(503, exc, code="logs_unavailable")
     except LumaError as exc:
         code = 401 if str(exc) == "unauthorized" or "bearer token" in str(exc) else 400
         return _asgi_error(code, exc, code="luma_error")

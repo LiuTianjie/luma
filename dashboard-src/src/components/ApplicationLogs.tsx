@@ -5,6 +5,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { DashboardService, Lang } from "../types";
 import { ObserveAppsPanel } from "./ObserveAppsPanel";
 import { ServiceLogsModal } from "./ServiceLogsModal";
+import { ApplicationLogFilters } from "./ApplicationLogFilters";
 import { InvestigationBar } from "./InvestigationBar";
 
 export function ApplicationLogs({
@@ -30,7 +31,7 @@ export function ApplicationLogs({
   const { path, search, navigate } = useRouter();
   const hasObserve = hasObserveLogs || hasObserveTraces;
   const views = [
-    ...(hasObserveLogs ? [{ id: "logs", label: zh ? "日志检索" : "Log search" }] : []),
+    ...(hasObserveLogs ? [{ id: "logs", label: zh ? "日志检索" : "Log search" }, { id: "saved", label: zh ? "应用筛选器" : "Saved filters" }] : []),
     ...(hasObserveTraces ? [{ id: "traces", label: zh ? "链路追踪" : "Traces" }] : []),
     { id: "live", label: zh ? "实时日志" : "Live logs" },
   ];
@@ -92,6 +93,11 @@ export function ApplicationLogs({
             }
             onClose={onClose}
           />
+        </>
+      ) : mode === "saved" ? (
+        <>
+          <InvestigationBar app={app} lang={lang} filters="none" maxHours={24} />
+          <ApplicationLogFilters key={app} app={app} token={token} zh={zh} />
         </>
       ) : (
         <>

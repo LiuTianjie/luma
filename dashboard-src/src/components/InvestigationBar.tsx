@@ -11,7 +11,7 @@ import type { Lang } from "../types";
 
 type Filters = "all" | "service" | "none";
 
-export function InvestigationBar({ app, lang, filters = "all" }: { app: string; lang: Lang; filters?: Filters }) {
+export function InvestigationBar({ app, lang, filters = "all", maxHours = 72 }: { app: string; lang: Lang; filters?: Filters; maxHours?: number }) {
   const { search } = useRouter();
   const [notice, setNotice] = useState("");
   return (
@@ -19,6 +19,7 @@ export function InvestigationBar({ app, lang, filters = "all" }: { app: string; 
       key={`${search}:${filters}`}
       app={app}
       filters={filters}
+      maxHours={maxHours}
       lang={lang}
       notice={notice}
       setNotice={setNotice}
@@ -28,12 +29,14 @@ export function InvestigationBar({ app, lang, filters = "all" }: { app: string; 
 function InvestigationForm({
   app,
   filters,
+  maxHours,
   lang,
   notice,
   setNotice,
 }: {
   app: string;
   filters: Filters;
+  maxHours: number;
   lang: Lang;
   notice: string;
   setNotice: (notice: string) => void;
@@ -72,12 +75,12 @@ function InvestigationForm({
         : Math.floor(Date.now() / 1000);
     if (
       start &&
-      (!Number.isFinite(from) || from >= until || until - from > 259200)
+      (!Number.isFinite(from) || from >= until || until - from > maxHours * 3600)
     ) {
       setNotice(
         zh
-          ? "请选择不超过 72 小时、结束晚于开始的范围。"
-          : "Choose an ordered range of at most 72 hours.",
+          ? `请选择不超过 ${maxHours} 小时、结束晚于开始的范围。`
+          : `Choose an ordered range of at most ${maxHours} hours.`,
       );
       return;
     }
@@ -122,7 +125,7 @@ function InvestigationForm({
                   : String(params.get("observeHours") || "1")
               }
               options={[
-                ...[1, 6, 24, 72].map((n) => ({
+                ...[1, 6, 24, 72].filter(n => n <= maxHours).map((n) => ({
                   value: String(n),
                   label: zh ? `最近 ${n} 小时` : `Last ${n}h`,
                 })),

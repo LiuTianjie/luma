@@ -7,8 +7,7 @@ description: Quickly investigate Luma application errors and task execution by T
 
 Use the installed `luma` CLI and its saved Control context. Do not extract tokens,
 call Grafana's datasource proxy, or SSH to nodes for ordinary log analysis.
-The CLI owns authentication and structured output; the Control API queries the
-existing manager-local VictoriaLogs store. No additional collector is needed.
+The CLI owns authentication and structured output; Control authorizes the query and the manager-local Observe log reader searches VictoriaLogs. No additional collector is needed.
 
 When the user needs an interactive node/container session, use the bundled
 `luma-shell` skill and `luma node shell NODE` / `luma app shell FULL_SERVICE_NAME`.
@@ -83,8 +82,12 @@ luma app log-query APP --since 2026-11-01T16:00:00+08:00 --until 2026-11-01T17:0
 luma app log-query APP --cursor 'NEXT_CURSOR' --limit 100 --format json
 ```
 
-- `contains` and `exclude` are literal substrings. `--errors` is a text heuristic,
-  not parsed severity; stderr also contains ordinary INFO messages.
+- `contains` and `exclude` are literal substrings. `--errors` finds SDK failure/retry
+  evidence, reported error levels and heuristic text matches; older Controls only
+  match text. These are log lines, not failed attempts. For problem executions use `luma observe tasks APP --view events --outcome problem`.
+  stderr is not a severity. To preview a saved-search definition, use `log-query --mode`
+  on a fixed window; discover modes with `luma app log-filter modes APP` and read existing
+  definitions with `luma app log-filter list APP`. Do not save or roll back a filter unless requested.
 - For stack traces, narrow the time range and task/allocation/stream, **remove the
   text filters**, and retrieve surrounding lines. Matching only an exception name
   loses its callers and underlying cause. Observation batches can share a

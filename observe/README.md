@@ -242,3 +242,7 @@ Do not publish these on `0.0.0.0` or the public NIC.
 the Nomad/docker0 bridge. Control itself is host-networked and queries
 `http://127.0.0.1:8428`. Grafana listens on `127.0.0.1:3100` and is published
 at `/grafana` on the Control domain.
+
+### Historical log reader
+
+The existing `log-alerts` worker also serves `POST /v1/logs/modes` and `/v1/logs/query` on manager loopback `127.0.0.1:9109`. It accepts typed, app-scoped searches only; no client-supplied LogsQL or backend URL. At most four concurrent storage reads run alongside the existing alert snapshot exchange. Control owns authentication, saved revisions and result redaction; this image owns matching and the mode catalog. Upgrade this image before switching Control to the v1 reader. See [historical log searches](../docs/log-investigation.md).

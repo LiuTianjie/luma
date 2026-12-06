@@ -878,8 +878,11 @@ def migrate_encryption() -> dict[str, Any]:
     changed = 0
     with transaction(owner="security.encrypt-control") as conn:
         ensure_initialized(conn)
-        for table, identities in (("control_config", ("key",)), ("control_entities", ("kind", "id")),
-                                  ("control_events", ("kind", "entity_id", "stream", "position"))):
+        payload_tables = [("control_config", ("key",)), ("control_entities", ("kind", "id")),
+                          ("control_events", ("kind", "entity_id", "stream", "position"))]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_filter_versions'").fetchone():
+            payload_tables.append(("log_filter_versions", ("app", "name", "revision")))
+        for table, identities in payload_tables:
             for row in conn.execute("SELECT " + ",".join(identities) + ",payload FROM " + table).fetchall():
                 identity = tuple(row[name] for name in identities)
                 value = decode_payload(conn, row["payload"], table, *identity)

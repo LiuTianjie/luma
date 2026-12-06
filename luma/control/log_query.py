@@ -6,22 +6,15 @@ from datetime import datetime, timezone
 import json
 import math
 import re
-import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
 from ..errors import LumaError
 from ..log_alert_rules import clean_sample_text
-from .state import load_state, require_token
+from .. import log_query_contract as wire
+from . import log_filters, observe_log_reader
+from .state import load_auth_state, require_token
 
-MAX_WINDOW = 86400
-MAX_OFFSET = 10000
-MAX_RESPONSE = 8 * 1024 * 1024
-QUERY_SLOTS = threading.BoundedSemaphore(4)
-FILTERS = ("task", "allocation", "stream", "contains", "exclude", "errors")
-ERROR_PATTERN = r"(?i)(\b(error|critical|fatal|exception|traceback)\b|失败|超时)"
+FILTERS = (*wire.QUALIFIERS, "allocation", "errors", "filter", "mode", "field", "equals")
 
 
 def _stamp(value: str, default: float, now: float) -> float:
@@ -69,32 +62,44 @@ def normalize(params: dict, now: float) -> tuple[dict, int, int]:
         if any(params.get(key) for key in (*FILTERS, "since", "until")):
             raise LumaError("A cursor already contains filters and time range; pass only app, cursor and limit")
         try:
-            if len(cursor) > 12000:
+            if not isinstance(cursor, str) or len(cursor) > 16000:
                 raise ValueError("oversized cursor")
             packed = json.loads(base64.urlsafe_b64decode(cursor))
-            if packed["v"] != 1 or packed["query"]["app"] != params.get("app"):
-                raise ValueError("cursor scope mismatch")
             values = packed["query"]
-            offset = _integer(packed["offset"], "cursor offset", 0, MAX_OFFSET)
+            if (packed['v'] not in (1, 2) or not isinstance(values, dict) or values.get('app') != params.get('app')
+                    or values.keys() - {'app', 'since', 'until', 'filterRevision', *FILTERS}
+                    or not {'since', 'until'} <= values.keys()):
+                raise ValueError("cursor scope mismatch")
+            if packed['v'] == 1 and values.get('errors'):
+                raise LumaError("Error matching has changed; start a new search with the same time range")
+            offset = _integer(packed["offset"], "cursor offset", 0, wire.MAX_OFFSET)
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
             raise LumaError("Invalid log query cursor for this application") from exc
-    result = {}
-    for key in ("app", *FILTERS[:-1]):
-        value = values.get(key, "")
-        if not isinstance(value, str) or len(value) > 512 or any(ord(c) < 32 for c in value):
-            raise LumaError(f"Invalid log query {key}")
-        result[key] = value
-    if not result["app"].strip() or result["app"] == "*":
-        raise LumaError("Specify one application ID from 'luma app list'")
-    if result["stream"] not in ("", "stdout", "stderr"):
-        raise LumaError("stream must be stdout or stderr")
+    try:
+        result = {'app': wire.application(values.get('app')),
+                  'allocation': wire.text(values.get('allocation', ''), 'allocation')}
+        spec = wire.definition({k: values[k] for k in wire.DEFINITION_KEYS if k in values})
+    except ValueError as exc:
+        raise LumaError(str(exc)) from exc
+    result.update({k: spec.get(k, '') for k in wire.QUALIFIERS})
     errors = str(values.get("errors", "")).lower()
     if errors not in ("", "false", "true", "0", "1"):
         raise LumaError("errors must be true or false")
     result["errors"] = errors in ("true", "1")
+    if values.get('mode') and result['errors']:
+        raise LumaError('Choose either errors or mode')
+    for k in ('mode', 'field', 'equals'):
+        if values.get(k):
+            result[k] = spec[k]
+    if values.get('filter'):
+        if result['errors'] or any(k in result for k in ('mode', 'field', 'equals')):
+            raise LumaError('Choose a saved filter or an inline definition, not both')
+        result['filter'] = log_filters.name(values['filter'])
+        if cursor:
+            result['filterRevision'] = _integer(values.get('filterRevision'), 'pinned revision', 1, 2**63-1)
     end = _stamp(str(values.get("until", "")), now, now)
     start = _stamp(str(values.get("since", "")), end - 3600, now)
-    if not 0 < end - start <= MAX_WINDOW:
+    if not 0 < end - start <= wire.MAX_WINDOW:
         raise LumaError("Log query range must be positive and at most 24 hours; split larger investigations")
     if start < 0 or end > now + 60:
         raise LumaError("Log query range must not be in the future or before Unix epoch")
@@ -102,60 +107,20 @@ def normalize(params: dict, now: float) -> tuple[dict, int, int]:
     return result, limit, offset
 
 
-def compile_query(query: dict, limit: int, offset: int) -> str:
-    """Only escaped literals and a fixed error heuristic enter the LogsQL pipeline."""
-    quote = lambda value: json.dumps(value, ensure_ascii=False)
-    selectors = [f'app={quote(query["app"])}']
-    for key in ("task", "stream"):
-        if query[key]:
-            selectors.append(f"{key}={quote(query[key])}")
-    parts = ["{" + ",".join(selectors) + "}"]
-    if query["allocation"]:
-        parts.append("alloc:=" + quote(query["allocation"]))
-    for key, prefix in (("contains", ""), ("exclude", "NOT ")):
-        if query[key]:
-            parts.append(prefix + "_msg:~" + quote(re.escape(query[key])))
-    if query["errors"]:
-        parts.append("_msg:~" + quote(ERROR_PATTERN))
-    # Secondary keys keep same-timestamp batches deterministic; never deduplicate messages.
-    return " AND ".join(parts) + (
-        f" | sort by (_time desc, _stream_id, alloc, _msg) offset {offset} limit {limit + 1}"
-        " | fields _time, _msg, app, task, alloc, stream, node"
-    )
-
-
-def _read_rows(query: dict, limit: int, offset: int) -> list[dict]:
-    params = urllib.parse.urlencode({
-        "query": compile_query(query, limit, offset), "start": query["since"],
-        "end": query["until"], "timeout": "5s",
-    })
-    request = urllib.request.Request(
-        "http://127.0.0.1:9428/select/logsql/query", data=params.encode(), method="POST",
-    )
-    if not QUERY_SLOTS.acquire(blocking=False):
-        raise LumaError("Historical log queries are busy; retry shortly")
-    try:
-        with urllib.request.urlopen(request, timeout=7) as response:
-            raw = response.read(MAX_RESPONSE + 1)
-        if len(raw) > MAX_RESPONSE:
-            raise LumaError("Log response exceeds 8 MiB; reduce the limit or narrow filters")
-        rows = [json.loads(line) for line in raw.splitlines() if line]
-        if len(rows) > limit + 1 or any(not isinstance(row, dict) for row in rows):
-            raise ValueError("invalid rows")
-        return rows
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise LumaError("Historical log query unavailable or timed out; check luma-observe and narrow the time range") from exc
-    except (ValueError, UnicodeError) as exc:
-        raise LumaError("Invalid historical log response from luma-observe") from exc
-    finally:
-        QUERY_SLOTS.release()
-
-
 def handle_log_query(token: str, params: dict) -> dict:
-    require_token(load_state(), token, token_type="deploy")
+    require_token(load_auth_state(), token, token_type="deploy")
     now = time.time()
     query, limit, offset = normalize(params, now)
-    rows = _read_rows(query, limit, offset)
+    if query.get('filter'):
+        saved = log_filters.lookup(query['app'], query['filter'], query.get('filterRevision'))
+        query['filterRevision'] = saved['revision']
+        spec = saved['definition']
+    else:
+        spec = {'mode': 'errors' if query['errors'] else query.get('mode', 'all')}
+        if 'field' in query:
+            spec.update(field=query['field'], equals=query['equals'])
+    scope = {k: query[k] for k in ('app', 'since', 'until', 'allocation', *wire.QUALIFIERS)}
+    rows = observe_log_reader.rows(scope, spec, limit, offset)
     has_more = len(rows) > limit
     entries = []
     for row in rows[:limit]:
@@ -172,13 +137,14 @@ def handle_log_query(token: str, params: dict) -> dict:
         "Results cover retained collected logs only; empty results do not prove no errors.",
         "Pagination freezes the range but is not a storage snapshot; late ingestion or retention can change pages.",
     ]
-    if query["errors"]:
-        warnings.append("Error matching is a text heuristic, not severity parsing; query without it for traceback context.")
+    if spec["mode"] == "errors":
+        warnings.append("Error matches are log lines, not failed attempts. Non-SDK text matching is heuristic; "
+                        "remove text/error filters for stack context.")
     next_cursor = None
-    if has_more and offset + limit <= MAX_OFFSET:
+    if has_more and offset + limit <= wire.MAX_OFFSET:
         next_cursor = base64.urlsafe_b64encode(json.dumps({
-            "v": 1, "query": query, "offset": offset + limit,
-        }).encode()).decode()
+            "v": 2, "query": query, "offset": offset + limit,
+        }, ensure_ascii=False, separators=(",", ":")).encode()).decode()
     elif has_more:
         warnings.append("Pagination limit reached; narrow the time range or filters to continue.")
     return {

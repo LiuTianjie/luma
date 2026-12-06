@@ -8,11 +8,17 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from task_results import failure_query
-from alert_sources import MAX_EXCHANGE_BYTES, bounded_sources
-from log_alert_rules import execution_sample, INTERVAL, MAX_AGE, MAX_RULES, bounded_samples, compile_query, fingerprint, normalize
+if __package__:
+    from .task_results import failure_query
+    from .alert_sources import MAX_EXCHANGE_BYTES, bounded_sources
+    from .log_alert_rules import execution_sample, INTERVAL, MAX_AGE, MAX_RULES, bounded_samples, compile_query, fingerprint, normalize
+else:  # container entry point (also used by standalone rule tests)
+    from task_results import failure_query
+    from alert_sources import MAX_EXCHANGE_BYTES, bounded_sources
+    from log_alert_rules import execution_sample, INTERVAL, MAX_AGE, MAX_RULES, bounded_samples, compile_query, fingerprint, normalize
+
 
 MAX_BODY = MAX_EXCHANGE_BYTES
 QUERY_TIMEOUT = 2
@@ -207,7 +213,35 @@ class Engine:
                 self.results[key] = result
 
 
+class LogServer(ThreadingHTTPServer):
+    # Historical reads can wait on storage; keep capacity for /sync and /preview.
+    handlers = threading.BoundedSemaphore(8)
+
+    def process_request(self, request, address):
+        if not self.handlers.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(b'HTTP/1.0 503 Busy\r\nContent-Length: 0\r\n\r\n')
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.handlers.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.handlers.release()
+
+
 class Handler(BaseHTTPRequestHandler):
+    searches = threading.BoundedSemaphore(4)
     engine: Engine
 
     def log_message(self, *_args):
@@ -219,6 +253,28 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= MAX_BODY:
                 raise ValueError('Request too large')
             body = json.loads(self.rfile.read(size))
+            if self.path in ('/v1/logs/modes', '/v1/logs/query'):
+                if __package__:
+                    from .log_reader import catalog, read
+                else:
+                    from log_reader import catalog, read
+                if self.path.endswith('/modes'):
+                    if body != {}:
+                        raise ValueError('Invalid catalog request')
+                    self.reply(json.dumps(catalog()).encode(), 'application/json')
+                elif not self.searches.acquire(blocking=False):
+                    self.send_error(429, 'Log search busy')
+                else:
+                    try:
+                        data = read(body)
+                        self.reply(data, 'application/x-ndjson')
+                    except OverflowError:
+                        self.send_error(413, 'Reduce the page size')
+                    except OSError:
+                        self.send_error(503, 'Log store unavailable')
+                    finally:
+                        self.searches.release()
+                return
             if self.path == '/sync':
                 result = self.engine.exchange(body['rules'])
             elif self.path == '/preview':
@@ -226,14 +282,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
                 return
-            payload = json.dumps(result, ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self.reply(json.dumps(result, ensure_ascii=False).encode(), 'application/json')
         except (ValueError, KeyError, TypeError):
-            self.send_error(400, 'Invalid log rule request')
+            self.send_error(400, 'Invalid log request or unsupported mode')
+
+    def reply(self, data, content_type):
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def setup(self):
         super().setup()
@@ -247,8 +305,7 @@ def main():
             Handler.engine.step()
             time.sleep(2)
     threading.Thread(target=run, daemon=True).start()
-    # A single bounded HTTP handler serves only in-memory state; no query or file IO here.
-    HTTPServer(('127.0.0.1', 9109), Handler).serve_forever()
+    LogServer(('127.0.0.1', 9109), Handler).serve_forever()
 
 
 if __name__ == '__main__':

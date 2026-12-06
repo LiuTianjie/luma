@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import sys
 from typing import Any, Dict
+from urllib.parse import urlencode
+
+from ..log_query_contract import DEFINITION_KEYS
 from ..errors import LumaError
 from . import common
 from .common import _control_context, _format_epoch, _history_query, _output_format, _print_deploy_step, _print_history_expiry, _print_history_page, _print_json, _print_success, _print_table, _quiet, _run_with_wait_heartbeat
@@ -18,6 +21,7 @@ def cmd_app(args: argparse.Namespace) -> int:
         "show": cmd_app_read,
         "logs": cmd_app_read,
         "log-query": cmd_app_diagnostics,
+        "log-filter": cmd_log_filter,
         "alerts": cmd_app_diagnostics,
         "events": cmd_app_read,
         "history": cmd_app_history,
@@ -36,7 +40,7 @@ def cmd_app_diagnostics(args: argparse.Namespace) -> int:
     if args.cursor:
         query["cursor"] = args.cursor
     if args.app_command == "log-query":
-        for key in ("since", "until", "task", "allocation", "stream", "contains", "exclude", "errors"):
+        for key in ("since", "until", "allocation", "errors", "filter", *DEFINITION_KEYS):
             value = getattr(args, key)
             if value:
                 query[key] = "true" if key == "errors" else value
@@ -67,6 +71,39 @@ def cmd_app_diagnostics(args: argparse.Namespace) -> int:
         print("Resolved means the alert condition cleared, not that the failed task recovered.", file=sys.stderr)
     if cursor:
         print(f"Next cursor: {cursor}")
+    return 0
+
+
+def cmd_log_filter(args: argparse.Namespace) -> int:
+    endpoint, token, insecure, resolve_ip = _control_context(args, require_token=True)
+    client = common.ControlClient(endpoint, token, insecure=insecure, resolve_ip=resolve_ip)
+    action, path = args.filter_action, "/v1/logs/filters"
+    params = {"app": args.name}
+    if hasattr(args, 'filter_name'):
+        params['name'] = args.filter_name
+    if action in ('list', 'history', 'modes'):
+        result = client.request('GET', path + ('/modes' if action == 'modes' else '') + '?' + urlencode(params))
+    else:
+        params['expectedRevision'] = args.expected_revision
+        if action == 'save':
+            params['definition'] = {k: getattr(args, k) for k in DEFINITION_KEYS if getattr(args, k)}
+        if action == 'rollback':
+            params['revision'] = args.to_revision
+        result = client.request('POST', path + '/' + action, params)
+    if _output_format(args) != 'text':
+        _print_success(args, result)
+    elif action == 'modes':
+        _print_table(['MODE', 'MATCHES'], [[m['id'], m['label']] for m in result['modes']])
+    elif action in ('list', 'history'):
+        if result['items']:
+            _print_table(['NAME', 'REVISION', 'CONDITIONS'], [[r['name'], str(r['revision']),
+                         common._json_dumps(r['definition'])] for r in result['items']])
+        else:
+            print('No saved filters or revisions in this application.')
+    elif action == 'delete':
+        print(f'Deleted filter {args.filter_name} from {args.name}.')
+    else:
+        print(f"{args.name}: {result['name']} is now at revision {result['revision']}.")
     return 0
 
 

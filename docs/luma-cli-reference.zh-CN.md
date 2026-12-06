@@ -1505,22 +1505,23 @@ usage: luma app [-h] <command> ...
 Inspect, restart, roll back or remove deployed applications
 
 arguments:
-  -h, --help   show this help message and exit
+  -h, --help    show this help message and exit
 
 arguments:
   <command>
-    shell      Open an interactive service container terminal through Luma
-    list       List deployed services and their replica health
-    show       Show an application or one of its services
-    logs       Read application logs
-    log-query  Search retained historical logs through luma-observe
-    alerts     Read application alert incidents and their evidence summaries
-    events     Show recent runtime events of the latest allocation
-    history    Page through build and deployment attempts
-    versions   List the Nomad job versions that 'luma app rollback' can restore
-    rollback   Restore a previous Nomad job version
-    restart    Restart an application
-    remove     Remove an application, its routes and DNS records
+    shell       Open an interactive service container terminal through Luma
+    list        List deployed services and their replica health
+    show        Show an application or one of its services
+    logs        Read application logs
+    log-query   Search retained historical logs through luma-observe
+    log-filter  Manage app-scoped, versioned historical log filters
+    alerts      Read application alert incidents and their evidence summaries
+    events      Show recent runtime events of the latest allocation
+    history     Page through build and deployment attempts
+    versions    List the Nomad job versions that 'luma app rollback' can restore
+    rollback    Restore a previous Nomad job version
+    restart     Restart an application
+    remove      Remove an application, its routes and DNS records
 
 Examples:
   luma app list
@@ -1637,7 +1638,7 @@ arguments:
 ## `luma app log-query`
 
 ```text
-usage: luma app log-query [-h] [--since SINCE] [--until UNTIL] [--task TASK] [--allocation ALLOCATION] [--stream {stdout,stderr}] [--contains CONTAINS] [--exclude EXCLUDE] [--errors] [--limit LIMIT] [--cursor CURSOR] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name
+usage: luma app log-query [-h] [--since SINCE] [--until UNTIL] [--mode MODE] [--field FIELD] [--equals EQUALS] [--task TASK] [--stream {stdout,stderr}] [--contains CONTAINS] [--exclude EXCLUDE] [--allocation ALLOCATION] [--filter FILTER] [--errors] [--limit LIMIT] [--cursor CURSOR] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name
 
 Search retained historical logs through luma-observe
 
@@ -1648,14 +1649,207 @@ arguments:
   -h, --help                  show this help message and exit
   --since SINCE               RFC3339 with timezone, Unix seconds, or duration (default: 1h)
   --until UNTIL               End time, RFC3339 or Unix seconds (default: now); maximum range 24h
+  --mode MODE                 Observe search mode from 'luma app log-filter modes APP'
+  --field FIELD               Exact JSON field path; requires --equals
+  --equals EQUALS             Exact JSON field value; requires --field
   --task TASK                 Exact task/service name within the stack
-  --allocation ALLOCATION     Exact allocation ID
   --stream {stdout,stderr}    Only this output stream; stderr is not a severity
   --contains CONTAINS         Literal substring; not a regular expression
   --exclude EXCLUDE           Exclude a literal substring
-  --errors                    Heuristic error text matching; omit for traceback context
+  --allocation ALLOCATION     Exact allocation ID
+  --filter FILTER             Use a saved filter from this application
+  --errors                    Match SDK failures/retries, error levels and error text; omit for
+                              traceback context
   --limit LIMIT               Log lines per page, 1-500 (default: 100)
   --cursor CURSOR             Opaque nextCursor; omit all filters when continuing
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter`
+
+```text
+usage: luma app log-filter [-h] <command> ...
+
+Manage app-scoped, versioned historical log filters
+
+arguments:
+  -h, --help  show this help message and exit
+
+arguments:
+  <command>
+    modes     List modes supported by the installed Observe reader
+    list      List saved filters for one application
+    history   List retained revisions
+    save      Create or update a filter
+    rollback  Restore a retained revision
+    delete    Delete a filter and its retained revisions
+```
+
+## `luma app log-filter modes`
+
+```text
+usage: luma app log-filter modes [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name
+
+List modes supported by the installed Observe reader
+
+arguments:
+  name                        Application/stack ID
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter list`
+
+```text
+usage: luma app log-filter list [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name
+
+List saved filters for one application
+
+arguments:
+  name                        Application/stack ID
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter history`
+
+```text
+usage: luma app log-filter history [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name filter_name
+
+List retained revisions
+
+arguments:
+  name                        Application/stack ID
+  filter_name                 Filter name within this application
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter save`
+
+```text
+usage: luma app log-filter save [-h] --expected-revision EXPECTED_REVISION [--mode MODE] [--field FIELD] [--equals EQUALS] [--task TASK] [--stream {stdout,stderr}] [--contains CONTAINS] [--exclude EXCLUDE] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name filter_name
+
+Create or update a filter
+
+arguments:
+  name                        Application/stack ID
+  filter_name                 Filter name within this application
+
+arguments:
+  -h, --help                  show this help message and exit
+  --expected-revision EXPECTED_REVISION
+                              Current revision; 0 to create
+  --mode MODE                 Observe search mode from 'luma app log-filter modes APP'
+  --field FIELD               Exact JSON field path; requires --equals
+  --equals EQUALS             Exact JSON field value; requires --field
+  --task TASK                 Exact task/service name within the stack
+  --stream {stdout,stderr}    Only this output stream; stderr is not a severity
+  --contains CONTAINS         Literal substring; not a regular expression
+  --exclude EXCLUDE           Exclude a literal substring
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter rollback`
+
+```text
+usage: luma app log-filter rollback [-h] --expected-revision EXPECTED_REVISION --to-revision TO_REVISION [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name filter_name
+
+Restore a retained revision
+
+arguments:
+  name                        Application/stack ID
+  filter_name                 Filter name within this application
+
+arguments:
+  -h, --help                  show this help message and exit
+  --expected-revision EXPECTED_REVISION
+                              Current revision; 0 to create
+  --to-revision TO_REVISION   Retained revision to restore
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma app log-filter delete`
+
+```text
+usage: luma app log-filter delete [-h] --expected-revision EXPECTED_REVISION [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name filter_name
+
+Delete a filter and its retained revisions
+
+arguments:
+  name                        Application/stack ID
+  filter_name                 Filter name within this application
+
+arguments:
+  -h, --help                  show this help message and exit
+  --expected-revision EXPECTED_REVISION
+                              Current revision; 0 to create
   --format {text,json,ndjson}
                               Output format (default: text)
   --quiet                     Only print the final result or error
@@ -2728,7 +2922,7 @@ arguments:
 
 Examples:
   luma update
-  luma update --install-ref v0.2.96
+  luma update --install-ref v0.2.97
   luma update fleet
 ```
 

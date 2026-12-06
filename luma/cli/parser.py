@@ -134,6 +134,16 @@ def _commands(parser: argparse.ArgumentParser, dest: str) -> argparse._SubParser
     return parser.add_subparsers(dest=dest, required=True, metavar="<command>", title="commands")
 
 
+def _add_log_filter_conditions(parser):
+    parser.add_argument("--mode", default="", help="Observe search mode from 'luma app log-filter modes APP'")
+    parser.add_argument("--field", default="", help="Exact JSON field path; requires --equals")
+    parser.add_argument("--equals", default="", help="Exact JSON field value; requires --field")
+    parser.add_argument("--task", default="", help="Exact task/service name within the stack")
+    parser.add_argument("--stream", choices=("stdout", "stderr"), default="", help="Only this output stream; stderr is not a severity")
+    parser.add_argument("--contains", default="", help="Literal substring; not a regular expression")
+    parser.add_argument("--exclude", default="", help="Exclude a literal substring")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = LumaArgumentParser(
         prog="luma",
@@ -442,14 +452,29 @@ def _add_operate_commands(sub: argparse._SubParsersAction) -> None:
     app_query.add_argument("name", help="Application/stack ID from 'luma app list'")
     app_query.add_argument("--since", default="", help="RFC3339 with timezone, Unix seconds, or duration (default: 1h)")
     app_query.add_argument("--until", default="", help="End time, RFC3339 or Unix seconds (default: now); maximum range 24h")
-    app_query.add_argument("--task", default="", help="Exact task/service name within the stack")
+    _add_log_filter_conditions(app_query)
     app_query.add_argument("--allocation", default="", help="Exact allocation ID")
-    app_query.add_argument("--stream", choices=("stdout", "stderr"), default="", help="Only this output stream; stderr is not a severity")
-    app_query.add_argument("--contains", default="", help="Literal substring; not a regular expression")
-    app_query.add_argument("--exclude", default="", help="Exclude a literal substring")
-    app_query.add_argument("--errors", action="store_true", help="Heuristic error text matching; omit for traceback context")
+    app_query.add_argument("--filter", default="", help="Use a saved filter from this application")
+    app_query.add_argument("--errors", action="store_true", help="Match SDK failures/retries, error levels and error text; omit for traceback context")
     app_query.add_argument("--limit", type=int, default=100, help="Log lines per page, 1-500 (default: 100)")
     app_query.add_argument("--cursor", default="", help="Opaque nextCursor; omit all filters when continuing")
+    filters = _commands(_command(app_sub, "log-filter", "Manage app-scoped, versioned historical log filters"), "filter_action")
+    for action, help_text in (("modes", "List modes supported by the installed Observe reader"),
+                              ("list", "List saved filters for one application"), ("history", "List retained revisions"),
+                              ("save", "Create or update a filter"), ("rollback", "Restore a retained revision"),
+                              ("delete", "Delete a filter and its retained revisions")):
+        op = _command(filters, action, help_text)
+        op.add_argument("name", help="Application/stack ID")
+        if action not in ("modes", "list"):
+            op.add_argument("filter_name", help="Filter name within this application")
+        if action in ("save", "rollback", "delete"):
+            op.add_argument("--expected-revision", type=int, required=True, help="Current revision; 0 to create")
+        if action == "save":
+            _add_log_filter_conditions(op)
+        if action == "rollback":
+            op.add_argument("--to-revision", type=int, required=True, help="Retained revision to restore")
+        _add_control_arguments(op)
+        _add_output_arguments(op)
     app_alerts = _command(app_sub, "alerts", "Read application alert incidents and their evidence summaries")
     app_alerts.add_argument("name", help="Application/stack ID")
     app_alerts.add_argument("--status", choices=("pending", "firing", "resolved", "closed"), default="", help="Only incidents with this alert status")
@@ -556,7 +581,7 @@ def _add_cluster_commands(sub: argparse._SubParsersAction) -> None:
             "Update the local CLI. On a manager this also refreshes Luma Control, and on a joined "
             "node it refreshes the node agent."
         ),
-        epilog="Examples:\n  luma update\n  luma update --install-ref v0.2.96\n  luma update fleet",
+        epilog="Examples:\n  luma update\n  luma update --install-ref v0.2.97\n  luma update fleet",
     )
     _add_update_arguments(update)
     _add_control_arguments(update)

@@ -13,7 +13,7 @@ LOG = logging.getLogger(__name__)
 
 
 def handles(path: str) -> bool:
-    return path.startswith(("/v1/alerting/", "/v1/governance/"))
+    return path == "/v1/logs/filters" or path.startswith(("/v1/logs/filters/", "/v1/alerting/", "/v1/governance/"))
 
 
 def dispatch(token: str, method: str, path: str, body: dict[str, Any] | None = None,
@@ -21,6 +21,9 @@ def dispatch(token: str, method: str, path: str, body: dict[str, Any] | None = N
     state = load_auth_state()
     require_token(state, token, token_type="deploy")
     body, query = body or {}, query or {}
+    if path == "/v1/logs/filters" or path.startswith("/v1/logs/filters/"):
+        from . import log_filters
+        return log_filters.dispatch(method, path.removeprefix("/v1/logs/filters"), query if method == "GET" else body)
     if path.startswith("/v1/alerting/"):
         from . import alerting
         return alerting.dispatch(method, path.removeprefix("/v1/alerting/"), body=body, query=query)
