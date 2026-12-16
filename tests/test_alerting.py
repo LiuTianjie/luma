@@ -689,12 +689,14 @@ class AlertingTest(unittest.TestCase):
         from luma.control.state import save_state
         state=self.state(1000)
         state['buildRuns']={str(i):{'id':str(i),'request':{'name':'web'},'status':'failed' if i<19 else 'succeeded','createdAt':i+1,'events':[{'message':'huge event'}]} for i in range(20)}
+        state['agentTasks']={'a':{'createdAt':900,'status':'queued','progress':[{'message':'huge'}]}}
         state['builderTasks']={'x':{'createdAt':900,'status':'queued','progress':[{'message':'huge'}]}}
         save_state(state)
         snapshot=alerting.load_evaluation_state(now=1000)
         self.assertEqual(len(snapshot['buildRuns']),1)
         self.assertNotIn('events',next(iter(snapshot['buildRuns'].values())))
-        self.assertEqual(snapshot['_alertQueueAge']['builder'],100)
+        self.assertEqual(snapshot['_alertQueueAge']['agent'],100)
+        self.assertNotIn('builder',snapshot['_alertQueueAge'])
         self.assertEqual(snapshot['nodes']['node-a'],state['nodes']['node-a'])
 
     def test_build_details_backfill_reminder_and_recovery_keep_failure_snapshot(self):

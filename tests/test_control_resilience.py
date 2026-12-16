@@ -385,21 +385,6 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_registry_scan_cache_and_epochs_are_bounded(self):
-        with server._REGISTRY_SCAN_LOCK:
-            server._REGISTRY_SCAN_CACHE.clear()
-            server._REGISTRY_SCAN_EPOCHS.clear()
-            for idx in range(server._REGISTRY_SCAN_CACHE_MAX_ENTRIES + 40):
-                key = f"reg-{idx}"
-                server._bump_registry_scan_epoch(key)
-                server._set_registry_scan_cache(key, {"ok": True, "idx": idx})
-            self.assertLessEqual(len(server._REGISTRY_SCAN_CACHE), server._REGISTRY_SCAN_CACHE_MAX_ENTRIES)
-            self.assertLessEqual(len(server._REGISTRY_SCAN_EPOCHS), server._REGISTRY_SCAN_CACHE_MAX_ENTRIES)
-            self.assertNotIn("reg-0", server._REGISTRY_SCAN_CACHE)
-            self.assertIn(f"reg-{server._REGISTRY_SCAN_CACHE_MAX_ENTRIES + 39}", server._REGISTRY_SCAN_CACHE)
-            server._REGISTRY_SCAN_CACHE.clear()
-            server._REGISTRY_SCAN_EPOCHS.clear()
-
     def test_stream_enqueue_bounds_queue_preserves_terminal_and_ignores_closed_loop(self):
         import asyncio
 
@@ -490,7 +475,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         finally:
             _restore_env("LUMA_CONTROL_CONFIG", old_cfg)
 
-    def test_operations_lifespan_raises_threadpool_limiter_and_stops_registry_automation(self):
+    def test_operations_lifespan_raises_threadpool_limiter(self):
         import anyio.to_thread
         from starlette.testclient import TestClient
 
@@ -498,15 +483,8 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         app = server.create_app()
 
         with TestClient(app, base_url="https://luma.example.com") as client:
-            thread = app.state.registry_automation_thread
-            self.assertIsNotNone(thread)
-            self.assertTrue(thread.is_alive())
-
             async def read_tokens():
                 return anyio.to_thread.current_default_thread_limiter().total_tokens
 
             observed_tokens = client.portal.call(read_tokens)
             self.assertGreaterEqual(observed_tokens, server.DEFAULT_THREADPOOL_TOKENS)
-
-        self.assertTrue(app.state.registry_automation_stop.is_set())
-        self.assertFalse(app.state.registry_automation_thread.is_alive())

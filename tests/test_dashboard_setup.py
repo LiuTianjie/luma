@@ -53,7 +53,6 @@ class DashboardSetupCheckTests(unittest.TestCase):
             patch.object(server, "load_config", return_value=config),
             patch.object(server, "_apply_state_secrets"),
             patch.object(server, "CloudflareClient", FakeCloudflare),
-            patch.object(server, "_managed_registry_spec", side_effect=server.LumaError("registry not installed")),
             patch.object(server, "_mutate_control_state", side_effect=mutate),
             patch.object(server.shutil, "which", return_value=None),
         ):

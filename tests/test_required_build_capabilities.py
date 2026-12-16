@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -117,22 +117,10 @@ class BuildCapabilityClientTests(unittest.TestCase):
             state["deploymentWorkflows"] = {}
             self.assertEqual(handle_workflow_check("test", {"recipe": before})["status"], "unrecorded")
 
-    def test_cli_preflight_precedes_environment_read_and_passes_result_contract(self):
+    def test_cli_import_returns_retirement_error_without_calling_control(self):
         args = build_parser().parse_args(["--no-env", "import", "acme/web", "--require-build-capability", CAPABILITY, "--format", "json"])
-        client = Mock()
-        client.build_deploy_events.return_value = iter([{"status": "done", "result": {"service": "web", "buildCapabilities": [CAPABILITY]}}])
-        with patch("luma.cli.builds._control_context", return_value=("https://control.example.com", "test", False, None)), patch("luma.cli.common.ControlClient", return_value=client), patch("luma.cli.builds._workflow_prepare"), patch("luma.cli.builds._workflow_finish"), patch("luma.cli.builds._import_env_secrets") as env, contextlib.redirect_stdout(io.StringIO()):
-            client.check_build_capabilities.side_effect = LumaError("update the manager")
-            with self.assertRaisesRegex(LumaError, "update the manager"):
-                cmd_import(args)
-            env.assert_not_called()
-            client.build_deploy_events.assert_not_called()
-            client.check_build_capabilities.side_effect = None
-            self.assertEqual(cmd_import(args), 0)
-            self.assertEqual(client.build_deploy_events.call_args.kwargs["require_build_capabilities"], [CAPABILITY])
-            client.build_deploy_events.return_value = iter([{"status": "done", "result": {"service": "web"}}])
-            with self.assertRaisesRegex(LumaError, "Control did not confirm"):
-                cmd_import(args)
+        with self.assertRaisesRegex(LumaError, "luma builder submit"):
+            cmd_import(args)
 
 
 class BuildCapabilityControlTests(unittest.TestCase):
@@ -153,23 +141,6 @@ class BuildCapabilityControlTests(unittest.TestCase):
         }.items():
             self.stack.enter_context(patch.object(server, name, **kwargs))
         self.body = {"repoUrl": "https://github.com/acme/web.git", "requireBuildCapabilities": [CAPABILITY]}
-
-    def test_fresh_queue_state_rechecks_agent_before_creating_task(self):
-        live = builder_state(["docker-build"])
-        with patch.object(server, "_mutate_control_state", side_effect=lambda fn: fn(live)):
-            with self.assertRaisesRegex(LumaError, CAPABILITY):
-                server._queue_node_agent_task(self.state, "builder", "build-image", self.body, required_capability="docker-build")
-            self.assertNotIn("agentTasks", live)
-
-    def test_lease_downgrade_fails_queued_task_without_disclosing_credentials(self):
-        state = builder_state(["docker-build"])
-        state["agentTasks"] = {"task-1": {"nodeName": "builder", "action": "build-image", "payload": self.body, "status": "queued"}}
-        with patch.object(server, "_mutate_control_state_if_changed", side_effect=lambda fn: fn(state)[0]), patch.object(server, "_require_node_agent_token", return_value=state["nodes"]["builder"]), patch.object(server, "_update_agent_heartbeat"), patch.object(server, "_prune_agent_tasks"), patch.object(server, "_prune_build_runs"), patch.object(server, "_reconcile_interrupted_agent_tasks"), patch.object(server, "load_runtime_state", return_value=state), patch.object(server, "_record_metrics_history"), patch.object(server, "_agent_task_lease_payload") as payload:
-            result = server.handle_node_agent_lease("test", {"nodeName": "builder"})
-        self.assertIsNone(result["task"])
-        self.assertEqual(state["agentTasks"]["task-1"]["status"], "failed")
-        self.assertIn(CAPABILITY, state["agentTasks"]["task-1"]["message"])
-        payload.assert_not_called()
 
     def test_legacy_remote_build_and_retry_return_retirement_error(self):
         with self.assertRaisesRegex(LumaError, "Legacy built-in remote build queue has been retired"):

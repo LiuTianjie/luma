@@ -211,7 +211,7 @@ def prepare_runner_buildkit(daemon) -> None:
 
 
 def prepare_node_buildkit(*, proxy: str = "") -> None:
-    from .agent import _ensure_buildx_builder, _luma_buildx_state_root
+    from .docker_build import _ensure_buildx_builder, _luma_buildx_state_root
 
     docker = find_docker_binary()
     runtime = capture_docker_runtime(docker)

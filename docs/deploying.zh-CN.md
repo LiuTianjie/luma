@@ -166,13 +166,13 @@ luma builder cancel <build-id>
 
 构建被接受后关闭 CLI 不会取消构建。排队中的请求在重启后保留；Runner 管理与缓存调优见[构建 Runner](runners.zh-CN.md)。
 
-### 构建本地代码与托管镜像仓库 {#build-a-local-checkout-and-managed-registry}
+### 构建本地代码 {#build-a-local-checkout}
 
-如果希望直接在本机通过 Docker Buildx 构建而不经过远程 Runner 队列，可配置集群镜像仓库（如 GHCR / ACR 等外部 OCI 仓库，或通过 `luma registry serve` 部署的自托管仓库），并用 `luma build config` 配置 Control 的默认构建目标：
+如果希望直接在本机通过 Docker Buildx 构建而不经过远程 Runner 队列，可先保存外部 OCI 镜像仓库凭据（如 ACR、GHCR 或 Gitea），再用 `luma build config` 配置 Control 的默认本地构建目标：
 
 ```bash
-luma registry serve --node builder
-luma build config --registry-host 100.64.0.70:5000 --push-host 100.64.0.70:5000
+luma registry login ghcr.io --username <user> --password-stdin
+luma build config --local-registry-host ghcr.io --registry-namespace <org>
 ```
 
 随后在本地代码目录执行构建与部署：

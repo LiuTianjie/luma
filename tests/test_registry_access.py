@@ -8,7 +8,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from luma.errors import LumaError
-from luma.registry_access import REGISTRY_SETUP_SCRIPT, configure_join_registries, join_insecure_registries, registry_host_allows_http
+from luma.registry_access import (
+    REGISTRY_SETUP_SCRIPT,
+    configure_join_registries,
+    ensure_managed_registry_access,
+    join_insecure_registries,
+    normalize_managed_registry_hosts,
+    registry_host_allows_http,
+)
+from luma.registry_proxy import proxy_bypasses_registry_hosts
 
 HOST = "100.64.0.70:5000"
 
@@ -39,12 +47,71 @@ class RegistryPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(LumaError, "node must not join"):
             configure_join_registries([HOST], executor=executor, os_name="linux")
 
-    def test_mac_docker_nodes_use_the_orbstack_runtime_owner(self):
+    def test_mac_docker_nodes_reject_retired_managed_registry_setup(self):
         executor = Mock()
-        with patch('luma.orbstack_registry.ensure_orbstack_registries', return_value={'message': 'verified', 'verified': True, 'registries': [HOST]}) as setup:
-            self.assertEqual(configure_join_registries([HOST], executor=executor, os_name="darwin"), 'verified')
-        setup.assert_called_once_with([HOST], docker='/Applications/OrbStack.app/Contents/MacOS/xbin/docker', check_only=False)
+        with self.assertRaisesRegex(LumaError, "retired"):
+            configure_join_registries([HOST], executor=executor, os_name="darwin")
         executor.sudo.assert_not_called()
+
+    def test_existing_proxy_bypass_semantics_are_preserved(self):
+        cases = [
+            (HOST, "100.64.0.0/10", True), (HOST, "100.64.0.70", True),
+            (HOST, HOST, True), (HOST, "100.64.0.70:5001", False),
+            (HOST, "*", True), (HOST, "10.0.0.0/8", False),
+            ("registry.example.com:5000", "example.com", True),
+            ("registry.example.com:5000", "example.com:5000", True),
+            ("registry.example.com:5000", "example.com:5001", False),
+            ("registry.example.com:5000", ".example.com", True),
+            ("example.com:5000", ".example.com", False),
+            ("badexample.com:5000", "example.com", False),
+            ("registry.example.com:5000", "*.example.com", True),
+            ("[2001:db8::1]:5000", "2001:db8::/32", True),
+            ("[2001:db8::1]:5000", "2001:db8::1", True),
+            ("[2001:db8::1]:5000", "[2001:db8::1]:5000", True),
+            ("[2001:db8::1]:5000", "[2001:db8::1]:5001", False),
+            ("[2001:db8::1]:5000", "[2001:db8::1]garbage", False),
+        ]
+        for host, no_proxy, expected in cases:
+            with self.subTest(host=host, no_proxy=no_proxy):
+                self.assertEqual(proxy_bypasses_registry_hosts({"HttpProxy": "", "HttpsProxy": "http://proxy:7890", "NoProxy": no_proxy}, [host]), expected)
+        self.assertFalse(proxy_bypasses_registry_hosts({"HttpProxy": "", "HttpsProxy": "http://proxy:7890", "NoProxy": HOST}, [HOST, "other.internal:5000"]))
+
+    def test_real_docker_proxy_shape_is_required_even_without_an_active_proxy(self):
+        direct = {"HttpProxy": "", "HttpsProxy": "", "NoProxy": ""}
+        self.assertTrue(proxy_bypasses_registry_hosts(direct, [HOST]))
+        bad = [{}, {"HTTPProxy": "http://proxy:7890", "HTTPSProxy": "", "NoProxy": ""}]
+        for key in direct:
+            bad.append({name: value for name, value in direct.items() if name != key})
+            for value in (None, False, [], {}):
+                bad.append({**direct, key: value})
+        for info in bad:
+            with self.subTest(info=info), self.assertRaisesRegex(RuntimeError, "invalid proxy information"):
+                proxy_bypasses_registry_hosts(info, [HOST])
+        self.assertFalse(proxy_bypasses_registry_hosts({**direct, "HttpProxy": "http://proxy:7890"}, [HOST]))
+
+    def test_only_complete_literal_host_authorities_are_accepted(self):
+        self.assertEqual(normalize_managed_registry_hosts([HOST, "Registry.Internal:5000", HOST, "[::1]:5000"]),
+                         [HOST, "[::1]:5000", "registry.internal:5000"])
+        for value in ("", " ", ":", "host:", "host:zero", "host:0", "host:65536", "host/", "http://host", "host?", "host#", "user@host", "*.internal", "10.0.0.0/8", "999.999.999.999", "[::1]garbage", "[::1]foo:80", "host\n"):
+            with self.subTest(value=value), self.assertRaises(LumaError):
+                normalize_managed_registry_hosts([value])
+
+    def test_unsupported_platform_and_invalid_check_only_do_not_execute(self):
+        executor = Mock()
+        for args in ({"os_name": "windows"}, {"os_name": "linux", "check_only": "false"}):
+            with self.subTest(args=args), self.assertRaises(LumaError):
+                ensure_managed_registry_access([HOST], executor=executor, **args)
+        executor.sudo.assert_not_called()
+
+    def test_linux_owner_requires_verified_readback(self):
+        executor = Mock()
+        executor.sudo.return_value = 'LUMA_MANAGED_REGISTRY_RESULT=' + json.dumps({"verified": True, "registries": [HOST], "changed": False, "dockerRestarted": False})
+        result = ensure_managed_registry_access([HOST], executor=executor, os_name="linux", check_only=True)
+        self.assertTrue(result["verified"])
+        self.assertIn("true <<'LUMA_REGISTRY_PY'", executor.sudo.call_args.args[0])
+        executor.sudo.return_value = 'LUMA_MANAGED_REGISTRY_RESULT=' + json.dumps({"verified": True, "registries": ["other:5000"]})
+        with self.assertRaisesRegex(LumaError, "invalid verification"):
+            ensure_managed_registry_access([HOST], executor=executor, os_name="linux")
 
 
 class RegistrySetupScriptTests(unittest.TestCase):
@@ -203,7 +270,7 @@ class RegistrySetupScriptTests(unittest.TestCase):
 
 
 class RegistryJoinIntegrationTests(unittest.TestCase):
-    def test_register_returns_policy_for_local_join(self):
+    def test_register_ignores_legacy_managed_registry_state_for_local_join(self):
         from luma.control.state import init_state, save_state
         from luma.control.server import handle_node_register
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
@@ -214,9 +281,9 @@ class RegistryJoinIntegrationTests(unittest.TestCase):
             state['managedRegistryTransports'] = {HOST: 'http'}
             save_state(state)
             result = handle_node_register(state['joinToken'], {'nodeName': 'ppt', 'region': 'cn'})
-            self.assertEqual(result['insecureRegistries'], [HOST])
+            self.assertEqual(result['insecureRegistries'], [])
 
-    def test_control_requires_registry_capable_agent(self):
+    def test_control_joins_without_managed_registry_capability(self):
         from luma.control.state import init_state, save_state
         from luma.control.server import handle_node_nomad_join
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
@@ -225,14 +292,14 @@ class RegistryJoinIntegrationTests(unittest.TestCase):
             state = init_state(domain='luma.example.com', cluster_id='test', overwrite=True)
             state['nomadRpcAddr'] = '100.64.0.1:4647'
             state['managedRegistryTransports'] = {HOST: 'http'}
-            state['nodes'] = {'ppt': {'region': 'cn', 'nodeId': 'agent-id', 'agent': {'status': 'ready', 'capabilities': ['nomad-join-registry-v1', 'managed-registry-access-v2']}}}
+            state['nodes'] = {'ppt': {'region': 'cn', 'nodeId': 'agent-id', 'agent': {'status': 'ready', 'capabilities': ['nomad-security-v1']}}}
             save_state(state)
             with patch('luma.control.server._run_node_agent_task', return_value={
                 'nodeName': 'ppt', 'nodeId': 'nomad-id', 'tailscaleIP': '100.64.0.2'}) as task:
                 handle_node_nomad_join(state['deployToken'], {'nodeName': 'ppt'})
             self.assertEqual(task.call_count, 1)
             self.assertEqual(task.call_args.args[2], 'join-nomad')
-            self.assertEqual(task.call_args.args[3]['insecureRegistries'], [HOST])
+            self.assertNotIn('insecureRegistries', task.call_args.args[3])
             self.assertEqual(task.call_args.kwargs['required_capability'], 'nomad-security-v1')
 
     def test_agent_join_forwards_registry_policy(self):

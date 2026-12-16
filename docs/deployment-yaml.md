@@ -218,11 +218,9 @@ services:
 
 Control checks these requirements per service before Compose preview and deployment. Unknown capabilities or init actions fail during parsing rather than being ignored silently.
 
-Common GitHub pattern: GitHub Actions pushes application images to private GHCR while the same repository publishes documentation or marketing pages via GitHub Pages. With a Builder Registry configured, GHCR credentials are used only for image copying and runtime nodes pull from the internal registry—no GitHub token is needed in the manifest, and GitHub Pages publishing is unaffected.
+Common GitHub pattern: GitHub Actions pushes application images to private GHCR while the same repository publishes documentation or marketing pages via GitHub Pages. Save GHCR pull credentials once with `luma registry login ghcr.io`, and Control injects task-scoped Docker registry authentication into rendered Nomad jobs without putting credentials in the manifest.
 
-Image fetching and runtime `proxy: true` are separate paths. `proxy: true` injects proxy variables only for outbound HTTP/HTTPS requests made by the running container. When a Builder Registry is configured, external source image access, process-level proxy handling, and `defaults.imageMirrors` fallback for Docker Hub-style images are handled by the builder rather than mutating runtime nodes' Docker egress proxy. Set `defaults.imageMirrors: []` to disable image mirror fallback.
-
-When the final image comes from a managed HTTP registry, deployment checks all eligible Docker target nodes before submitting the Nomad job and requires every agent to advertise `managed-registry-access-v2` before modifying any host configuration. Newer agents preserve v1/v2 compatibility and share the same remediation logic for older Control instances. Linux checks Docker's active proxy fields; OrbStack checks its native proxy settings and effective system proxy under `auto` mode rather than assuming the built-in broker address implies an external proxy. The manager performs read-only verification; config updates require an idle engine. See [Operations](operations.md#private-registries-on-new-nodes) for HTTP address scope, compatibility notes, and maintenance boundaries.
+Image fetching and runtime `proxy: true` are separate paths. `proxy: true` injects proxy variables only for outbound HTTP/HTTPS requests made by the running container. See [Operations](operations.md#private-registries-on-new-nodes) for private OCI registry notes.
 
 ## Building and deploying from a Git provider
 

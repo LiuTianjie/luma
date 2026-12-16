@@ -44,7 +44,7 @@ Passkey verification runs in the Control image, which installs the `control` ext
 | Applications | Inspect services, replicas, endpoints, live logs, resource metrics, configuration, secrets and version history (plus Grafana dashboards when Luma Observe is installed and frontend RUM when Luma Eye is installed). |
 | Deployments | Follow deployment history, plus remote Git builds and direct Builder console access when Luma Build is installed. |
 | Monitoring / Observability | Native alert incidents, Agent-backed resource metrics, alert rules and notification channels. Automatically expands with Platform health, App monitoring, Dashboard sharing (via Luma Observe) and Frontend RUM (via Luma Eye). |
-| Infrastructure | Manage nodes (including joining new ones and cleaning up their disks), regions, network routes, storage and registry images. |
+| Infrastructure | Manage nodes (including joining new ones and cleaning up their disks), regions, network routes and storage. |
 | Addons | Install, configure and uninstall optional official addons (Luma Build, Luma Observe, Luma Eye) with unified Control SSO and auto-managed internal secrets. See [Pluggable addons & SSO](addons.md). |
 | Settings | Manage secrets, registry credentials, Git credentials, sign-in (passkeys and browser sessions) and system maintenance (Control and agent upgrades). |
 | First install | Configure core cluster dependencies and verify them. |

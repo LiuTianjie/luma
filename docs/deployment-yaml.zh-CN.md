@@ -218,11 +218,9 @@ services:
 
 Control 会在 Compose 预览和部署前逐服务检查这些依赖。未知 capability 或初始化动作会在解析阶段直接报错，不会被静默忽略。
 
-常见 GitHub 场景：GitHub Actions 把应用镜像推到私有 GHCR，同一个仓库还可以用 GitHub Pages 发布文档或营销页。在上述 Builder Registry 链路中，GHCR 凭据供 Builder 复制源镜像，运行节点拉取内部镜像，不需要把 GitHub token 写进 manifest，也不影响 GitHub Pages 的静态站点发布。
+常见 GitHub 场景：GitHub Actions 把应用镜像推到私有 GHCR，同一个仓库还可以用 GitHub Pages 发布文档或营销页。通过 `luma registry login ghcr.io` 保存一次拉取凭据后，Control 会在渲染 Nomad Job 时注入任务级镜像认证，无需把凭据写进 manifest。
 
-镜像获取和服务运行时 `proxy: true` 是两条路径。`proxy: true` 只给容器里的出站 HTTP/HTTPS 请求注入代理。配置 Builder Registry 后，外部源镜像访问、进程级代理及 Docker Hub 风格镜像的 `defaults.imageMirrors` 回退由 Builder 负责；不会因为源仓库拉取失败就改运行节点的 Docker egress proxy。设置 `defaults.imageMirrors: []` 可以禁用镜像源回退。
-
-最终镜像使用托管 HTTP Registry 时，正式部署会在提交 Nomad job 前检查全部符合落点约束的 Docker 目标节点，并在修改任何配置前要求所有 agent 声明 `managed-registry-access-v2`。新 agent 保留 v1/v2 并共用同一修正实现，兼容仍要求 v1 的旧 Control。Linux 使用 Docker 实际代理字段；OrbStack 使用其原生代理设置及 `auto` 模式下的系统有效代理，不能仅凭内置 broker 地址判断外部代理。Manager 只做只读验证；配置修改要求空闲引擎。具体 HTTP 地址范围、历史兼容例外和维护边界见[运维说明](operations.zh-CN.md#private-registries-on-new-nodes)。
+镜像获取和服务运行时 `proxy: true` 是两条路径。`proxy: true` 只给容器里的出站 HTTP/HTTPS 请求注入代理。私有 OCI 镜像仓库说明见[运维说明](operations.zh-CN.md#private-registries-on-new-nodes)。
 
 ## 从 Git provider 构建部署 {#building-and-deploying-from-a-git-provider}
 

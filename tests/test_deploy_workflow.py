@@ -74,19 +74,19 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertEqual(saved['lastSuccess']['recipe'], saved['recipe'])
 
     def test_same_workflow_repeats_without_confirmation(self):
-        self.record('import', 'acme/app', '--ref', 'main')
-        code, _, error, prompt = self.invoke('import', 'acme/app', '--ref', 'main', '--timeout', '40')
+        self.record('deploy', '.luma.yml')
+        code, _, error, prompt = self.invoke('deploy', '.luma.yml', '--timeout', '40')
         self.assertEqual(code, 0, error)
         prompt.assert_not_called()
-        self.client.build_deploy_events.assert_called_once()
+        self.client.deploy_events.assert_called_once()
 
-    def test_changed_ref_stops_before_build_and_keeps_record(self):
-        old = self.record('import', 'acme/app', '--ref', 'main', source='cli-success')
-        code, _, error, _ = self.invoke('import', 'acme/app', '--ref', 'dev', '--format', 'json')
+    def test_changed_option_stops_before_deploy_and_keeps_record(self):
+        old = self.record('deploy', '.luma.yml', source='cli-success')
+        code, _, error, _ = self.invoke('deploy', '.luma.yml', '--skip-dns', '--format', 'json')
         self.assertEqual(code, 1)
-        self.assertIn('ref', error)
+        self.assertIn('skip_dns', error)
         self.assertIn('--accept-workflow-change', error)
-        self.client.build_deploy_events.assert_not_called()
+        self.client.deploy_events.assert_not_called()
         self.client.record_workflow.assert_not_called()
         self.assertEqual(handle_workflow_get(self.token, 'app')['workflow'], old)
 
@@ -153,65 +153,66 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertEqual(handle_workflow_get(self.token, 'app')['workflow']['recipe']['method'], 'compose-deploy')
 
-    def test_retry_does_not_bypass_prior_local_build_workflow(self):
-        self.record('build', 'local', '.', selector={'repoUrl': 'https://github.com/acme/app.git'})
-        self.client.get_build.return_value = {'run': {'mode': 'local', 'request': {'repoUrl': 'https://github.com/acme/app.git'}, 'result': {'service': 'app'}}}
+    def test_retired_retry_and_import_cli_return_deprecation_errors_while_legacy_recipes_check_cleanly(self):
+        self.record('build', 'local', '.', selector={'repoUrl': 'git@github.com:acme/app.git'})
         code, _, error, _ = self.invoke('build', 'retry', 'local-id')
         self.assertEqual(code, 1)
-        self.assertIn('local-build', error)
+        self.assertIn('luma builder retry', error)
         self.client.retry_build.assert_not_called()
 
-    def test_first_retry_is_allowed_and_records_its_parameters(self):
-        self.client.get_build.return_value = {'run': {'request': {'repoUrl': 'https://github.com/acme/app.git', 'ref': 'main', 'gitToken': 'never-save-this'}}}
-        self.client.retry_build.return_value = {'service': 'app', 'buildRunId': 'build-id'}
-        code, _, error, _ = self.invoke('build', 'retry', 'build-id')
-        self.assertEqual(code, 0, error)
-        record = handle_workflow_get(self.token, 'app')['workflow']
+        code, _, error, _ = self.invoke('import', 'acme/app')
+        self.assertEqual(code, 1)
+        self.assertIn('luma builder submit', error)
+        self.client.build_deploy_events.assert_not_called()
+
+        # Existing recorded legacy recipes still compare cleanly in Control.
+        check = handle_workflow_check(self.token, {'recipe': self.recipe('import', 'acme/app')})
+        self.assertEqual(check['status'], 'confirmation-required')
+        self.assertTrue(any(d.get('field') == 'method' and d.get('previous') == 'local-build' for d in check['differences']))
+
+    def test_retry_recipe_redacts_git_token_and_matches_import_recipe(self):
+        args = build_parser().parse_args(['--no-env', 'build', 'retry', 'build-id'])
+        args._workflow_retry_run = {'request': {'repoUrl': 'https://github.com/acme/app.git', 'ref': 'main', 'gitToken': 'never-save-this'}}
+        recipe = make_recipe(args)
+        record = handle_workflow_record(self.token, {'name': 'app', 'recipe': recipe, 'source': 'cli-success'})['workflow']
         self.assertEqual(record['recipe']['retryParameters']['ref'], 'main')
         self.assertNotIn('never-save-this', json.dumps(record))
         result = handle_workflow_check(self.token, {'recipe': self.recipe('import', 'acme/app', '--ref', 'main')})
         self.assertEqual(result['status'], 'match')
 
-    def test_remote_import_discovers_prior_local_recipe_by_repo(self):
-        self.record('build', 'local', '.', selector={'repoUrl': 'git@github.com:acme/app.git'})
-        code, _, error, _ = self.invoke('import', 'acme/app')
-        self.assertEqual(code, 1)
-        self.assertIn('local-build', error)
-        self.client.build_deploy_events.assert_not_called()
-
     def test_accept_flag_allows_change_and_success_updates_record(self):
-        self.record('import', 'acme/app', '--ref', 'main', note='Use the remote Builder')
-        code, _, error, _ = self.invoke('import', 'acme/app', '--ref', 'dev', '--accept-workflow-change')
+        self.record('deploy', '.luma.yml', note='Use image deploy')
+        code, _, error, _ = self.invoke('deploy', '.luma.yml', '--skip-dns', '--accept-workflow-change')
         self.assertEqual(code, 0, error)
         saved = handle_workflow_get(self.token, 'app')['workflow']
-        self.assertIn('dev', saved['recipe']['argv'])
-        self.assertEqual(saved['note'], 'Use the remote Builder')
-        self.assertEqual(saved['lastSuccess']['buildId'], 'build-new')
+        self.assertIn('--skip-dns', saved['recipe']['argv'])
+        self.assertEqual(saved['note'], 'Use image deploy')
+        self.assertEqual(saved['lastSuccess']['recipe'], saved['recipe'])
 
     def test_interactive_rejection_does_not_deploy(self):
-        self.record('import', 'acme/app', '--ref', 'main')
-        code, _, _, prompt = self.invoke('import', 'acme/app', '--ref', 'dev', interactive=True, answer='')
+        self.record('deploy', '.luma.yml')
+        code, _, _, prompt = self.invoke('deploy', '.luma.yml', '--skip-dns', interactive=True, answer='')
         self.assertEqual(code, 1)
         prompt.assert_called_once()
-        self.client.build_deploy_events.assert_not_called()
+        self.client.deploy_events.assert_not_called()
 
     def test_interactive_confirmation_deploys(self):
-        self.record('import', 'acme/app', '--ref', 'main')
-        code, _, error, prompt = self.invoke('import', 'acme/app', '--ref', 'dev', interactive=True, answer='yes')
+        self.record('deploy', '.luma.yml')
+        code, _, error, prompt = self.invoke('deploy', '.luma.yml', '--skip-dns', interactive=True, answer='yes')
         self.assertEqual(code, 0, error)
         prompt.assert_called_once()
-        self.client.build_deploy_events.assert_called_once()
+        self.client.deploy_events.assert_called_once()
 
     def test_json_never_prompts_even_with_a_tty(self):
-        self.record('import', 'acme/app', '--ref', 'main')
-        code, _, _, prompt = self.invoke('import', 'acme/app', '--ref', 'dev', '--format', 'json', interactive=True)
+        self.record('deploy', '.luma.yml')
+        code, _, _, prompt = self.invoke('deploy', '.luma.yml', '--skip-dns', '--format', 'json', interactive=True)
         self.assertEqual(code, 1)
         prompt.assert_not_called()
 
     def test_confirmed_but_failed_deploy_preserves_last_success(self):
-        old = self.record('import', 'acme/app', '--ref', 'main', source='cli-success')
-        self.client.build_deploy_events.side_effect = LumaError('build failed')
-        code, _, _, _ = self.invoke('import', 'acme/app', '--ref', 'dev', '--accept-workflow-change')
+        old = self.record('deploy', '.luma.yml', source='cli-success')
+        self.client.deploy_events.side_effect = LumaError('deploy failed')
+        code, _, _, _ = self.invoke('deploy', '.luma.yml', '--skip-dns', '--accept-workflow-change')
         self.assertEqual(code, 1)
         self.assertEqual(handle_workflow_get(self.token, 'app')['workflow'], old)
         self.client.record_workflow.assert_not_called()
@@ -250,10 +251,10 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(output)['result']['workflow']['note'], 'Remote build only')
 
     def test_run_reuses_recipe_without_shell_and_restores_cwd(self):
-        self.record('import', 'acme/app', '--ref', 'main')
+        self.record('deploy', '.luma.yml', '--skip-dns')
         code, _, error, _ = self.invoke('workflow', 'run', 'app', '--path', str(self.root))
         self.assertEqual(code, 0, error)
-        self.assertEqual(self.client.build_deploy_events.call_args.kwargs['ref'], 'main')
+        self.assertTrue(self.client.deploy_events.call_args.kwargs['skip_dns'])
         self.assertEqual(Path.cwd(), self.root)
 
     def test_credentials_and_env_contents_are_not_recorded(self):

@@ -282,28 +282,6 @@ class GithubImportTests(unittest.TestCase):
         self.assertEqual(normalize_import_repo_url("https://gcode.example.com/acme/app.git"), "https://gcode.example.com/acme/app.git")
         self.assertEqual(normalize_import_repo_url("github.com/acme"), "github.com/acme")
 
-    def test_build_image_credentials_injected_at_lease_not_stored(self):
-        # Security: gitToken / registryAuth must never be persisted in the build
-        # payload; they are added only when the task is leased to the agent.
-        from luma.control.server import _agent_task_lease_payload
-
-        state = {
-            "gitProviders": {
-                "github:personal": {"type": "github", "account": "personal", "username": "octo", "token": "ghp_secret"}
-            },
-            "registries": {"build-1:5000": {"username": "u", "password": "p", "serverAddress": "build-1:5000"}},
-        }
-        stored_payload = {"repoUrl": "https://github.com/acme/app", "gitProviderId": "github:personal", "pushHost": "build-1:5000", "repo": "acme/app"}
-        # the stored payload itself carries no credentials
-        self.assertNotIn("gitToken", stored_payload)
-        self.assertNotIn("registryAuth", stored_payload)
-        leased = _agent_task_lease_payload(state, {"action": "build-image", "payload": stored_payload})
-        self.assertEqual(leased.get("gitToken"), "ghp_secret")
-        self.assertEqual((leased.get("registryAuth") or {}).get("username"), "u")
-        # original stored payload is untouched (no mutation back into state)
-        self.assertNotIn("gitToken", stored_payload)
-        self.assertNotIn("registryAuth", stored_payload)
-
     def test_mirror_registry_credentials_injected_at_lease_not_stored(self):
         from luma.control.server import _agent_task_lease_payload
 
@@ -328,75 +306,6 @@ class GithubImportTests(unittest.TestCase):
 
         self.assertEqual(leased["registryAuth"]["password"], "registry-secret")
         self.assertNotIn("registryAuth", stored_payload)
-
-    def test_runtime_cache_credentials_are_leased_for_source_and_destination(self):
-        from luma.control.server import _agent_task_lease_payload
-
-        state = {
-            "registries": {
-                "private.example.com": {
-                    "username": "source-user",
-                    "password": "source-secret",
-                    "serverAddress": "private.example.com",
-                },
-                "builder:5000": {
-                    "username": "cache-user",
-                    "password": "cache-secret",
-                    "serverAddress": "builder:5000",
-                },
-            }
-        }
-        stored_payload = {
-            "sourceImage": "private.example.com/acme/api:latest",
-            "pushImage": "builder:5000/luma-cache/private.example.com/acme/api:cache",
-        }
-
-        leased = _agent_task_lease_payload(
-            state,
-            {"action": "cache-runtime-image", "payload": stored_payload},
-        )
-
-        self.assertEqual(leased["sourceRegistryAuth"]["password"], "source-secret")
-        self.assertEqual(leased["destinationRegistryAuth"]["password"], "cache-secret")
-        self.assertNotIn("sourceRegistryAuth", stored_payload)
-        self.assertNotIn("destinationRegistryAuth", stored_payload)
-
-    def test_build_image_credentials_fall_back_to_legacy_github_token_secret(self):
-        from luma.control.server import _agent_task_lease_payload
-
-        state = {"secrets": {"GITHUB_TOKEN": "ghp_legacy"}}
-        leased = _agent_task_lease_payload(
-            state,
-            {"action": "build-image", "payload": {"repoUrl": "https://github.com/acme/app", "pushHost": "build-1:5000", "repo": "acme/app"}},
-        )
-        self.assertEqual(leased.get("gitToken"), "ghp_legacy")
-
-    def test_build_image_credentials_do_not_fallback_when_provider_selected_but_missing(self):
-        from luma.control.server import _agent_task_lease_payload
-
-        state = {"secrets": {"GITHUB_TOKEN": "ghp_legacy"}}
-        leased = _agent_task_lease_payload(
-            state,
-            {
-                "action": "build-image",
-                "payload": {"repoUrl": "https://github.com/acme/app", "gitProviderId": "github:missing", "pushHost": "build-1:5000", "repo": "acme/app"},
-            },
-        )
-        self.assertNotIn("gitToken", leased)
-
-    def test_build_image_credentials_inject_provider_username(self):
-        from luma.control.server import _agent_task_lease_payload
-
-        state = {"gitProviders": {"gitea:lin": {"type": "gitea", "account": "lin", "username": "lin", "token": "gitea_secret"}}}
-        leased = _agent_task_lease_payload(
-            state,
-            {
-                "action": "build-image",
-                "payload": {"repoUrl": "https://git.example.com:3000/acme/app", "gitProviderId": "gitea:lin", "pushHost": "build-1:5000", "repo": "acme/app"},
-            },
-        )
-        self.assertEqual(leased.get("gitToken"), "gitea_secret")
-        self.assertEqual(leased.get("gitUsername"), "lin")
 
     def test_clone_uses_configured_git_username_for_https_token(self):
         from luma import gitops
@@ -821,7 +730,7 @@ class GithubImportTests(unittest.TestCase):
                 result = _wait_node_agent_task("task-1", "builder", "build-image", timeout=1, progress=lambda event: events.append(event))
 
                 self.assertEqual(result["image"], "100.64.0.70:5000/acme/app:abc123")
-                self.assertEqual([event["name"] for event in events], ["Build image"] * 3)
+                self.assertEqual([event["name"] for event in events], ["Agent task"] * 3)
                 self.assertTrue(all(event["status"] == "progress" for event in events))
                 self.assertIn("discarded", events[0]["message"])
                 self.assertIn("recreating", events[1]["message"])
@@ -865,7 +774,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertNotIn("registryAuth", leased)
 
     def test_safe_image_repo_rejects_bad_input(self):
-        from luma.agent import _safe_image_repo
+        from luma.docker_build import _safe_image_repo
         from luma.errors import LumaError
 
         self.assertEqual(_safe_image_repo("acme/app"), "acme/app")
@@ -874,7 +783,7 @@ class GithubImportTests(unittest.TestCase):
                 _safe_image_repo(bad)
 
     def test_safe_registry_host(self):
-        from luma.agent import _safe_registry_host
+        from luma.docker_build import _safe_registry_host
         from luma.errors import LumaError
 
         self.assertEqual(_safe_registry_host("node-1:5000"), "node-1:5000")
@@ -883,7 +792,7 @@ class GithubImportTests(unittest.TestCase):
             _safe_registry_host("bad host:5000")
 
     def test_safe_repo_subpath_blocks_escape(self):
-        from luma.agent import _safe_repo_subpath
+        from luma.docker_build import _safe_repo_subpath
         from luma.errors import LumaError
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -893,248 +802,54 @@ class GithubImportTests(unittest.TestCase):
             with self.assertRaises(LumaError):
                 _safe_repo_subpath(root, "../../etc/passwd")
 
-    def test_build_image_discovers_luma_manifest_outside_repo_root(self):
-        from luma.agent import build_image
-
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "deploy").mkdir(parents=True)
-            (dest / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-            (dest / "deploy" / "app.luma.yml").write_text(
-                "name: nested-app\nimage: placeholder\nregion: cn\nexposure: none\n",
-                encoding="utf-8",
-            )
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch("luma.gitops.head_commit", return_value="abc123"), patch(
-            "luma.agent._docker_binary", return_value="docker"
-        ), patch("luma.agent._docker_buildx_available", return_value=True), patch(
-            "luma.agent._ensure_buildx_builder", return_value="luma-builder"
-        ), patch("luma.agent._run_process_streaming", return_value=completed):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        self.assertIn("name: nested-app", result["manifest"])
-        self.assertRegex(result["image"], r"^100\.64\.0\.70:5000/acme/app:abc123-[a-f0-9]{16}$")
-
-    def test_remote_build_attempts_do_not_overwrite_same_commit_images(self):
-        from luma.agent import build_image
-
-        for kind in ("service", "compose"):
-            with self.subTest(kind=kind):
-                def fake_clone(_url, dest, **_kwargs):
-                    dest.mkdir(parents=True)
-                    (dest / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-                    if kind == "compose":
-                        (dest / "luma.compose.yml").write_text(
-                            "name: app\ncompose: docker-compose.yml\nregion: cn\n", encoding="utf-8"
-                        )
-                        (dest / "docker-compose.yml").write_text(
-                            "services:\n  web:\n    build: .\n    image: acme/app:local\n"
-                            "  worker:\n    image: acme/app:local\n", encoding="utf-8"
-                        )
-                    else:
-                        (dest / ".luma.yml").write_text(
-                            "name: app\nimage: placeholder\nregion: cn\nexposure: none\n", encoding="utf-8"
-                        )
-
-                with patch("luma.gitops.clone", side_effect=fake_clone), patch(
-                    "luma.gitops.head_commit", return_value="abc123"
-                ), patch("luma.agent._docker_binary", return_value="docker"), patch(
-                    "luma.agent._docker_buildx_available", return_value=True
-                ), patch("luma.agent._ensure_buildx_builder", return_value="luma-builder"), patch(
-                    "luma.agent._run_process_streaming", return_value=Mock(code=0, output="pushed\n")
-                ) as build:
-                    results = [build_image({
-                        "repoUrl": "https://github.com/acme/app", "ref": ref,
-                        "registryHost": "registry:5000", "pushHost": "registry:5000", "repo": "acme/app",
-                    }) for ref in ("main", "dev", "main")]
-
-                self.assertEqual(len({result["image"] for result in results}), 3)
-                for result, call in zip(results, build.call_args_list):
-                    self.assertEqual(result["sha"], "abc123")
-                    self.assertRegex(result["image"], r"^registry:5000/acme/app:abc123-[a-f0-9]{16}$")
-                    command = call.args[0]
-                    self.assertEqual(command[command.index("-t") + 1], result["image"])
-                    if kind == "compose":
-                        services = yaml.safe_load(result["composeContent"])["services"]
-                        self.assertEqual(services["web"]["image"], result["image"])
-                        self.assertEqual(services["worker"]["image"], result["image"])
-
-    def test_build_image_prefers_root_manifest_over_nested_compose_manifest(self):
-        from luma.agent import build_image
-
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "examples").mkdir(parents=True)
-            (dest / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-            (dest / ".luma.yml").write_text(
-                "name: root-app\nimage: placeholder\nregion: cn\nexposure: none\n",
-                encoding="utf-8",
-            )
-            (dest / "examples" / "luma.compose.yml").write_text(
-                "name: example-stack\ncompose: docker-compose.yml\nregion: cn\n",
-                encoding="utf-8",
-            )
-            (dest / "examples" / "docker-compose.yml").write_text(
-                "services:\n  web:\n    image: nginx:alpine\n",
-                encoding="utf-8",
-            )
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch("luma.gitops.head_commit", return_value="abc123"), patch(
-            "luma.agent._docker_binary", return_value="docker"
-        ), patch("luma.agent._docker_buildx_available", return_value=True), patch(
-            "luma.agent._ensure_buildx_builder", return_value="luma-builder"
-        ), patch("luma.agent._run_process_streaming", return_value=completed):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        self.assertEqual(result["kind"], "service")
-        self.assertIn("name: root-app", result["manifest"])
-
-    def test_build_image_discovers_nested_compose_manifest_and_rewrites_build_services(self):
-        from luma.agent import build_image
-
-        def fake_clone(_url, dest, **_kwargs):
-            deploy = dest / "deploy"
-            (deploy / "web").mkdir(parents=True)
-            (deploy / "prod.luma.compose.yml").write_text(
-                "name: app-stack\ncompose: docker-compose.yml\nregion: cn\nservices:\n  web:\n    exposure: none\n",
-                encoding="utf-8",
-            )
-            (deploy / "docker-compose.yml").write_text(
-                "services:\n  web:\n    build:\n      context: ./web\n      dockerfile: Dockerfile\n      platform: linux/amd64\n  redis:\n    image: redis:7-alpine\n",
-                encoding="utf-8",
-            )
-            (deploy / "web" / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch("luma.gitops.head_commit", return_value="abc123"), patch(
-            "luma.agent._docker_binary", return_value="docker"
-        ), patch("luma.agent._docker_buildx_available", return_value=True), patch(
-            "luma.agent._ensure_buildx_builder", return_value="luma-builder"
-        ), patch("luma.agent._run_process_streaming", return_value=completed):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        compose = yaml.safe_load(result["composeContent"])
-        self.assertEqual(result["kind"], "compose")
-        self.assertIn("name: app-stack", result["manifest"])
-        self.assertRegex(compose["services"]["web"]["image"], r"^100\.64\.0\.70:5000/acme/app:abc123-[a-f0-9]{16}$")
-        self.assertNotIn("build", compose["services"]["web"])
-        self.assertEqual(compose["services"]["redis"]["image"], "redis:7-alpine")
-
-    def test_build_image_passes_literal_compose_build_args_to_buildx(self):
-        from luma.agent import build_image
-
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "web").mkdir(parents=True)
-            (dest / "luma.compose.yml").write_text(
-                "name: app-stack\ncompose: docker-compose.yml\nregion: cn\n",
-                encoding="utf-8",
-            )
-            (dest / "docker-compose.yml").write_text(
-                "services:\n"
-                "  web:\n"
-                "    build:\n"
-                "      context: ./web\n"
-                "      args:\n"
-                "        NEXT_PUBLIC_UPLOAD_ORIGIN: https://uploads.example.com\n",
-                encoding="utf-8",
-            )
-            (dest / "web" / "Dockerfile").write_text(
-                "FROM busybox\n", encoding="utf-8"
-            )
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch(
-            "luma.gitops.head_commit", return_value="abc123"
-        ), patch("luma.agent._docker_binary", return_value="docker"), patch(
-            "luma.agent._docker_buildx_available", return_value=True
-        ), patch("luma.agent._ensure_buildx_builder", return_value="luma-builder"), patch(
-            "luma.agent._run_process_streaming", return_value=completed
-        ) as run:
-            build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        command = run.call_args.args[0]
-        index = command.index("--build-arg")
-        self.assertEqual(
-            command[index + 1],
-            "NEXT_PUBLIC_UPLOAD_ORIGIN=https://uploads.example.com",
-        )
-
-    def test_build_image_rejects_environment_inherited_compose_build_args(self):
-        from luma.agent import build_image
+    def test_manifest_discovery_handles_nested_root_priority_compose_and_ambiguity(self):
+        from luma.docker_build import _find_luma_deployment_manifest
         from luma.errors import LumaError
 
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "web").mkdir(parents=True)
-            (dest / "luma.compose.yml").write_text(
-                "name: app-stack\ncompose: docker-compose.yml\nregion: cn\n",
-                encoding="utf-8",
-            )
-            (dest / "docker-compose.yml").write_text(
-                "services:\n"
-                "  web:\n"
-                "    build:\n"
-                "      context: ./web\n"
-                "      args:\n"
-                "        PRIVATE_VALUE:\n",
-                encoding="utf-8",
-            )
-            (dest / "web" / "Dockerfile").write_text(
-                "FROM busybox\n", encoding="utf-8"
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deploy").mkdir(parents=True)
+            nested = root / "deploy" / "app.luma.yml"
+            nested.write_text("name: nested-app\nimage: placeholder\nregion: cn\nexposure: none\n", encoding="utf-8")
+            kind, path = _find_luma_deployment_manifest(root)
+            self.assertEqual((kind, path), ("service", nested.resolve()))
 
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch(
-            "luma.gitops.head_commit", return_value="abc123"
-        ), patch("luma.agent._docker_binary", return_value="docker"), patch(
-            "luma.agent._docker_buildx_available", return_value=True
-        ), patch("luma.agent._ensure_buildx_builder", return_value="luma-builder"):
-            with self.assertRaisesRegex(LumaError, "must declare a literal value"):
-                build_image(
-                    {
-                        "repoUrl": "https://github.com/acme/app",
-                        "registryHost": "100.64.0.70:5000",
-                        "pushHost": "localhost:5000",
-                        "repo": "acme/app",
-                    }
-                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "examples").mkdir(parents=True)
+            root_manifest = root / ".luma.yml"
+            root_manifest.write_text("name: root-app\nimage: placeholder\nregion: cn\nexposure: none\n", encoding="utf-8")
+            (root / "examples" / "luma.compose.yml").write_text("name: example-stack\ncompose: docker-compose.yml\nregion: cn\n", encoding="utf-8")
+            (root / "examples" / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:alpine\n", encoding="utf-8")
+            kind, path = _find_luma_deployment_manifest(root)
+            self.assertEqual((kind, path), ("service", root_manifest.resolve()))
 
-    def test_build_image_rewrites_services_reusing_a_built_compose_image(self):
-        from luma.agent import build_image
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compose_sidecar = root / "docker-compose.luma.yml"
+            compose_sidecar.write_text("name: app-stack\ncompose: docker-compose.yml\nregion: cn\nservices:\n  web:\n    exposure: none\n", encoding="utf-8")
+            (root / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:alpine\n", encoding="utf-8")
+            kind, path = _find_luma_deployment_manifest(root)
+            self.assertEqual((kind, path), ("compose", compose_sidecar.resolve()))
 
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "web").mkdir(parents=True)
-            (dest / "luma.compose.yml").write_text(
-                "name: app-stack\ncompose: docker-compose.yml\nregion: home\n",
-                encoding="utf-8",
-            )
-            (dest / "docker-compose.yml").write_text(
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".luma.yml").write_text("name: app\nregion: cn\nbuild: {}\n", encoding="utf-8")
+            (root / "luma.compose.yml").write_text("name: app-stack\ncompose: docker-compose.yml\nregion: cn\n", encoding="utf-8")
+            (root / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:alpine\n", encoding="utf-8")
+            with self.assertRaisesRegex(LumaError, "multiple Luma deployment manifests"):
+                _find_luma_deployment_manifest(root)
+
+    def test_compose_build_rewrites_services_passes_literal_args_and_rejects_env_inherited_args(self):
+        from luma.docker_build import _build_compose_images
+        from luma.errors import LumaError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "web").mkdir(parents=True)
+            sidecar = root / "luma.compose.yml"
+            sidecar.write_text("name: app-stack\ncompose: docker-compose.yml\nregion: home\n", encoding="utf-8")
+            (root / "docker-compose.yml").write_text(
                 "x-app-image: &app-image registry.example/acme/app:latest\n"
                 "services:\n"
                 "  web:\n"
@@ -1143,119 +858,78 @@ class GithubImportTests(unittest.TestCase):
                 "      context: ./web\n"
                 "      dockerfile: Dockerfile\n"
                 "      x-luma-repo: acme/app\n"
+                "      args:\n"
+                "        NEXT_PUBLIC_UPLOAD_ORIGIN: https://uploads.example.com\n"
                 "  worker:\n"
-                "    image: *app-image\n",
+                "    image: *app-image\n"
+                "  redis:\n"
+                "    image: redis:7-alpine\n",
                 encoding="utf-8",
             )
-            (dest / "web" / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch(
-            "luma.gitops.head_commit", return_value="abc123"
-        ), patch("luma.agent._docker_binary", return_value="docker"), patch(
-            "luma.agent._docker_buildx_available", return_value=True
-        ), patch("luma.agent._ensure_buildx_builder", return_value="luma-builder"), patch(
-            "luma.agent._run_process_streaming", return_value=completed
-        ):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        compose = yaml.safe_load(result["composeContent"])
-        expected = result["image"]
-        self.assertRegex(expected, r"^100\.64\.0\.70:5000/acme/app:abc123-[a-f0-9]{16}$")
-        self.assertEqual(compose["services"]["web"]["image"], expected)
-        self.assertEqual(compose["services"]["worker"]["image"], expected)
-        self.assertEqual(
-            result["imageAliases"],
-            {"registry.example/acme/app:latest": expected},
-        )
-
-    def test_build_image_treats_docker_compose_luma_yml_as_compose_manifest(self):
-        from luma.agent import build_image
-
-        def fake_clone(_url, dest, **_kwargs):
-            (dest / "web").mkdir(parents=True)
-            (dest / "docker-compose.luma.yml").write_text(
-                "name: app-stack\ncompose: docker-compose.yml\nregion: cn\nservices:\n  web:\n    exposure: none\n",
-                encoding="utf-8",
-            )
-            (dest / "docker-compose.yml").write_text(
-                "services:\n  web:\n    build:\n      context: ./web\n      dockerfile: Dockerfile\n",
-                encoding="utf-8",
-            )
-            (dest / "web" / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-
-        completed = Mock(code=0, output="built\n")
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch("luma.gitops.head_commit", return_value="abc123"), patch(
-            "luma.agent._docker_binary", return_value="docker"
-        ), patch("luma.agent._docker_buildx_available", return_value=True), patch(
-            "luma.agent._ensure_buildx_builder", return_value="luma-builder"
-        ), patch("luma.agent._run_process_streaming", return_value=completed):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app",
-                    "registryHost": "100.64.0.70:5000",
-                    "pushHost": "localhost:5000",
-                    "repo": "acme/app",
-                }
-            )
-
-        compose = yaml.safe_load(result["composeContent"])
-        self.assertEqual(result["kind"], "compose")
-        self.assertIn("name: app-stack", result["manifest"])
-        self.assertRegex(compose["services"]["web"]["image"], r"^100\.64\.0\.70:5000/acme/app:abc123-[a-f0-9]{16}$")
-        self.assertNotIn("build", compose["services"]["web"])
-
-    def test_build_image_rejects_ambiguous_same_priority_luma_manifests(self):
-        from luma.agent import build_image
-        from luma.errors import LumaError
-
-        def fake_clone(_url, dest, **_kwargs):
-            dest.mkdir(parents=True, exist_ok=True)
-            (dest / ".luma.yml").write_text("name: app\nregion: cn\nbuild: {}\n", encoding="utf-8")
-            (dest / "luma.compose.yml").write_text("name: app-stack\ncompose: docker-compose.yml\nregion: cn\n", encoding="utf-8")
-            (dest / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:alpine\n", encoding="utf-8")
-            (dest / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
-
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch("luma.gitops.head_commit", return_value="abc123"), patch(
-            "luma.agent._docker_binary", return_value="docker"
-        ), patch("luma.agent._docker_buildx_available", return_value=True):
-            with self.assertRaisesRegex(LumaError, "multiple Luma deployment manifests"):
-                build_image(
-                    {
-                        "repoUrl": "https://github.com/acme/app",
-                        "registryHost": "100.64.0.70:5000",
-                        "pushHost": "localhost:5000",
-                        "repo": "acme/app",
-                    }
+            (root / "web" / "Dockerfile").write_text("FROM busybox\n", encoding="utf-8")
+            completed = Mock(code=0, output="built\n")
+            with patch("luma.docker_build._ensure_buildx_builder", return_value="luma-builder"), patch(
+                "luma.docker_build._run_process_streaming", return_value=completed
+            ) as run:
+                result = _build_compose_images(
+                    src=root,
+                    sidecar_path=sidecar,
+                    docker="docker",
+                    docker_config=root / "auth",
+                    registry_host="100.64.0.70:5000",
+                    push_host="localhost:5000",
+                    repo="acme/app",
+                    sha="abc123",
+                    proxy="",
+                    build_timeout=600,
+                    payload={"repoUrl": "https://github.com/acme/app"},
                 )
 
-    def test_buildx_capability_advertised_when_present(self):
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--build-arg") + 1], "NEXT_PUBLIC_UPLOAD_ORIGIN=https://uploads.example.com")
+            compose = yaml.safe_load(result["composeContent"])
+            expected = "100.64.0.70:5000/acme/app:abc123"
+            self.assertEqual(compose["services"]["web"]["image"], expected)
+            self.assertNotIn("build", compose["services"]["web"])
+            self.assertEqual(compose["services"]["worker"]["image"], expected)
+            self.assertEqual(compose["services"]["redis"]["image"], "redis:7-alpine")
+            self.assertEqual(result["imageAliases"], {"registry.example/acme/app:latest": expected})
+
+            (root / "docker-compose.yml").write_text(
+                "services:\n  web:\n    build:\n      context: ./web\n      args:\n        PRIVATE_VALUE:\n",
+                encoding="utf-8",
+            )
+            with patch("luma.docker_build._ensure_buildx_builder", return_value="luma-builder"):
+                with self.assertRaisesRegex(LumaError, "must declare a literal value"):
+                    _build_compose_images(
+                        src=root,
+                        sidecar_path=sidecar,
+                        docker="docker",
+                        docker_config=root / "auth",
+                        registry_host="100.64.0.70:5000",
+                        push_host="localhost:5000",
+                        repo="acme/app",
+                        sha="abc123",
+                        proxy="",
+                        build_timeout=600,
+                        payload={},
+                    )
+
+    def test_buildx_detection_and_retired_agent_capability(self):
         import luma.agent as agent
+        import luma.docker_build as docker_build
 
-        agent._BUILDX_AVAILABLE = None
-        with patch("luma.agent.shutil.which", return_value="/usr/bin/docker-buildx"), patch("luma.agent.os.path.isfile", return_value=True):
-            caps = agent.node_agent_capabilities("linux")
-        agent._BUILDX_AVAILABLE = None
-        self.assertIn("docker-build", caps)
-
-    def test_buildx_capability_absent_when_missing(self):
-        import luma.agent as agent
-
-        agent._BUILDX_AVAILABLE = None
-        with patch("luma.agent.shutil.which", return_value=None), patch("luma.agent.os.path.isfile", return_value=False):
-            caps = agent.node_agent_capabilities("linux")
-        agent._BUILDX_AVAILABLE = None
-        self.assertNotIn("docker-build", caps)
+        docker_build._BUILDX_AVAILABLE = None
+        with patch("luma.docker_build.shutil.which", return_value="/usr/bin/docker-buildx"), patch("luma.docker_build.os.path.isfile", return_value=True):
+            self.assertTrue(docker_build._docker_buildx_available())
+        docker_build._BUILDX_AVAILABLE = None
+        with patch("luma.docker_build.shutil.which", return_value=None), patch("luma.docker_build.os.path.isfile", return_value=False):
+            self.assertFalse(docker_build._docker_buildx_available())
+        docker_build._BUILDX_AVAILABLE = None
+        self.assertNotIn("docker-build", agent.node_agent_capabilities("linux"))
 
     def test_buildx_builder_quotes_no_proxy_commas_for_driver_opt(self):
-        from luma.agent import _ensure_buildx_builder, _buildx_driver_opt
+        from luma.docker_build import _ensure_buildx_builder, _buildx_driver_opt
 
         self.assertEqual(_buildx_driver_opt("env.NO_PROXY=localhost,127.0.0.1"), '"env.NO_PROXY=localhost,127.0.0.1"')
 
@@ -1281,7 +955,7 @@ class GithubImportTests(unittest.TestCase):
                 )
             return Mock(returncode=0, stdout="created\n")
 
-        with patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             builder = _ensure_buildx_builder(
                 "docker",
                 proxy="http://127.0.0.1:7890",
@@ -1295,7 +969,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertNotIn("env.NO_PROXY=localhost,127.0.0.1,100.64.0.70:5000", create_cmd)
 
     def test_buildx_builder_uses_docker_config_env_for_every_step(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         calls = []
         inspect_count = 0
@@ -1311,14 +985,14 @@ class GithubImportTests(unittest.TestCase):
                 return Mock(returncode=0, stdout="[]")
             return Mock(returncode=0, stdout="created\n")
 
-        with patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             builder = _ensure_buildx_builder("docker", proxy="", no_proxy="localhost", env=buildx_env)
 
         self.assertEqual(builder, "luma-builder")
         self.assertEqual([kwargs.get("env") for _, kwargs in calls], [buildx_env, buildx_env, buildx_env, buildx_env])
 
     def test_buildx_builder_configures_internal_registry_for_base_image_resolution(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         calls = []
         config_text = ""
@@ -1338,7 +1012,7 @@ class GithubImportTests(unittest.TestCase):
                 config_text = config_path.read_text(encoding="utf-8")
             return Mock(returncode=0, stdout="created\n")
 
-        with tempfile.TemporaryDirectory() as tmp, patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             builder = _ensure_buildx_builder(
                 "docker",
                 proxy="",
@@ -1357,7 +1031,7 @@ class GithubImportTests(unittest.TestCase):
         )
 
     def test_buildx_builder_recreates_when_internal_registry_config_is_missing(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         calls = []
         docker_inspect_count = 0
@@ -1372,7 +1046,7 @@ class GithubImportTests(unittest.TestCase):
                 return Mock(returncode=0, stdout=json.dumps([]))
             return Mock(returncode=0, stdout="ok\n")
 
-        with tempfile.TemporaryDirectory() as tmp, patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             Path(tmp, ".luma-builder.luma-registry").write_text("old.registry:5000\n", encoding="utf-8")
             builder = _ensure_buildx_builder(
                 "docker",
@@ -1388,7 +1062,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertEqual(calls[4][:5], ["docker", "buildx", "create", "--name", "luma-builder"])
 
     def test_buildx_environment_separates_ephemeral_auth_from_persistent_state(self):
-        from luma.agent import _buildx_environment
+        from luma.docker_build import _buildx_environment
 
         with tempfile.TemporaryDirectory() as tmp:
             auth = Path(tmp, "task-auth")
@@ -1401,7 +1075,7 @@ class GithubImportTests(unittest.TestCase):
             self.assertEqual(state.stat().st_mode & 0o777, 0o700)
 
     def test_buildx_builder_reuses_matching_proxy_driver_options(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         def fake_run(cmd, **_kwargs):
             if cmd[:3] == ["docker", "buildx", "inspect"]:
@@ -1419,7 +1093,7 @@ class GithubImportTests(unittest.TestCase):
                 )
             raise AssertionError(cmd)
 
-        with patch("luma.agent.subprocess.run", side_effect=fake_run) as run:
+        with patch("luma.docker_build.subprocess.run", side_effect=fake_run) as run:
             builder = _ensure_buildx_builder(
                 "docker",
                 proxy="http://manager:7890",
@@ -1430,7 +1104,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
 
     def test_buildx_builder_proxy_match_rejects_changed_no_proxy(self):
-        from luma.agent import _buildx_builder_proxy_matches
+        from luma.docker_build import _buildx_builder_proxy_matches
 
         container_env = json.dumps(
             [
@@ -1440,7 +1114,7 @@ class GithubImportTests(unittest.TestCase):
             ]
         )
         with patch(
-            "luma.agent.subprocess.run",
+            "luma.docker_build.subprocess.run",
             return_value=Mock(returncode=0, stdout=container_env),
         ):
             matches = _buildx_builder_proxy_matches(
@@ -1453,7 +1127,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertFalse(matches)
 
     def test_buildx_builder_recreates_when_proxy_url_changes(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         calls = []
         docker_inspect_count = 0
@@ -1474,7 +1148,7 @@ class GithubImportTests(unittest.TestCase):
                 )
             return Mock(returncode=0, stdout="ok\n")
 
-        with patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             builder = _ensure_buildx_builder(
                 "docker",
                 proxy="http://manager:7890",
@@ -1486,7 +1160,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertEqual(calls[3][:5], ["docker", "buildx", "create", "--name", "luma-builder-egress"])
 
     def test_buildx_builder_recreates_no_proxy_builder_with_proxy_options(self):
-        from luma.agent import _ensure_buildx_builder
+        from luma.docker_build import _ensure_buildx_builder
 
         calls = []
         docker_inspect_count = 0
@@ -1506,7 +1180,7 @@ class GithubImportTests(unittest.TestCase):
                 return Mock(returncode=0, stdout=json.dumps(container_env))
             return Mock(returncode=0, stdout="ok\n")
 
-        with patch("luma.agent.subprocess.run", side_effect=fake_run):
+        with patch("luma.docker_build.subprocess.run", side_effect=fake_run):
             builder = _ensure_buildx_builder("docker", proxy="", no_proxy="localhost")
 
         self.assertEqual(builder, "luma-builder")
@@ -1515,7 +1189,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertNotIn("env.HTTP_PROXY=", " ".join(create_cmd))
 
     def test_buildx_build_recreates_missing_builder_and_retries(self):
-        from luma.agent import _docker_buildx_build
+        from luma.docker_build import _docker_buildx_build
         from luma.local import LocalResult
 
         progress: list[dict[str, str]] = []
@@ -1529,12 +1203,12 @@ class GithubImportTests(unittest.TestCase):
             dockerfile.write_text("FROM busybox\n", encoding="utf-8")
 
             with patch.dict(os.environ, {"LUMA_BUILDX_CONFIG": str(root / "buildx")}), patch(
-                "luma.agent._run_process_streaming",
+                "luma.docker_build._run_process_streaming",
                 side_effect=[
                     LocalResult(code=1, output='ERROR: no builder "luma-builder-egress" found\n'),
                     LocalResult(code=0, output="pushed\n"),
                 ],
-            ) as run, patch("luma.agent._ensure_buildx_builder", return_value="luma-builder-egress") as ensure:
+            ) as run, patch("luma.docker_build._ensure_buildx_builder", return_value="luma-builder-egress") as ensure:
                 image = _docker_buildx_build(
                     docker="docker",
                     builder="luma-builder-egress",
@@ -1565,7 +1239,7 @@ class GithubImportTests(unittest.TestCase):
         self.assertIn("recreating it and retrying once", progress[0]["line"])
 
     def test_buildx_build_streams_output_to_progress(self):
-        from luma.agent import _docker_buildx_build
+        from luma.docker_build import _docker_buildx_build
         from luma.local import LocalResult
 
         progress: list[dict[str, str]] = []
@@ -1587,7 +1261,7 @@ class GithubImportTests(unittest.TestCase):
                 return LocalResult(code=0, output="#1 [internal] load build definition\n#2 pushing layers\n")
 
             with patch.dict(os.environ, {"LUMA_BUILDX_CONFIG": str(root / "buildx")}), patch(
-                "luma.agent._run_process_streaming", side_effect=fake_stream
+                "luma.docker_build._run_process_streaming", side_effect=fake_stream
             ) as stream:
                 image = _docker_buildx_build(
                     docker="docker",
@@ -1622,7 +1296,7 @@ class GithubImportTests(unittest.TestCase):
     def test_streaming_process_emits_idle_heartbeats(self):
         import sys
 
-        from luma.agent import _run_process_streaming
+        from luma.docker_build import _run_process_streaming
 
         progress: list[str] = []
         result = _run_process_streaming(
@@ -1639,67 +1313,6 @@ class GithubImportTests(unittest.TestCase):
             all(line.startswith("Long operation is still running (") for line in progress)
         )
         self.assertLessEqual(len(progress), 4)
-
-    def test_registry_serve_defers_consumer_access_to_join_or_deploy(self):
-        from luma.control.server import handle_registry_serve
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            old_state = _set_env("LUMA_CONTROL_STATE_DIR", str(root / "state"))
-            old_config = _set_env("LUMA_CONTROL_CONFIG", str(root / "luma.yaml"))
-            try:
-                (root / "luma.yaml").write_text("providers: {}\n", encoding="utf-8")
-                state = init_state(domain="luma.example.com", cluster_id="luma-test", overwrite=True)
-                now = int(time.time())
-                state["nodes"] = {
-                    "builder": {
-                        "name": "builder",
-                        "region": "cn",
-                        "tailscaleIP": "100.64.0.70",
-                        "agent": {"status": "online", "lastSeen": now, "os": "linux", "capabilities": ["native-arm-build-v1", "docker-build", "docker-image"]},
-                    },
-                    "cn-2": {
-                        "name": "cn-2",
-                        "region": "cn",
-                        "tailscaleIP": "100.64.0.15",
-                        "agent": {
-                            "status": "online",
-                            "lastSeen": now,
-                            "os": "linux",
-                            "capabilities": [],
-                            "diagnostics": {"docker": {"proxy": {"http": "http://10.0.0.2:7890", "noProxy": "localhost,127.0.0.1"}}},
-                        },
-                    },
-                }
-                save_state(state)
-                calls = []
-                events = []
-
-                def fake_run_task(_state, node_name, action, payload, **_kwargs):
-                    calls.append((node_name, action, payload))
-                    events.append(("agent", node_name, action))
-                    return {"message": f"{action} ok"}
-
-                def fake_deployment(_token, _body, **_kwargs):
-                    self.assertTrue(_kwargs["registry_runtime"])
-                    events.append(("deploy", "luma-registry"))
-                    return {"service": "luma-registry", "steps": []}
-
-                with patch("luma.control.server.handle_deployment", side_effect=fake_deployment), patch(
-                    "luma.control.server._run_node_agent_task", side_effect=fake_run_task
-                ):
-                    result = handle_registry_serve(state["deployToken"], {"node": "builder"})
-
-                self.assertEqual(load_state()["managedRegistryTransports"]["100.64.0.70:5000"], "http")
-                self.assertEqual(result["registryHost"], "100.64.0.70:5000")
-                self.assertEqual(calls, [])
-                self.assertEqual(events, [("deploy", "luma-registry")])
-                self.assertEqual(result["configuredNodes"], [])
-                self.assertEqual(result["skippedNodes"], [])
-                self.assertEqual(result["dockerRestartRecoveries"], [])
-            finally:
-                _restore_env("LUMA_CONTROL_STATE_DIR", old_state)
-                _restore_env("LUMA_CONTROL_CONFIG", old_config)
 
     def test_docker_restart_recreates_and_waits_for_affected_nomad_allocations(self):
         from luma.control.server import _reconcile_allocations_after_docker_restart
@@ -1784,29 +1397,6 @@ class GithubImportTests(unittest.TestCase):
             finally:
                 _restore_env("LUMA_CONTROL_CONFIG", old_config)
 
-    def test_legacy_registry_action_uses_the_shared_runtime_owner(self):
-        from luma.agent import configure_insecure_registry
-
-        expected = {"registries": ["100.64.0.70:5000"], "changed": True, "dockerRestarted": True, "affectedAllocationIds": []}
-        with patch("luma.agent.ensure_managed_registry_access", return_value=expected) as ensure:
-            result = configure_insecure_registry(registry="100.64.0.70:5000")
-        ensure.assert_called_once_with(registries=["100.64.0.70:5000"])
-        self.assertTrue(result["changed"])
-        self.assertTrue(result["dockerRestarted"])
-        self.assertEqual(result["affectedAllocationIds"], [])
-        self.assertEqual(result["registry"], "100.64.0.70:5000")
-
-    def test_configure_insecure_registry_reports_no_restart_when_unchanged(self):
-        from luma.agent import configure_insecure_registry
-
-        expected = {"registries": ["100.64.0.70:5000"], "changed": False, "dockerRestarted": False, "affectedAllocationIds": []}
-        with patch("luma.agent.ensure_managed_registry_access", return_value=expected):
-            result = configure_insecure_registry(registry="100.64.0.70:5000")
-
-        self.assertFalse(result["changed"])
-        self.assertFalse(result["dockerRestarted"])
-        self.assertEqual(result["affectedAllocationIds"], [])
-
     def test_configure_docker_egress_proxy_only_restarts_when_content_changes(self):
         from luma.agent import configure_docker_egress_proxy
 
@@ -1846,134 +1436,6 @@ class GithubImportTests(unittest.TestCase):
         self.assertFalse(result["dockerRestarted"])
         self.assertEqual(result["affectedAllocationIds"], [])
         self.assertIn("already configured", result["message"])
-
-    def test_registry_serve_requires_ready_linux_docker_node(self):
-        from luma.control.server import handle_registry_serve
-        from luma.errors import LumaError
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            old_state = _set_env("LUMA_CONTROL_STATE_DIR", str(root / "state"))
-            old_config = _set_env("LUMA_CONTROL_CONFIG", str(root / "luma.yaml"))
-            try:
-                (root / "luma.yaml").write_text("providers: {}\n", encoding="utf-8")
-                state = init_state(domain="luma.example.com", cluster_id="luma-test", overwrite=True)
-                now = int(time.time())
-                state["nodes"] = {
-                    "builder": {
-                        "name": "builder",
-                        "region": "cn",
-                        "tailscaleIP": "100.64.0.70",
-                        "agent": {"status": "online", "lastSeen": now, "os": "linux", "capabilities": ["native-arm-build-v1", "docker-build"]},
-                    },
-                    "home-2": {
-                        "name": "home-2",
-                        "region": "cn",
-                        "tailscaleIP": "100.64.0.15",
-                        "agent": {"status": "online", "lastSeen": now, "os": "linux", "capabilities": ["native-arm-build-v1", "docker-build"]},
-                    },
-                }
-                state["build"] = {"defaultNode": "builder", "nodes": ["builder"]}
-                save_state(state)
-
-                with self.assertRaisesRegex(LumaError, "docker-image capability"):
-                    handle_registry_serve(state["deployToken"], {"node": "home-2"})
-            finally:
-                _restore_env("LUMA_CONTROL_STATE_DIR", old_state)
-                _restore_env("LUMA_CONTROL_CONFIG", old_config)
-
-    def test_registry_serve_secure_domain_uses_tls_auth_without_docker_restarts(self):
-        from luma.control.server import handle_registry_serve
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            old_state = _set_env("LUMA_CONTROL_STATE_DIR", str(root / "state"))
-            old_config = _set_env("LUMA_CONTROL_CONFIG", str(root / "luma.yaml"))
-            try:
-                (root / "luma.yaml").write_text("providers: {}\n", encoding="utf-8")
-                state = init_state(
-                    domain="luma.example.com",
-                    cluster_id="luma-test",
-                    overwrite=True,
-                )
-                now = int(time.time())
-                state["nodes"] = {
-                    "manager": {
-                        "name": "manager",
-                        "region": "cn",
-                        "tailscaleIP": "100.64.0.11",
-                        "labels": {"role.nomad-manager": "true"},
-                        "agent": {
-                            "status": "online",
-                            "lastSeen": now,
-                            "os": "linux",
-                            "capabilities": ["docker-image"],
-                        },
-                    }
-                }
-                save_state(state)
-                password = "p" * 64
-                deployed = {}
-
-                def fake_deployment(_token, body, **_kwargs):
-                    deployed.update(yaml.safe_load(body["manifest"]))
-                    return {"service": "registry", "steps": []}
-
-                with patch(
-                    "luma.control.server._mirror_registry_runtime_image",
-                    return_value="100.64.0.70:5000/luma-system/registry-runtime:test@sha256:"
-                    + "a" * 64,
-                ), patch(
-                    "luma.control.server.handle_deployment",
-                    side_effect=fake_deployment,
-                ), patch(
-                    "luma.control.server._verify_authenticated_registry",
-                    return_value={"status": 200, "authenticated": True},
-                ), patch(
-                    "luma.control.server.handle_registry_set"
-                ) as registry_set, patch(
-                    "luma.control.server.handle_build_config_set"
-                ) as build_config, patch(
-                    "luma.control.server._run_node_agent_task"
-                ) as agent_task:
-                    result = handle_registry_serve(
-                        state["deployToken"],
-                        {
-                            "node": "manager",
-                            "domain": "registry.example.com",
-                            "username": "lae",
-                            "password": password,
-                        },
-                    )
-
-                self.assertEqual(deployed["exposure"], "cn-edge")
-                self.assertEqual(deployed["domain"], "registry.example.com")
-                self.assertNotIn("publishPort", deployed)
-                serialized = yaml.safe_dump(deployed)
-                self.assertIn("basicauth.users=lae:{SHA}", serialized)
-                self.assertNotIn(password, serialized)
-                agent_task.assert_not_called()
-                registry_set.assert_called_once_with(
-                    state["deployToken"],
-                    {
-                        "host": "registry.example.com",
-                        "username": "lae",
-                        "password": password,
-                    },
-                )
-                build_config.assert_called_once_with(
-                    state["deployToken"],
-                    {
-                        "registryHost": "registry.example.com",
-                        "pushHost": "registry.example.com",
-                    },
-                )
-                self.assertTrue(result["secure"])
-                self.assertTrue(result["authenticated"])
-                self.assertTrue(result["activated"])
-            finally:
-                _restore_env("LUMA_CONTROL_STATE_DIR", old_state)
-                _restore_env("LUMA_CONTROL_CONFIG", old_config)
 
     def test_egress_proxy_for_cn_build_node_uses_manager_gateway(self):
         from luma.config import LumaConfig

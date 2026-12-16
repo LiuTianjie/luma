@@ -444,7 +444,7 @@ def _observations(state,metric,now, *, threshold=float('inf')):
     elif metric == 'task.queue_age':
         if '_alertQueueAge' in state:
             return state['_alertQueueAge']
-        for collection,kind in [('agentTasks','agent'),('builderTasks','builder'),('buildRuns','build')]:
+        for collection,kind in [('agentTasks','agent'),('buildRuns','build')]:
             records = (state.get(collection) or {}).values()
             times = [_num(x.get('createdAt')) for x in records if isinstance(x,dict) and x.get('status')=='queued']
             valid = [t for t in times if t and t<=now]
@@ -640,7 +640,7 @@ def load_evaluation_state(*, now=None):
         result['domain'] = database.decode_payload(conn, row[0], 'control_config', 'domain') if row else ''
         for row in conn.execute("SELECT id,payload FROM control_entities WHERE kind='nodes'"):
             result['nodes'][row['id']] = database.decode_payload(conn, row['payload'], 'control_entities', 'nodes', row['id'])
-        for collection,kind in [('agentTasks','agent'),('builderTasks','builder'),('buildRuns','build')]:
+        for collection,kind in [('agentTasks','agent'),('buildRuns','build')]:
             row = conn.execute("SELECT COUNT(*) n,MIN(CASE WHEN created_at>0 AND created_at<=? THEN created_at END) oldest FROM control_entities WHERE kind=? AND status='queued'",(now,collection)).fetchone()
             result['_alertQueueAge'][kind] = now-row['oldest'] if row['oldest'] is not None else (None if row['n'] else 0)
         # Window query returns one small summary per application. Detailed events remain separate.

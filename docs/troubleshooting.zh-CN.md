@@ -101,7 +101,7 @@ curl -vk https://<registry-host>/v2/
 docker pull <registry-host>/<org>/<image>:<tag>
 ```
 
-`curl /v2/` 返回带 `docker-distribution-api-version` 的 `401`，说明该节点可以访问仓库，但不能单凭这一点证明 Docker 引擎的访问路径正常。Linux 应检查实际 JSON 字段 `HttpProxy`、`HttpsProxy` 和 `NoProxy`：存在有效代理时，需要匹配该仓库的绕过规则；字段缺失属于检查错误。OrbStack 应检查原生 `network_proxy`、`network.proxy.exclude`，以及 `auto` 模式下的 macOS 有效代理配置。Docker 中非空的 broker 地址可能只是 OrbStack 内部入口，不能据此认定存在外部代理。不要为验证猜测覆盖实际配置入口，或重启繁忙引擎。这与清单中的 `proxy: true` 无关，后者只控制容器运行时出站流量。托管仓库预检和 v2 升级边界见[运维说明](operations.zh-CN.md#private-registries-on-new-nodes)。
+`curl /v2/` 返回带 `docker-distribution-api-version` 的 `401`，说明该节点可以访问仓库，但不能单凭这一点证明 Docker 引擎的访问路径与认证凭据正常。请通过 `luma registry list` 确认 Control 中已保存该仓库的拉取凭据（如需更新请运行 `luma registry login <host>`），并在节点配置了出站代理时检查 Docker daemon 的 `HttpProxy`、`HttpsProxy` 与 `NoProxy`。这与清单中的 `proxy: true` 无关，后者只控制容器运行时出站流量。私有镜像仓库说明见[运维说明](operations.zh-CN.md#private-registries-on-new-nodes)。
 
 服务固定在 `home` 或 ARM 节点时，确认镜像提供目标平台：
 

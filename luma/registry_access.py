@@ -121,19 +121,10 @@ def ensure_managed_registry_access(
         return {"registries": [], "verified": True, "changed": False, "dockerRestarted": False,
                 "affectedAllocationIds": [], "message": "No managed HTTP registries configured"}
     if os_name == "darwin":
-        from .orbstack_registry import ensure_orbstack_registries
-
-        if not docker:
-            # The supported App bundle provides the CLI even under launchd's
-            # minimal PATH. It is only executed by the socket owner's child.
-            docker = "/Applications/OrbStack.app/Contents/MacOS/xbin/docker"
-        try:
-            result = ensure_orbstack_registries(hosts, docker=docker, check_only=check_only)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise LumaError(f"Managed OrbStack registry setup failed: {exc}") from exc
-        if result.get("verified") is not True or result.get("registries") != hosts:
-            raise LumaError("OrbStack registry setup returned an invalid verification result")
-        return result
+        raise LumaError(
+            "Managed HTTP registry setup on macOS/OrbStack has been retired; "
+            "configure an external HTTPS registry with 'luma registry login' instead"
+        )
     if os_name != "linux":
         raise LumaError(f"Managed registry setup is not supported on {os_name}")
     # Setup is deliberately before Nomad starts. Refuse disruptive reconfiguration

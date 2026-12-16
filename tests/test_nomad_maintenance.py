@@ -21,9 +21,8 @@ class NomadMaintenanceTests(unittest.TestCase):
             maintenance, "_read_journal", return_value=journal
         ), patch.object(maintenance, "registered_nodes", return_value=(
             {"air1": {"nodeId": "air-id", "address": "100.64.0.2"}}, ["air1"]
-        )), patch.object(maintenance, "_maintain_certificates") as renew, patch.object(
-            maintenance, "reconcile_once", side_effect=AssertionError("migration replayed")
-        ):
+        )), patch.object(maintenance, "_maintain_certificates") as renew:
+            self.assertFalse(hasattr(maintenance, "reconcile_once"))
             maintenance.maintain_once()
         renew.assert_called_once_with(journal, {})
         for field in ("status", "verifiedAt", "next", "steps"):

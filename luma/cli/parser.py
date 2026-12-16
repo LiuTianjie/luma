@@ -31,8 +31,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("validate", "Check a service manifest without contacting Control"),
         ("deploy", "Deploy a service manifest"),
         ("compose", "Deploy a Docker Compose application with a Luma sidecar"),
-        ("import", "[retired; use 'luma builder submit|retry|cancel'] Build a Git repository on a builder node and deploy it"),
-        ("build", "Build a local checkout, or inspect and retry build runs"),
+        ("build", "Build a local checkout, or inspect build runs and configuration"),
         ("builder", "Submit remote builds and manage decoupled luma-build runners"),
         ("workflow", "Show or record how an application is built and deployed"),
     )),
@@ -42,7 +41,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("runner", "Join and manage this machine's persistent build runner"),
         ("observe", "Read platform health, application telemetry and alert evidence"),
         ("eye", "Query Luma Eye analytics, crashes and logs using your Luma login"),
-        ("addon", "Install, configure and remove pluggable Luma addons (builder, eye, observe)"),
+        ("addon", "Install, configure and remove pluggable Luma addons (builder, dashboard, eye, observe)"),
         ("secret", "Manage application secrets"),
     )),
     ("Cluster administration", (
@@ -52,7 +51,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("region", "Manage scheduling regions"),
         ("dns", "Manage DNS zones on Cloudflare, Alibaba Cloud DNS and DNSPod"),
         ("storage", "Plan local storage migration"),
-        ("registry", "Manage registry credentials and the managed registry"),
+        ("registry", "Manage saved credentials for private container registries"),
         ("git-provider", "Manage saved GitHub and Gitea credentials"),
         ("cdn", "Check, refresh and clean up Alibaba Cloud ESA records"),
         ("passkey", "Enroll dashboard passkeys and manage browser sign-in"),
@@ -238,7 +237,7 @@ def _add_deploy_commands(sub: argparse._SubParsersAction) -> None:
     deploy = _command(
         sub, "deploy",
         description="Deploy a service manifest through Luma Control. The image must already exist; "
-        "use 'luma build local' or 'luma import' to build one.",
+        "use 'luma build local' or 'luma builder submit' to build one.",
         epilog="Examples:\n  luma deploy app.yaml --dry-run\n  luma deploy app.yaml --env .env",
     )
     deploy.add_argument("service", type=Path, metavar="FILE", help="Service manifest")
@@ -259,7 +258,7 @@ def _add_deploy_commands(sub: argparse._SubParsersAction) -> None:
     compose_init.add_argument("--output", type=Path, default=Path("luma.compose.yml"), help="Sidecar path (default: luma.compose.yml)")
     compose_validate = _command(compose_sub, "validate", "Check a Compose sidecar and the Compose file it references")
     compose_validate.add_argument("sidecar", type=Path, metavar="SIDECAR", help="Luma Compose sidecar, for example luma.compose.yml")
-    compose_validate.add_argument("--import-mode", action="store_true", help="Allow services with build: as 'luma import' does")
+    compose_validate.add_argument("--import-mode", action="store_true", help="Allow services with build: as used by 'luma builder submit' and 'luma build local'")
     _add_control_arguments(compose_validate)
     _add_output_arguments(compose_validate)
     compose_deploy = _command(compose_sub, "deploy", "Deploy a Compose application")
@@ -274,15 +273,11 @@ def _add_deploy_commands(sub: argparse._SubParsersAction) -> None:
     _add_control_arguments(compose_deploy)
     _add_output_arguments(compose_deploy)
 
-    import_cmd = _command(
-        sub, "import",
-        description=(
-            "[retired; use 'luma builder submit|retry|cancel'] "
-            "Build and deploy a Git repository on a builder node. Luma looks for a .luma.yml "
-            "service manifest or a luma.compose.yml sidecar; Compose services with build: are "
-            "built, pushed to the internal registry and deployed."
-        ),
-        epilog="Examples:\n  luma builder submit acme/web\n  luma builder submit https://gitea.example.com/acme/web.git --ref v1.2.0",
+    # Retired hidden stub: retained for clear migration error and recorded workflow parsing.
+    import_cmd = sub.add_parser(
+        "import",
+        description="Retired command; use 'luma builder submit' instead.",
+        formatter_class=LumaHelpFormatter,
     )
     import_cmd.add_argument("repo", nargs="?", default="", help="Repository URL or owner/name (GitHub); omit with --provider-id and --repository")
     import_cmd.add_argument("--ref", default="", help="Branch or tag to build (default: the repository's default branch)")
@@ -341,18 +336,27 @@ def _add_deploy_commands(sub: argparse._SubParsersAction) -> None:
     _add_pagination_arguments(build_logs)
     _add_control_arguments(build_logs)
     _add_output_arguments(build_logs)
-    build_retry = _command(build_sub, "retry", "[retired; use 'luma builder submit|retry|cancel'] Run a recorded build again")
+    # Retired hidden stubs: retained for clear migration errors and recorded workflow parsing.
+    build_retry = build_sub.add_parser(
+        "retry",
+        description="Retired command; use 'luma builder retry' instead.",
+        formatter_class=LumaHelpFormatter,
+    )
     build_retry.add_argument("id", help="Build run ID from 'luma build list'")
     build_retry.add_argument("--env", dest="deploy_env_file", type=Path, help="Store variables from this .env file as application secrets")
     build_retry.add_argument("--timeout", type=int, default=3600, help="Seconds to wait for build and deploy (default: 3600)")
     _add_workflow_arguments(build_retry)
     _add_control_arguments(build_retry)
     _add_output_arguments(build_retry)
-    build_cancel = _command(build_sub, "cancel", "[retired; use 'luma builder submit|retry|cancel'] Cancel a running build")
+    build_cancel = build_sub.add_parser(
+        "cancel",
+        description="Retired command; use 'luma builder cancel' instead.",
+        formatter_class=LumaHelpFormatter,
+    )
     build_cancel.add_argument("id", help="Build run ID from 'luma build list'")
     _add_control_arguments(build_cancel)
     _add_output_arguments(build_cancel)
-    build_config = _command(build_sub, "config", "Show or set builder nodes and the internal registry")
+    build_config = _command(build_sub, "config", "Show or set build defaults and local-build registry settings")
     build_config.add_argument("--node", action="append", dest="nodes", default=[], help="Builder node; repeat for several")
     build_config.add_argument("--default-node", default="", help="Preferred planner and fallback builder for builds without ARM")
     build_config.add_argument("--registry-host", default="", help="Registry host that nodes pull from, for example 10.0.0.5:5000")
@@ -378,7 +382,7 @@ def _add_deploy_commands(sub: argparse._SubParsersAction) -> None:
 
     workflow = _command(
         sub, "workflow",
-        description="Show or record how an application is built and deployed. Deploy, import and "
+        description="Show or record how an application is built and deployed. Deploy and "
         "build commands compare themselves with the recorded workflow and stop on changes.",
     )
     workflow_sub = _commands(workflow, "workflow_command")
@@ -736,51 +740,6 @@ def _add_cluster_commands(sub: argparse._SubParsersAction) -> None:
     registry_remove = _command(registry_sub, "remove", "Remove saved registry credentials")
     registry_remove.add_argument("host", help="Registry host")
     _add_control_arguments(registry_remove)
-    registry_serve = _command(registry_sub, "serve", "Deploy the managed registry on a Linux node")
-    registry_serve.add_argument("--node", required=True, help="Ready Linux node that hosts the registry")
-    registry_serve.add_argument("--port", type=int, default=5000, help="Host port (default: 5000)")
-    registry_serve.add_argument("--domain", default="", help="TLS hostname; avoids reconfiguring Docker on every node")
-    registry_serve.add_argument("--username", default="", help="Basic Auth user for --domain")
-    registry_serve.add_argument("--password-stdin", action="store_true", help="Read the --domain password from stdin")
-    registry_serve.add_argument("--image", default="", help="Registry image (default: registry:2)")
-    registry_serve.add_argument("--name", default="", help="Service name (default: luma-registry)")
-    registry_serve.add_argument("--no-activate", action="store_true", help="Do not make it the builders' push and pull registry")
-    registry_serve.add_argument("--timeout", type=int, default=1800, help="Seconds to wait (default: 1800)")
-    _add_control_arguments(registry_serve)
-    _add_output_arguments(registry_serve)
-    registry_images = _command(registry_sub, "images", "List images in the managed registry and their protection state")
-    registry_images.add_argument("--refresh", action="store_true", help="Rescan the registry instead of using the cache")
-    _add_control_arguments(registry_images)
-    _add_output_arguments(registry_images)
-    registry_delete = _command(registry_sub, "delete", "Queue a manifest for deletion after a protection check")
-    registry_delete.add_argument("repository", help="Repository, for example acme/web")
-    registry_delete.add_argument("digest", help="Manifest digest (sha256:...)")
-    registry_delete.add_argument("--execute-now", action="store_true", help="Skip the grace period after a fresh protection check")
-    _add_control_arguments(registry_delete)
-    _add_output_arguments(registry_delete)
-    registry_deletion = _command(registry_sub, "deletion", "Cancel, execute or restore a queued deletion")
-    registry_deletion.add_argument("id", help="Deletion ID")
-    registry_deletion.add_argument("action", choices=("cancel", "execute", "restore"), help="What to do")
-    registry_deletion.add_argument("--force", action="store_true", help="Proceed despite warnings")
-    _add_control_arguments(registry_deletion)
-    _add_output_arguments(registry_deletion)
-    registry_gc = _command(registry_sub, "gc", "Preview or run registry garbage collection (irreversible)")
-    registry_gc.add_argument("--execute", action="store_true", help="Run it instead of previewing")
-    registry_gc.add_argument("--force", action="store_true", help="Proceed despite warnings")
-    _add_control_arguments(registry_gc)
-    _add_output_arguments(registry_gc)
-    registry_policy = _command(registry_sub, "policy", "Show or change the retention policy")
-    registry_policy.add_argument("--mode", choices=("off", "recommend", "enforce"), help="off, recommend deletions, or enforce them")
-    registry_policy.add_argument("--keep-last", type=int, help="Deprecated; count-based retention is no longer applied")
-    registry_policy.add_argument("--max-age-days", type=int, help="Consecutive unused days before marking images as cleanup candidates (default: 7)")
-    registry_policy.add_argument("--system-keep-last", type=int, help="Deprecated; system images follow the same inactivity policy")
-    registry_policy.add_argument("--queue-grace-hours", type=int, help="Hours before queued deletions run")
-    registry_policy.add_argument("--gc-grace-days", type=int, help="Days before garbage collection runs")
-    registry_policy.add_argument("--warning-percent", type=int, help="Disk usage that raises a warning")
-    registry_policy.add_argument("--critical-percent", type=int, help="Disk usage that raises a critical alert")
-    registry_policy.add_argument("--emergency-percent", type=int, help="Disk usage that triggers emergency cleanup")
-    _add_control_arguments(registry_policy)
-    _add_output_arguments(registry_policy)
 
     cdn = _command(
         sub,

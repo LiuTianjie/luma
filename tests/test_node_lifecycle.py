@@ -374,7 +374,7 @@ class AgentSecurityAndReliabilityTests(unittest.TestCase):
         self.assertEqual(buf.text(), "ef12345678")
 
         lines = []
-        with patch("luma.agent._MAX_STREAM_OUTPUT_CHARS", 128):
+        with patch("luma.docker_build._MAX_STREAM_OUTPUT_CHARS", 128):
             res = _run_process_streaming(
                 [sys.executable, "-c", "for i in range(50): print(f'line-{i:03d}-' + 'x'*20)"],
                 timeout=10,
@@ -386,7 +386,7 @@ class AgentSecurityAndReliabilityTests(unittest.TestCase):
         self.assertIn("line-049-", res.output)
 
         cmd_lines = []
-        with patch("luma.agent._MAX_STREAM_OUTPUT_CHARS", 64):
+        with patch("luma.docker_build._MAX_STREAM_OUTPUT_CHARS", 64):
             cmd_res = _run_command_streaming(
                 "printf 'first\\nsecond\\nthird\\n' && printf 'z%.0s' {1..200}",
                 timeout=10,

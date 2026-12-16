@@ -166,13 +166,13 @@ luma builder cancel <build-id>
 
 Closing the CLI after a build is accepted does not cancel it. Queued requests survive restarts; see [Build runners](runners.md) for runner management and cache tuning.
 
-### Build a local checkout and managed registry
+### Build a local checkout
 
-When you prefer to build directly on your workstation with local Docker Buildx instead of queuing on remote runners, configure a cluster registry (an external OCI registry such as GHCR/ACR, or a self-hosted registry via `luma registry serve`) and set Control's build target with `luma build config`:
+When you prefer to build directly on your workstation with local Docker Buildx instead of queuing on remote runners, save credentials for an external OCI registry (such as ACR, GHCR, or Gitea) and set Control's local build target with `luma build config`:
 
 ```bash
-luma registry serve --node builder
-luma build config --registry-host 100.64.0.70:5000 --push-host 100.64.0.70:5000
+luma registry login ghcr.io --username <user> --password-stdin
+luma build config --local-registry-host ghcr.io --registry-namespace <org>
 ```
 
 Then build and deploy from your local checkout:
