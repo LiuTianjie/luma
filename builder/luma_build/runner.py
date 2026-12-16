@@ -15,15 +15,17 @@ try:
     from luma import builder_runner as _canonical
     from luma.errors import LumaError
 except ImportError:
-    _repo_root = Path(__file__).resolve().parents[2]
-    if (_repo_root / "luma" / "builder_runner.py").is_file() and str(_repo_root) not in sys.path:
+    _parents = Path(__file__).resolve().parents
+    _repo_root = _parents[2] if len(_parents) > 2 else None
+    if _repo_root is not None and (_repo_root / "luma" / "builder_runner.py").is_file() and str(_repo_root) not in sys.path:
         sys.path.insert(0, str(_repo_root))
         from luma import build_sources as _build_sources
         from luma import builder_runner as _canonical
         from luma.errors import LumaError
     else:
         raise BuildError(
-            "luma-build runner requires the 'luma-infra' package (install with: pip install luma-infra)"
+            "luma-build runner requires the 'luma-infra>=0.2.88' package "
+            "(install with: pip install 'luma-build[runner]' or pip install 'luma-infra>=0.2.88')"
         ) from None
 
 

@@ -127,8 +127,8 @@ services. Keep producer failure and legacy non-SDK rules separately scoped.
 
 For prebuilt-image Compose deployments, maintainers can publish just this worker
 from an already validated immutable Luma release tag with
-`gh workflow run log-alerts-image.yml --ref v0.2.38`. It publishes
-`ghcr.io/liutianjie/luma-log-alerts:v0.2.38` without changing other Observe images.
+`gh workflow run addon-images.yml --ref v0.2.38 -f image=luma-observe-log-alerts`. It publishes
+`ghcr.io/liutianjie/luma-observe-log-alerts:v0.2.38` (`linux/amd64,linux/arm64`) without changing other Observe images.
 Deploy it through the recorded Compose workflow; publishing an image does not
 upgrade a running stack or enable/change rules.
 

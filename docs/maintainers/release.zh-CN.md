@@ -44,7 +44,7 @@ git push origin main
 - 从 `v*` 标签发布 `ghcr.io/liutianjie/luma-control:<tag>`
 - 对任意分支或标签执行获授权的 `workflow_dispatch` 时，发布 `ghcr.io/liutianjie/luma-control:sha-<7-char-sha>`
 
-此外，`.github/workflows/addon-images.yml`（`Build Addon Images`）在 `builder/**`、`eye/**` 或 `observe/**` 发生变更并推送到 `main`、打 `v*` 标签或手动 `workflow_dispatch` 时，执行各插件单元测试与一致性校验，并将官方插件的预构建镜像（`luma-build-server`、`luma-eye`、`luma-eye-clickhouse` 以及全部 `luma-observe-*`）发布到 GHCR。
+此外，`.github/workflows/addon-images.yml`（`Build Addon Images`）在 `eye/**` 或 `observe/**` 发生变更并推送到 `main`、打 `v*` 标签或手动 `workflow_dispatch`（支持 `-f image=<name>` 单镜像发布）时，执行插件单元测试与一致性校验，并将 Luma 版本化官方插件的预构建镜像（`luma-eye`、`luma-eye-clickhouse` 以及全部 `luma-observe-*`，其中 `luma-observe-log-alerts` 为 `linux/amd64,linux/arm64` 多架构）发布到 GHCR。`luma-build-server` 与 `luma-build-runner` 则由 `.github/workflows/builder-release.yml` 统一发布多架构镜像，避免重复构建或架构漂移。
 
 手动发布标签绑定具体提交，不会给功能分支添加 `latest`，也不会改变现有的 `main-*` 或发布标签渠道。候选引用推送后再运行工作流，并验证已完成运行的 `headSha` 与准备安装的提交一致：
 
@@ -268,4 +268,4 @@ git tag builder-v0.2.76
 git push origin main builder-v0.2.76
 ```
 
-`Publish Builder` 流程产出 `ghcr.io/liutianjie/luma-build-server:v0.2.76` 和 `ghcr.io/liutianjie/luma-build-runner:v0.2.76`。Luma 继续使用自己的 `vX.Y.Z` tag、PyPI 包和 Control 镜像流程。分别发布并验证后，由操作员先升级 Control/CLI，再部署 builder。Runner join 依赖新版 builder API；旧 runner 进程也需要升级 CLI 或镜像，才能在服务端删除后自动退出。
+`Publish Builder` 流程是 `ghcr.io/liutianjie/luma-build-server` 与 `ghcr.io/liutianjie/luma-build-runner`（均为 `linux/amd64,linux/arm64` 多架构）的唯一发布入口：推送 `builder-v0.2.76` tag 时产出 `ghcr.io/liutianjie/luma-build-server:v0.2.76`、`ghcr.io/liutianjie/luma-build-runner:v0.2.76` 及 `:latest` 与 GitHub Release 发行包；`main` 分支修改 `builder/**` 或 canonical runner 文件时自动更新多架构 `:latest`，不与 Luma `v*` 标签冲突。Luma 继续使用自己的 `vX.Y.Z` tag、PyPI 包和 Control 镜像流程。分别发布并验证后，由操作员先升级 Control/CLI，再部署 builder。Runner join 依赖新版 builder API；旧 runner 进程也需要升级 CLI 或镜像，才能在服务端删除后自动退出。

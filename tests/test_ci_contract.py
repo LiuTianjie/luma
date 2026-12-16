@@ -62,7 +62,12 @@ class SourceGateTests(unittest.TestCase):
         eye_runs = "\n".join(step.get("run", "") for step in ci["jobs"]["eye"].get("steps", []))
         self.assertIn("go test -race ./...", eye_runs)
         self.assertIn("npm ci && npm run typecheck && npm test", eye_runs)
+        self.assertIn("npm ci && npx tsc --noEmit && npm run build", eye_runs)
         self.assertIn("unittest discover -s sdk/python/tests", eye_runs)
+
+        self.assertIn("eye-e2e", ci["jobs"])
+        e2e_runs = "\n".join(step.get("run", "") for step in ci["jobs"]["eye-e2e"].get("steps", []))
+        self.assertIn("eye/scripts/e2e-smoke.sh", e2e_runs)
 
         addon = yaml.load((ROOT / ".github/workflows/addon-images.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertIn("verify-addons", addon["jobs"])
@@ -75,6 +80,53 @@ class SourceGateTests(unittest.TestCase):
             "cmp -s luma/task_results.py observe/task_results.py",
         ):
             self.assertIn(pair, check_script)
+
+    def test_ghcr_image_workflows_have_single_owner_and_cover_all_addon_defaults(self):
+        # Retired duplicate log-alerts workflow must not reappear
+        self.assertFalse((ROOT / ".github/workflows/log-alerts-image.yml").exists())
+
+        addon = yaml.load((ROOT / ".github/workflows/addon-images.yml").read_text(), Loader=yaml.BaseLoader)
+        builder = yaml.load((ROOT / ".github/workflows/builder-release.yml").read_text(), Loader=yaml.BaseLoader)
+        control = yaml.load((ROOT / ".github/workflows/control-image.yml").read_text(), Loader=yaml.BaseLoader)
+
+        addon_entries = addon["jobs"]["build"]["strategy"]["matrix"]["include"]
+        addon_images = {f"ghcr.io/liutianjie/{item['name']}" for item in addon_entries}
+        builder_entries = builder["jobs"]["images"]["strategy"]["matrix"]["include"]
+        builder_images = {f"ghcr.io/liutianjie/luma-build-{item['component']}" for item in builder_entries}
+        control_images = {control["env"]["IMAGE_NAME"]}
+
+        # Zero overlapping GHCR image names across workflows
+        self.assertEqual(addon_images & builder_images, set())
+        self.assertEqual(addon_images & control_images, set())
+        self.assertEqual(builder_images & control_images, set())
+
+        # Multi-arch expectations preserved without arch drift
+        log_alerts_entry = next(item for item in addon_entries if item["name"] == "luma-observe-log-alerts")
+        self.assertEqual(log_alerts_entry["platforms"], "linux/amd64,linux/arm64")
+        builder_push = next(
+            step for step in builder["jobs"]["images"]["steps"]
+            if step.get("uses", "").startswith("docker/build-push-action")
+        )
+        self.assertEqual(builder_push["with"]["platforms"], "linux/amd64,linux/arm64")
+
+        # workflow_dispatch on a builder-v* tag must not mutate :latest or re-run GitHub Release
+        self.assertIn("github.event_name == 'push'", builder["jobs"]["release"]["if"])
+        tag_step = next(
+            step for step in builder["jobs"]["images"]["steps"]
+            if step.get("id") == "version"
+        )
+        self.assertIn('"$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
+        self.assertIn('"$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
+
+        # Every GHCR defaultImage in luma/assets/addons/*.yaml is published by exactly one workflow
+        published = addon_images | builder_images | control_images
+        for spec_path in sorted((ROOT / "luma/assets/addons").glob("*.yaml")):
+            spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+            for image in (spec.get("defaultImages") or {}).values():
+                if not str(image).startswith("ghcr.io/liutianjie/"):
+                    continue
+                repo = str(image).split(":", 1)[0]
+                self.assertIn(repo, published, f"{spec_path.name} references unpublished GHCR image {image!r}")
 
 
 class CliReferenceTests(unittest.TestCase):

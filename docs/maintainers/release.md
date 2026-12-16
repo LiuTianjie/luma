@@ -60,10 +60,12 @@ The `Build Control Image` workflow publishes:
   `workflow_dispatch` run on any branch or tag
 
 Separately, `.github/workflows/addon-images.yml` (`Build Addon Images`) runs addon
-unit/parity checks and publishes prebuilt GHCR images for the official addons
-(`luma-build-server`, `luma-eye`, `luma-eye-clickhouse`, and `luma-observe-*`)
-whenever `builder/**`, `eye/**`, or `observe/**` change on `main`, on `v*` tags,
-or via `workflow_dispatch`.
+unit/parity checks and publishes prebuilt GHCR images for Luma-versioned addons
+(`luma-eye`, `luma-eye-clickhouse`, and `luma-observe-*`, including multi-arch
+`luma-observe-log-alerts`) whenever `eye/**` or `observe/**` change on `main`, on `v*`
+tags, or via `workflow_dispatch` (with optional `-f image=<name>` for single-image
+publishing). `luma-build-server` and `luma-build-runner` are published exclusively as
+multi-arch (`linux/amd64,linux/arm64`) images by `.github/workflows/builder-release.yml`.
 
 The manual tag is commit-scoped. It does not add `latest` to a topic branch or
 change the existing `main-*`/release-tag channels. Run the workflow only after
@@ -355,4 +357,4 @@ git tag builder-v0.2.76
 git push origin main builder-v0.2.76
 ```
 
-The `Publish Builder` workflow produces `ghcr.io/liutianjie/luma-build-server:v0.2.76` and `ghcr.io/liutianjie/luma-build-runner:v0.2.76`. Luma continues to use its own `vX.Y.Z` tag, PyPI package and Control-image workflows. Publish and verify both releases; the operator upgrades Control/CLI first and deploys builder afterward. Runner join requires the new builder API. Old runner processes also need the new CLI/image for deletion-triggered exit.
+The `Publish Builder` workflow is the sole publisher of `ghcr.io/liutianjie/luma-build-server` and `ghcr.io/liutianjie/luma-build-runner` (both `linux/amd64,linux/arm64`). Tagging `builder-v0.2.76` publishes `:v0.2.76` and `:latest` plus the GitHub Release distributions; `main` pushes touching `builder/**` or canonical runner files keep `:latest` updated without colliding with Luma `v*` release tags. Luma continues to use its own `vX.Y.Z` tag, PyPI package and Control-image workflows. Publish and verify both releases; the operator upgrades Control/CLI first and deploys builder afterward. Runner join requires the new builder API. Old runner processes also need the new CLI/image for deletion-triggered exit.
