@@ -712,8 +712,6 @@ def required_permissions(method: str, path: str) -> tuple[str, ...]:
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:maintenance:write",)
     if p.startswith("/v1/governance/"):
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:maintenance:write",)
-    if p.startswith("/v1/registry/"):
-        return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:maintenance:write",)
 
     # Logs & observability.
     if p in {"/v1/dashboard/logs", "/v1/dashboard/logs/stream", "/v1/logs/query"}:

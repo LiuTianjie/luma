@@ -11,6 +11,7 @@ import os
 import secrets
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +23,7 @@ from starlette.testclient import TestClient
 import luma
 from luma import deploy_workflow, nomad_upgrade, registry_access, secret_migration, security_audit
 from luma.cli import build_parser, main
-from luma.control import server
+from luma.control import dashboard_auth, database, rbac, server
 from luma.control.state import init_state, load_state, save_state
 
 
@@ -138,6 +139,146 @@ class StreamingAuditContextTests(unittest.TestCase):
         self.assertEqual(ev["actorKind"], "session")
         self.assertEqual(ev["actor"], session_id)
         self.assertTrue(ev["authenticated"])
+
+    def test_streaming_deployment_propagates_rbac_principal_and_audit_for_api_token_and_non_owner_session(self):
+        with TestClient(server.create_app(), base_url="https://luma.example.com") as client:
+            owner_headers = {"Authorization": f"Bearer {self.token}"}
+            user_resp = client.post(
+                "/v1/rbac/users",
+                headers=owner_headers,
+                json={"username": "alice", "role": "deployer", "appScopes": ["bidai-*"]},
+            )
+            self.assertEqual(user_resp.status_code, 200, user_resp.text)
+            alice = user_resp.json()["user"]
+
+            tok_resp = client.post(
+                "/v1/rbac/tokens",
+                headers=owner_headers,
+                json={"name": "alice-ci", "userId": alice["id"], "role": "deployer", "appScopes": ["bidai-*"]},
+            )
+            self.assertEqual(tok_resp.status_code, 200, tok_resp.text)
+            alice_token = tok_resp.json()["token"]
+            alice_token_id = tok_resp.json()["record"]["id"]
+
+            viewer_resp = client.post(
+                "/v1/rbac/users",
+                headers=owner_headers,
+                json={"username": "bob", "role": "viewer", "appScopes": ["*"]},
+            )
+            self.assertEqual(viewer_resp.status_code, 200, viewer_resp.text)
+            viewer_tok_resp = client.post(
+                "/v1/rbac/tokens",
+                headers=owner_headers,
+                json={"name": "bob-ro", "userId": viewer_resp.json()["user"]["id"], "role": "viewer"},
+            )
+            self.assertEqual(viewer_tok_resp.status_code, 200, viewer_tok_resp.text)
+            viewer_token = viewer_tok_resp.json()["token"]
+
+            # External /v1/registries remains RBAC-guarded; deleted /v1/registry/* has no stale rule.
+            self.assertEqual(client.get("/v1/registries", headers={"Authorization": f"Bearer {viewer_token}"}).status_code, 200)
+            self.assertEqual(
+                client.post(
+                    "/v1/registries",
+                    headers={"Authorization": f"Bearer {viewer_token}"},
+                    json={"host": "ghcr.io", "username": "u", "password": "p"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(rbac.required_permissions("POST", "/v1/registry/gc"), ("cluster:security:write",))
+
+            seen_principals: list[rbac.Principal | None] = []
+            seen_threads: list[str] = []
+
+            def fake_deploy(token, payload, *, progress=None, **_kwargs):
+                seen_threads.append(threading.current_thread().name)
+                # Principal ContextVar must ALREADY be propagated before require_token runs.
+                seen_principals.append(rbac.current_principal())
+                manifest = yaml.safe_load(str(payload.get("manifest") or "")) or {}
+                app_name = str(manifest.get("name") or "")
+                rbac.require_app_access(app_name)
+                server.require_token(load_state(), token, token_type="deploy")
+                security_audit.record("nomad.job.register", job=app_name)
+                return {"service": app_name}
+
+            with patch.object(server, "handle_deployment", side_effect=fake_deploy):
+                # 1) Scoped RBAC API token on allowed app -> audit records real userId/tokenId/role
+                if self.audit_file.exists():
+                    self.audit_file.unlink()
+                resp = client.post(
+                    "/v1/deployments/stream",
+                    json={"manifest": "name: bidai-api\n"},
+                    headers={"Authorization": f"Bearer {alice_token}"},
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                events_out = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+                self.assertEqual(events_out[-1]["status"], "done")
+                self.assertTrue(seen_threads[-1].startswith("luma-stream"))
+                self.assertIsNotNone(seen_principals[-1])
+                self.assertEqual(seen_principals[-1].id, alice["id"])
+                self.assertEqual(seen_principals[-1].role, "deployer")
+                self.assertEqual(seen_principals[-1].token_id, alice_token_id)
+
+                req_id = resp.headers["x-luma-request-id"]
+                audit_rows = self._audit_events()
+                job_ev = [e for e in audit_rows if e["event"] == "nomad.job.register"][0]
+                end_ev = [e for e in audit_rows if e["event"] == "request.end"][-1]
+                for ev in (job_ev, end_ev):
+                    self.assertEqual(ev["requestId"], req_id)
+                    self.assertEqual(ev["actorKind"], "api-token")
+                    self.assertEqual(ev["userId"], alice["id"])
+                    self.assertEqual(ev["username"], "alice")
+                    self.assertEqual(ev["role"], "deployer")
+                    self.assertEqual(ev["tokenId"], alice_token_id)
+                    self.assertTrue(ev["authenticated"])
+
+                # 2) Scoped RBAC API token on out-of-scope app -> stream fails with code="forbidden"
+                if self.audit_file.exists():
+                    self.audit_file.unlink()
+                denied = client.post(
+                    "/v1/deployments/stream",
+                    json={"manifest": "name: other-app\n"},
+                    headers={"Authorization": f"Bearer {alice_token}"},
+                )
+                self.assertEqual(denied.status_code, 200, denied.text)
+                denied_lines = [json.loads(line) for line in denied.text.splitlines() if line.strip()]
+                self.assertEqual(denied_lines[-1]["status"], "fail")
+                self.assertEqual(denied_lines[-1]["errorInfo"]["code"], "forbidden")
+                self.assertFalse(any(e["event"] == "nomad.job.register" for e in self._audit_events()))
+
+                # 3) Non-owner browser session on allowed app -> audit records real userId/role & session actor
+                with database.transaction(owner="test.non_owner_session") as conn:
+                    dashboard_auth._schema(conn)
+                    raw_session = dashboard_auth._create_session(
+                        conn,
+                        method="passkey",
+                        passkey_id="pk-alice-1",
+                        user_agent="pytest",
+                        now=time.time(),
+                        user_id=alice["id"],
+                    )
+                if self.audit_file.exists():
+                    self.audit_file.unlink()
+                client.cookies.set(dashboard_auth.SESSION_COOKIE, raw_session)
+                sess_resp = client.post(
+                    "/v1/deployments/stream",
+                    json={"manifest": "name: bidai-web\n"},
+                    headers={"Origin": "https://luma.example.com"},
+                )
+                self.assertEqual(sess_resp.status_code, 200, sess_resp.text)
+                sess_lines = [json.loads(line) for line in sess_resp.text.splitlines() if line.strip()]
+                self.assertEqual(sess_lines[-1]["status"], "done")
+                self.assertIsNotNone(seen_principals[-1])
+                self.assertEqual(seen_principals[-1].id, alice["id"])
+                self.assertEqual(seen_principals[-1].auth_kind, "session")
+
+                sess_req_id = sess_resp.headers["x-luma-request-id"]
+                sess_job = [e for e in self._audit_events() if e["event"] == "nomad.job.register"][0]
+                self.assertEqual(sess_job["requestId"], sess_req_id)
+                self.assertEqual(sess_job["actorKind"], "session")
+                self.assertEqual(sess_job["userId"], alice["id"])
+                self.assertEqual(sess_job["username"], "alice")
+                self.assertEqual(sess_job["role"], "deployer")
+                self.assertTrue(sess_job["authenticated"])
 
 
 class BuilderAuthConsolidationTests(unittest.TestCase):

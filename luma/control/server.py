@@ -12619,22 +12619,10 @@ def _dashboard_asset_path(path: str, *, dashboard_root: Path | None = None) -> P
     if not path.startswith("/dashboard/"):
         raise LumaError("dashboard asset not found")
     relative_path = urllib.parse.unquote(path.removeprefix("/dashboard/"))
-    parts = [part for part in relative_path.split("/") if part]
-    if any(part.startswith(".") for part in parts):
-        raise LumaError("dashboard asset not found")
-    if dashboard_root is None:
-        from .dashboard_bundle import resolve_dashboard_root
+    from .dashboard_bundle import resolve_asset_path
 
-        dashboard_root, _mode = resolve_dashboard_root()
-    if dashboard_root is None:
-        raise LumaError("dashboard asset not found")
-    resolved_root = dashboard_root.resolve()
-    candidate = (resolved_root / relative_path).resolve()
-    try:
-        candidate.relative_to(resolved_root)
-    except ValueError as exc:
-        raise LumaError("dashboard asset not found") from exc
-    if not candidate.is_file():
+    candidate = resolve_asset_path(relative_path, dashboard_root=dashboard_root)
+    if candidate is None:
         raise LumaError("dashboard asset not found")
     return candidate
 
@@ -13300,6 +13288,15 @@ async def _resolve_request_principal(request: Request, token: str) -> rbac.Princ
         principal = token.principal
     elif isinstance(token, str) and token.startswith(rbac.TOKEN_PREFIX):
         principal = await run_in_threadpool(rbac.resolve_api_token, token)
+        if not request.url.path.startswith("/v1/node-agent/"):
+            audit_authenticated(
+                "api-token",
+                f"{principal.id}:{principal.token_id}",
+                user_id=principal.id,
+                username=principal.username,
+                role=principal.role,
+                token_id=principal.token_id,
+            )
     if principal is not None:
         request.state.luma_principal = principal
     return principal
@@ -14122,6 +14119,11 @@ def _asgi_stream_operation(
             try:
                 result = work(emit)
                 emit({"status": "done", "result": result})
+            except rbac.ForbiddenError as exc:
+                request_id = _request_id()
+                if log_luma_error:
+                    print(f"requestId={request_id} stream {label} forbidden: {exc}", file=sys.stderr, flush=True)
+                emit({"status": "fail", "message": str(exc), **_error_payload(exc.code, str(exc), request_id=request_id, include_error=False)})
             except LumaError as exc:
                 request_id = _request_id()
                 if log_luma_error:
@@ -14203,6 +14205,8 @@ def _asgi_stream_pull_diagnostics(token: str, body: Dict[str, Any]) -> Streaming
                     return
                 await asyncio.sleep(1)
             yield json.dumps({"status": "fail", "message": "Docker pull diagnostic timed out"}, separators=(",", ":")).encode("utf-8") + b"\n"
+        except rbac.ForbiddenError as exc:
+            yield json.dumps({"status": "fail", "message": str(exc), **_error_payload(exc.code, str(exc), request_id=_request_id(), include_error=False)}, separators=(",", ":")).encode("utf-8") + b"\n"
         except LumaError as exc:
             yield json.dumps({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=_request_id(), include_error=False)}, separators=(",", ":")).encode("utf-8") + b"\n"
         except Exception as exc:

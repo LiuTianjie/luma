@@ -479,6 +479,98 @@ class DashboardAddonApiTests(unittest.TestCase):
         self.assertEqual(uninst.status_code, 400)
         self.assertIn("required core addon", uninst.json()["error"])
 
+    def test_asgi_dashboard_serves_previous_generation_hashed_assets_only(self):
+        v1 = _make_bundle_bytes(
+            {
+                "index.html": b"<!doctype html><title>Bundle V1</title>",
+                "app-B18ee_0q.js": b"console.log('v1-entry');",
+                "chunk-NodesPage-DP3z9E0B.js": b"console.log('v1-lazy');",
+                "asset-index-B18ee_0q.css": b"body{color:red}",
+                "app-12345678.html": b"<p>v1-html</p>",
+                "assets/chunk-v1aaaa11.js": b"console.log('v1-assets-chunk');",
+                "assets/logo.svg": b"<svg>v1</svg>",
+                "assets/page-12345678.html": b"<p>v1-assets-html</p>",
+                "other/chunk-12345678.js": b"console.log('v1-other');",
+                "top-v1aaaa11.js": b"console.log('v1-top');",
+            }
+        )
+        v2 = _make_bundle_bytes(
+            {
+                "index.html": b"<!doctype html><title>Bundle V2</title>",
+                "app-C29ff_1r.js": b"console.log('v2-entry');",
+                "chunk-NodesPage-EQ4a0F1C.js": b"console.log('v2-lazy');",
+                "asset-index-C29ff_1r.css": b"body{color:blue}",
+                "assets/chunk-v2bbbb22.js": b"console.log('v2-assets-chunk');",
+            }
+        )
+        v3 = _make_bundle_bytes(
+            {
+                "index.html": b"<!doctype html><title>Bundle V3</title>",
+                "app-D30gg_2s.js": b"console.log('v3-entry');",
+            }
+        )
+
+        for ver, raw in (("1.0.0", v1), ("2.0.0", v2)):
+            up = self.client.post(
+                f"/v1/addons/dashboard/upload?version={ver}&source=test",
+                headers={**self._headers(), "Content-Type": "application/gzip"},
+                content=raw,
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+
+        # Active release (V2) strictly serves HTML & SPA deep routes with no-cache.
+        for html_route in ("/dashboard/", "/dashboard/index.html", "/dashboard/apps/demo"):
+            res = self.client.get(html_route)
+            self.assertEqual(res.status_code, 200, html_route)
+            self.assertIn("Bundle V2", res.text)
+            self.assertEqual(res.headers.get("cache-control"), server.DASHBOARD_DOCUMENT_CACHE_CONTROL)
+
+        # Previous-generation (V1) hashed root Vite chunks and assets/* fall back cleanly with immutable caching.
+        for path, expected_body in (
+            ("/dashboard/chunk-NodesPage-DP3z9E0B.js", "v1-lazy"),
+            ("/dashboard/app-B18ee_0q.js", "v1-entry"),
+            ("/dashboard/asset-index-B18ee_0q.css", "body{color:red}"),
+            ("/dashboard/assets/chunk-v1aaaa11.js", "v1-assets-chunk"),
+        ):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, 200, (path, res.text))
+            self.assertIn(expected_body, res.text)
+            self.assertEqual(res.headers.get("cache-control"), server.DASHBOARD_IMMUTABLE_CACHE_CONTROL)
+
+        # Non-hashed, HTML, non-Vite root/other-dir, metadata, and traversal must NOT fall back.
+        for blocked in (
+            "/dashboard/assets/logo.svg",
+            "/dashboard/assets/page-12345678.html",
+            "/dashboard/app-12345678.html",
+            "/dashboard/other/chunk-12345678.js",
+            "/dashboard/top-v1aaaa11.js",
+            f"/dashboard/{dashboard_bundle.RELEASE_META_FILE}",
+            "/dashboard/%2e%2e/releases/v1/assets/chunk-v1aaaa11.js",
+        ):
+            self.assertEqual(self.client.get(blocked).status_code, 404, blocked)
+
+        # Hot-swap to V3 -> V2 falls back, V1 (2 generations old) returns 404.
+        up3 = self.client.post(
+            "/v1/addons/dashboard/upload?version=3.0.0&source=test",
+            headers={**self._headers(), "Content-Type": "application/gzip"},
+            content=v3,
+        )
+        self.assertEqual(up3.status_code, 200, up3.text)
+        self.assertIn("Bundle V3", self.client.get("/dashboard/").text)
+        self.assertIn("v2-lazy", self.client.get("/dashboard/chunk-NodesPage-EQ4a0F1C.js").text)
+        self.assertIn("v2-assets-chunk", self.client.get("/dashboard/assets/chunk-v2bbbb22.js").text)
+        self.assertEqual(self.client.get("/dashboard/chunk-NodesPage-DP3z9E0B.js").status_code, 404)
+        self.assertEqual(self.client.get("/dashboard/assets/chunk-v1aaaa11.js").status_code, 404)
+
+        # index.html never falls back to the previous release if active index.html is missing.
+        active_root = dashboard_bundle.active_bundle_root()
+        self.assertIsNotNone(active_root)
+        (active_root / "index.html").unlink()
+        with self.assertRaises(LumaError):
+            server._dashboard_asset_path("/dashboard/index.html", dashboard_root=active_root)
+        with patch.object(dashboard_bundle, "embedded_dashboard_root", return_value=None):
+            self.assertEqual(self.client.get("/dashboard/index.html").status_code, 404)
+
     def test_remote_apply_stream_and_check_update(self):
         bundle = _make_bundle_bytes(
             {
