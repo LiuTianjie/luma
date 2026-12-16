@@ -8,6 +8,8 @@ import {
   applicationSecretScope,
 } from "../applicationSecrets";
 import { useRouter } from "../router";
+import { canAccessApp, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -66,6 +68,10 @@ export function ApplicationSecrets({
   onUpdate: () => void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteSecrets = hasPermission(principal, "app:secrets:write") && canAccessApp(principal, app);
+  const canWriteGlobalSecrets = hasPermission(principal, "cluster:settings:write");
+  const canDeploy = hasPermission(principal, "app:deploy") && canAccessApp(principal, app);
   const { navigate } = useRouter();
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<{
@@ -180,14 +186,16 @@ export function ApplicationSecrets({
           </AlertTitle>
           <AlertDescription>
             {notice}
-            <Button
-              className="mt-3 w-fit"
-              size="sm"
-              variant="outline"
-              onClick={onUpdate}
-            >
-              {zh ? "更新应用" : "Update application"}
-            </Button>
+            {canDeploy ? (
+              <Button
+                className="mt-3 w-fit"
+                size="sm"
+                variant="outline"
+                onClick={onUpdate}
+              >
+                {zh ? "更新应用" : "Update application"}
+              </Button>
+            ) : null}
           </AlertDescription>
         </Alert>
       ) : null}
@@ -199,16 +207,18 @@ export function ApplicationSecrets({
               ? "敏感值只写不回显。新增和轮转仅保存到当前应用作用域。"
               : "Values are write-only. New and rotated secrets are saved to this application's scope."}
           </CardDescription>
-          <CardAction>
-            <Button
-              size="sm"
-              disabled={!data?.scope}
-              onClick={() => openEditor()}
-            >
-              <Plus data-icon="inline-start" />
-              {zh ? "新增密钥" : "Add secret"}
-            </Button>
-          </CardAction>
+          {canWriteSecrets ? (
+            <CardAction>
+              <Button
+                size="sm"
+                disabled={!data?.scope}
+                onClick={() => openEditor()}
+              >
+                <Plus data-icon="inline-start" />
+                {zh ? "新增密钥" : "Add secret"}
+              </Button>
+            </CardAction>
+          ) : null}
         </CardHeader>
         <CardContent className="flex min-w-0 flex-col gap-4">
           {error ? (
@@ -290,7 +300,7 @@ export function ApplicationSecrets({
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
-                          {row.source === "global" ? (
+                          {row.source === "global" && canWriteGlobalSecrets ? (
                             <Button
                               variant="outline"
                               size="sm"
@@ -303,23 +313,25 @@ export function ApplicationSecrets({
                               {zh ? "管理全局值" : "Manage global value"}
                             </Button>
                           ) : null}
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => openEditor(row.name, true)}
-                          >
-                            {row.source === "application"
-                              ? zh
-                                ? "轮转"
-                                : "Rotate"
-                              : row.source === "global"
+                          {canWriteSecrets ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openEditor(row.name, true)}
+                            >
+                              {row.source === "application"
                                 ? zh
-                                  ? "设置应用专用值"
-                                  : "Set application override"
-                                : zh
-                                  ? "设置密钥"
-                                  : "Set secret"}
-                          </Button>
+                                  ? "轮转"
+                                  : "Rotate"
+                                : row.source === "global"
+                                  ? zh
+                                    ? "设置应用专用值"
+                                    : "Set application override"
+                                  : zh
+                                    ? "设置密钥"
+                                    : "Set secret"}
+                            </Button>
+                          ) : null}
                         </div>
                       </TableCell>
                     </TableRow>

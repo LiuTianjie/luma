@@ -29,6 +29,9 @@ import { PageHeader } from "./PageHeader";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useRouter } from "../router";
+import { PermissionNotice } from "../components/PermissionNotice";
+import { hasAnyPermission, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 type CredentialsState = {
   secrets: string[];
@@ -142,9 +145,13 @@ export function CredentialsPage({
   token: string;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
   const { path, search, navigate } = useRouter();
   const section = path.split("/")[2] || "secrets";
   const activeTab = ["registries", "git"].includes(section) ? section : "secrets";
+  const canWriteCurrent = activeTab === "secrets"
+    ? hasAnyPermission(principal, ["app:secrets:write", "cluster:settings:write"])
+    : hasPermission(principal, "cluster:settings:write");
   const sectionMeta = {
     secrets: { zh: "密钥", en: "Secrets", zhDescription: "管理应用和平台密钥。敏感值只写不回显。", enDescription: "Manage application and platform secrets. Sensitive values are write-only." },
     registries: { zh: "镜像仓库凭据", en: "Registry credentials", zhDescription: "管理私有镜像仓库的拉取凭据。", enDescription: "Manage credentials for pulling from private registries." },
@@ -382,9 +389,9 @@ export function CredentialsPage({
         description: editing ? (zh ? "敏感值只写不回显，保存后不会返回浏览器。" : "Sensitive values are write-only and never returned after saving.") : (zh ? sectionMeta.zhDescription : sectionMeta.enDescription),
         action: editing ? (
           <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => navigate(`/settings/${activeTab}`)}>{zh ? "返回列表" : "Back to list"}</Button>
-        ) : (
+        ) : canWriteCurrent ? (
           <Button size="sm" onClick={() => navigate(`/settings/${activeTab}/new`)}><Plus data-icon="inline-start" />{zh ? "新增 / 轮换凭据" : "Add / rotate credential"}</Button>
-        ),
+        ) : undefined,
       }} />
 
       {state.error && editing ? (
@@ -409,7 +416,15 @@ export function CredentialsPage({
         </Alert>
       ) : null}
 
-      {editing ? (
+      {editing && !canWriteCurrent ? (
+        <PermissionNotice
+          lang={lang}
+          principal={principal}
+          permission={activeTab === "secrets" ? "app:secrets:write" : "cluster:settings:write"}
+          onBack={() => navigate(`/settings/${activeTab}`)}
+          backLabel={zh ? "返回列表" : "Back to list"}
+        />
+      ) : editing ? (
         <form className="w-full max-w-3xl" aria-labelledby="credential-form-title" onSubmit={(event) => {
           event.preventDefault();
           if (saveDisabled) return;
@@ -551,12 +566,14 @@ export function CredentialsPage({
                   <EmptyTitle>{zh ? "暂无配置" : "No configuration yet"}</EmptyTitle>
                   <EmptyDescription>{zh ? "添加凭据后，可在这里查看或管理。" : "Add a credential to view and manage it here."}</EmptyDescription>
                 </EmptyHeader>
-                <EmptyContent>
-                  <Button type="button" onClick={() => navigate(`/settings/${activeTab}/new`)}>
-                    <Plus data-icon="inline-start" />
-                    {zh ? "添加凭据" : "Add credential"}
-                  </Button>
-                </EmptyContent>
+                {canWriteCurrent ? (
+                  <EmptyContent>
+                    <Button type="button" onClick={() => navigate(`/settings/${activeTab}/new`)}>
+                      <Plus data-icon="inline-start" />
+                      {zh ? "添加凭据" : "Add credential"}
+                    </Button>
+                  </EmptyContent>
+                ) : null}
               </Empty>
             ) : activeTab === "secrets" ? (
               <Accordion multiple value={[...expandedSecretGroups]} onValueChange={(values) => setExpandedSecretGroups(new Set(values))}>
@@ -583,13 +600,15 @@ export function CredentialsPage({
                               <TableCell><Badge variant="outline">{zh ? "只写" : "Write-only"}</Badge></TableCell>
                               <TableCell><StatePill label={zh ? "已保存" : "Saved"} value="ready" /></TableCell>
                               <TableCell>
-                                <div className="flex justify-end gap-2">
-                                  <Button variant="outline" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `轮换 ${secretLabel(secret)}` : `Rotate ${secretLabel(secret)}`} onClick={() => navigate(`/settings/secrets/new?${new URLSearchParams({ name: secret.name, scope: secret.scope })}`)}>{zh ? "轮换" : "Rotate"}</Button>
-                                  <Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${secretLabel(secret)}` : `Remove ${secretLabel(secret)}`} onClick={() => void deleteSecret(secret)}>
-                                    {busy === `remove-secret-${secretLabel(secret)}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
-                                    {busy === `remove-secret-${secretLabel(secret)}` ? (zh ? "删除中…" : "Removing…") : (zh ? "删除" : "Remove")}
-                                  </Button>
-                                </div>
+                                {canWriteCurrent ? (
+                                  <div className="flex justify-end gap-2">
+                                    <Button variant="outline" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `轮换 ${secretLabel(secret)}` : `Rotate ${secretLabel(secret)}`} onClick={() => navigate(`/settings/secrets/new?${new URLSearchParams({ name: secret.name, scope: secret.scope })}`)}>{zh ? "轮换" : "Rotate"}</Button>
+                                    <Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${secretLabel(secret)}` : `Remove ${secretLabel(secret)}`} onClick={() => void deleteSecret(secret)}>
+                                      {busy === `remove-secret-${secretLabel(secret)}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
+                                      {busy === `remove-secret-${secretLabel(secret)}` ? (zh ? "删除中…" : "Removing…") : (zh ? "删除" : "Remove")}
+                                    </Button>
+                                  </div>
+                                ) : null}
                               </TableCell>
                             </TableRow>
                           ))}</TableBody>
@@ -609,10 +628,10 @@ export function CredentialsPage({
                     <TableCell><PrimaryCell title={registryLabel(item)} meta={item.host} /></TableCell>
                     <TableCell><CodeCell value={registryUser(item)} /></TableCell>
                     <TableCell><StatePill label={item.configured ? (zh ? "已配置" : "Configured") : (zh ? "缺失" : "Missing")} value={item.configured ? "ready" : "missing"} /></TableCell>
-                    <TableCell className="text-right"><Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${registryLabel(item)} 的凭据` : `Remove credential for ${registryLabel(item)}`} onClick={() => void deleteRegistry(registryLabel(item))}>
+                    <TableCell className="text-right">{canWriteCurrent ? <Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${registryLabel(item)} 的凭据` : `Remove credential for ${registryLabel(item)}`} onClick={() => void deleteRegistry(registryLabel(item))}>
                       {busy === `remove-${registryLabel(item)}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
                       {busy === `remove-${registryLabel(item)}` ? (zh ? "删除中…" : "Removing…") : (zh ? "删除" : "Remove")}
-                    </Button></TableCell>
+                    </Button> : null}</TableCell>
                   </TableRow>
                 ))}</TableBody>
               </Table>
@@ -627,10 +646,10 @@ export function CredentialsPage({
                     <TableCell><PrimaryCell title={item.account || "-"} meta={item.username || item.id} /></TableCell>
                     <TableCell><CodeCell value={item.cloneBaseUrl || item.baseUrl || "-"} /></TableCell>
                     <TableCell><StatePill label={item.configured ? (zh ? "已配置" : "Configured") : (zh ? "缺失" : "Missing")} value={item.configured ? "ready" : "missing"} /></TableCell>
-                    <TableCell className="text-right"><Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${gitProviderLabel(item)} 的凭据` : `Remove credential for ${gitProviderLabel(item)}`} onClick={() => void deleteGitProvider(gitProviderLabel(item))}>
+                    <TableCell className="text-right">{canWriteCurrent ? <Button variant="destructive" size="sm" type="button" disabled={Boolean(busy)} aria-label={zh ? `删除 ${gitProviderLabel(item)} 的凭据` : `Remove credential for ${gitProviderLabel(item)}`} onClick={() => void deleteGitProvider(gitProviderLabel(item))}>
                       {busy === `remove-git-${gitProviderLabel(item)}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
                       {busy === `remove-git-${gitProviderLabel(item)}` ? (zh ? "删除中…" : "Removing…") : (zh ? "删除" : "Remove")}
-                    </Button></TableCell>
+                    </Button> : null}</TableCell>
                   </TableRow>
                 ))}</TableBody>
               </Table>

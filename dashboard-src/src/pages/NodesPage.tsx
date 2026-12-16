@@ -15,6 +15,9 @@ import { useRouter } from "../router";
 import type { DashboardNode, Lang } from "../types";
 import type { DashboardViewModel } from "../dashboardViewModel";
 import { PageHeader } from "./PageHeader";
+import { PermissionNotice } from "../components/PermissionNotice";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import "./InfrastructureWorkspace.css";
 
 function joinCommand(nodeJoin?: { token?: string; domain?: string }, region?: string) {
@@ -45,6 +48,9 @@ export function NodesPage({
   onRefresh: () => Promise<void> | void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteNodes = hasPermission(principal, "cluster:nodes:write");
+  const canNodeShell = hasPermission(principal, "node:shell");
   const { path, navigate } = useRouter();
   const requestedSection = path.split("/")[2] || "nodes";
   const section = ["nodes", "join", "regions", "network", "domains"].includes(requestedSection) ? requestedSection : "unknown";
@@ -80,7 +86,7 @@ export function NodesPage({
           // The fleet map carries the live summary row; the header stays a title.
           metrics: [],
           // Joining is an action on the inventory, not a destination of its own.
-          action: section === "nodes" ? (
+          action: section === "nodes" && canWriteNodes ? (
             <Button type="button" onClick={() => navigate("/fleet/join")}><Plus data-icon="inline-start" />{zh ? "加入节点" : "Join node"}</Button>
           ) : section === "join" ? (
             <Button type="button" variant="outline" onClick={() => navigate("/fleet")}><ArrowLeft data-icon="inline-start" />{zh ? "返回节点列表" : "Back to nodes"}</Button>
@@ -101,17 +107,25 @@ export function NodesPage({
           nodes={vm.nodes}
           services={vm.services}
           onSelect={onSelectNode}
-          onTerminal={onTerminal}
-          onCleanDisk={(node) => {
+          onTerminal={canNodeShell ? onTerminal : undefined}
+          onCleanDisk={canWriteNodes ? (node) => {
             if (node.name) navigate(`${nodePath(node.name)}?focus=disk-cleanup`);
             else onSelectNode(node);
-          }}
+          } : undefined}
         />
       )}
       {section === "regions" && <RegionPanel lang={lang} token={token} regions={vm.regions} nodes={vm.nodes} onRefresh={onRefresh} />}
       {section === "domains" && <DnsZonesPanel lang={lang} token={token} />}
 
-      {section === "join" && (
+      {section === "join" && (!canWriteNodes ? (
+        <PermissionNotice
+          lang={lang}
+          principal={principal}
+          permission="cluster:nodes:write"
+          onBack={() => navigate("/fleet")}
+          backLabel={zh ? "返回节点列表" : "Back to nodes"}
+        />
+      ) : (
         <Card>
           <CardHeader>
             <CardTitle>{zh ? "在目标机器上执行" : "Run on the target host"}</CardTitle>
@@ -136,7 +150,7 @@ export function NodesPage({
             <pre className="overflow-auto rounded-lg bg-muted p-3 font-mono text-sm"><code>{command || (zh ? "等待控制面返回真实 Token…" : "Waiting for Control to return the real token…")}</code></pre>
           </CardContent>
         </Card>
-      )}
+      ))}
 
       {section === "network" && <Tabs defaultValue="routes" className="network-workspace">
         <TabsList variant="line" aria-label={zh ? "网络视图" : "Network views"}>

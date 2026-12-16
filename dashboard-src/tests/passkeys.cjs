@@ -8,7 +8,7 @@ function load(name, imports = {}) {
   const filename = path.resolve(__dirname, '../src', name + '.ts');
   const mod = new Module(filename, module);
   mod.paths = module.paths;
-  mod.require = (id) => imports[id] || require(id);
+  mod.require = (id) => imports[id] || imports[id.replace(/\.ts$/, '')] || require(id);
   mod._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText, filename);
   return mod.exports;
 }

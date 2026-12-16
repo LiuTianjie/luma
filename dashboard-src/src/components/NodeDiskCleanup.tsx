@@ -8,6 +8,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useConfirm } from "./ConfirmDialog";
 import { runNodeDiskCleanup } from "../nodeMaintenanceApi";
 import { formatBytes, formatDateTime } from "../format";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { DashboardNode, Lang, NodeDiskCleanupResult } from "../types";
 
 export const DISK_HYGIENE_CAPABILITY = "node-disk-hygiene-v1";
@@ -39,6 +41,8 @@ function keptSummary(kept: Record<string, number> | undefined, zh: boolean): str
 
 export function NodeDiskCleanup({ lang, token, node }: { lang: Lang; token: string; node: DashboardNode }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteNodes = hasPermission(principal, "cluster:nodes:write");
   const { confirm, element: confirmElement } = useConfirm(lang);
   const [busy, setBusy] = useState<"" | "preview" | "apply">("");
   const [preview, setPreview] = useState<NodeDiskCleanupResult | null>(null);
@@ -96,18 +100,20 @@ export function NodeDiskCleanup({ lang, token, node }: { lang: Lang; token: stri
       <CardHeader>
         <CardTitle>{zh ? "磁盘清理" : "Disk cleanup"}</CardTitle>
         <CardDescription>{description}</CardDescription>
-        <CardAction className="flex flex-wrap items-center justify-end gap-2">
-          <Button variant="outline" size="sm" disabled={!ready || Boolean(busy)} onClick={() => void run(true)}>
-            {busy === "preview" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <ScanSearch data-icon="inline-start" />}
-            {zh ? "预览清理" : "Preview cleanup"}
-          </Button>
-          {preview && (images?.candidateCount ?? 0) > 0 ? (
-            <Button variant="destructive" size="sm" disabled={!ready || Boolean(busy)} onClick={() => void apply()}>
-              {busy === "apply" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <Trash2 data-icon="inline-start" />}
-              {zh ? `删除 ${images?.candidateCount} 个镜像` : `Remove ${images?.candidateCount} image(s)`}
+        {canWriteNodes ? (
+          <CardAction className="flex flex-wrap items-center justify-end gap-2">
+            <Button variant="outline" size="sm" disabled={!ready || Boolean(busy)} onClick={() => void run(true)}>
+              {busy === "preview" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <ScanSearch data-icon="inline-start" />}
+              {zh ? "预览清理" : "Preview cleanup"}
             </Button>
-          ) : null}
-        </CardAction>
+            {preview && (images?.candidateCount ?? 0) > 0 ? (
+              <Button variant="destructive" size="sm" disabled={!ready || Boolean(busy)} onClick={() => void apply()}>
+                {busy === "apply" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <Trash2 data-icon="inline-start" />}
+                {zh ? `删除 ${images?.candidateCount} 个镜像` : `Remove ${images?.candidateCount} image(s)`}
+              </Button>
+            ) : null}
+          </CardAction>
+        ) : null}
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {supported ? (

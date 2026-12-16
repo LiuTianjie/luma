@@ -9,6 +9,7 @@ import {
   SignInUnavailable,
   type AuthConfig,
 } from "./authApi";
+import { resolvePrincipal, type Principal } from "./lib/rbac";
 import { useDashboardQueryClient } from "./queryClient";
 
 // Earlier dashboards kept the management token here. It is traded for a session
@@ -21,6 +22,7 @@ export type AuthStatus = "checking" | "signedOut" | "signedIn";
 export function useDashboardAuth() {
   const queryClient = useDashboardQueryClient();
   const [token, setToken] = useState("");
+  const [principal, setPrincipal] = useState<Principal | null>(null);
   const [status, setStatus] = useState<AuthStatus>("checking");
   const [config, setConfig] = useState<AuthConfig | null>(null);
   const [expired, setExpired] = useState(false);
@@ -33,8 +35,9 @@ export function useDashboardAuth() {
     }
   }, []);
 
-  const adoptSession = useCallback(() => {
+  const adoptSession = useCallback((nextPrincipal?: Principal | null) => {
     setToken(sessionCredential());
+    setPrincipal(resolvePrincipal(nextPrincipal));
     setExpired(false);
     setStatus("signedIn");
   }, []);
@@ -42,6 +45,7 @@ export function useDashboardAuth() {
   const signedOut = useCallback(() => {
     queryClient.clear();
     setToken("");
+    setPrincipal(null);
     setStatus("signedOut");
     void refreshConfig();
   }, [queryClient, refreshConfig]);
@@ -50,16 +54,17 @@ export function useDashboardAuth() {
     let active = true;
     (async () => {
       try {
-        if (await fetchCurrentSession()) {
-          if (active) adoptSession();
+        const current = await fetchCurrentSession();
+        if (current) {
+          if (active) adoptSession(current.principal);
           return;
         }
         const legacy = localStorage.getItem(LEGACY_TOKEN_KEY);
         if (legacy) {
           localStorage.removeItem(LEGACY_TOKEN_KEY);
           try {
-            await exchangeToken(legacy);
-            if (active) adoptSession();
+            const exchanged = await exchangeToken(legacy);
+            if (active) adoptSession(exchanged?.principal);
             return;
           } catch {
             // Fall through to the sign-in screen; the token is not kept.
@@ -70,6 +75,7 @@ export function useDashboardAuth() {
         if (isDev && error instanceof SignInUnavailable) {
           if (active) {
             setToken("dev-token");
+            setPrincipal(resolvePrincipal(null));
             setStatus("signedIn");
           }
           return;
@@ -81,22 +87,24 @@ export function useDashboardAuth() {
   }, [adoptSession, signedOut]);
 
   const signInWithToken = useCallback(async (raw: string) => {
+    let session;
     try {
-      await exchangeToken(raw);
+      session = await exchangeToken(raw);
     } catch (error) {
       if (isDev && /HTTP 404/.test(String(error))) {
         setToken(raw.trim());
+        setPrincipal(resolvePrincipal(null));
         setStatus("signedIn");
         return;
       }
       throw error;
     }
-    adoptSession();
+    adoptSession(session?.principal);
   }, [adoptSession]);
 
   const signInPasskey = useCallback(async () => {
-    await signInWithPasskey();
-    adoptSession();
+    const session = await signInWithPasskey();
+    adoptSession(session?.principal);
   }, [adoptSession]);
 
   const signOut = useCallback(async () => {
@@ -122,5 +130,5 @@ export function useDashboardAuth() {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [status, expire]);
 
-  return { token, status, config, expired, signInWithToken, signInPasskey, adoptSession, signOut, expire };
+  return { token, principal, status, config, expired, signInWithToken, signInPasskey, adoptSession, signOut, expire };
 }

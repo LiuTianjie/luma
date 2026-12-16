@@ -16,6 +16,8 @@ import type { DashboardNode, DashboardService, Lang } from "../types";
 import { formatBytes, formatPercent } from "../format";
 import { NodeDiskCleanup } from "../components/NodeDiskCleanup";
 import { NodePublicIngress } from "../components/NodePublicIngress";
+import { canAccessApp, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 function Fact({ label, value }: { label: string; value: string }) {
   return (
@@ -51,6 +53,10 @@ export function ResourceDetailPage({ lang, token, node, service, services, appli
     return () => window.cancelAnimationFrame(frame);
   }, [focusSection, node?.name]);
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canShell = node
+    ? hasPermission(principal, "node:shell")
+    : Boolean(service && hasPermission(principal, "app:shell") && canAccessApp(principal, service.stack || ""));
   const back = node ? "/fleet" : service?.stack && applicationNames.includes(service.stack) ? `/apps/${encodeURIComponent(service.stack)}/services` : "/apps";
   const nodeNames = new Set(node ? [node.name, node.hostname, node.displayName].filter((name): name is string => Boolean(name)) : []);
   const onNode = node ? services.filter((item) => [item.node, ...(item.nodes || []), ...(item.tasks || []).map((task) => task.node), ...(item.resources?.actual?.nodes || [])].some((name) => Boolean(name) && nodeNames.has(name!))) : [];
@@ -79,10 +85,12 @@ export function ResourceDetailPage({ lang, token, node, service, services, appli
               <ArrowLeft data-icon="inline-start" />
               {zh ? "返回列表" : "Back to list"}
             </Button>
-            <Button disabled={node ? !node.terminalConnected : !service} onClick={onTerminal}>
-              <SquareTerminal data-icon="inline-start" />
-              {zh ? "进入 Shell" : "Open shell"}
-            </Button>
+            {canShell ? (
+              <Button disabled={node ? !node.terminalConnected : !service} onClick={onTerminal}>
+                <SquareTerminal data-icon="inline-start" />
+                {zh ? "进入 Shell" : "Open shell"}
+              </Button>
+            ) : null}
           </div>
         ),
       }} />

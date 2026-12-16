@@ -8,6 +8,9 @@ import type { DashboardPayload, Lang } from "../types";
 import type { ComposeDeploymentDraft, DeployMode, ServiceManifestDraft } from "../deploy/types";
 import type { DeploymentConfig } from "../deploymentConfigApi";
 import type { DashboardViewModel } from "../dashboardViewModel";
+import { PermissionNotice } from "../components/PermissionNotice";
+import { canAccessApp, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import { PageHeader } from "./PageHeader";
 
 export type DeployUpdateContext = {
@@ -44,9 +47,26 @@ export function DeployPage({
   onTemplateLandingChange: (isLanding: boolean) => void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
   const updating = Boolean(updateContext);
   const { path, navigate } = useRouter();
   const source = path.split("/")[2] || "";
+  const canDeploy = hasPermission(principal, "app:deploy")
+    && (!updating || !updateContext?.app.stack || canAccessApp(principal, updateContext.app.stack));
+  if (!canDeploy) {
+    return (
+      <>
+        <PageHeader meta={{ eyebrow: zh ? "应用 / 部署" : "Applications / Deploy", title: updating && updateContext ? (zh ? `更新 ${updateContext.app.stack}` : `Update ${updateContext.app.stack}`) : (zh ? "创建应用" : "Create application"), description: "", metrics: [] }} />
+        <PermissionNotice
+          lang={lang}
+          principal={principal}
+          permission="app:deploy"
+          onBack={() => (updating && onCloseUpdate ? onCloseUpdate() : navigate("/apps"))}
+          backLabel={zh ? "返回应用" : "Back to applications"}
+        />
+      </>
+    );
+  }
   const hasBuilder = hasAddonCapability(vm.addons, "builder.git_import");
   if (!updating && !source) return <>
     <PageHeader meta={{ eyebrow: zh ? "应用 / 创建" : "Applications / Create", title: zh ? "创建应用" : "Create application", description: zh ? "选择配置来源，再校验和部署到集群。" : "Choose a configuration source, then validate and deploy.", metrics: [] }} />

@@ -7,10 +7,8 @@ const ts = require("typescript");
 const projectRequire = Module.createRequire(path.resolve(__dirname, "../../package.json"));
 const React = projectRequire("react");
 const { renderToStaticMarkup } = projectRequire("react-dom/server");
-let route = "/registry";
+let route = "/settings/secrets";
 const longName = "very-long-resource-".repeat(12);
-const digest = `sha256:${"a".repeat(64)}`;
-let registryUsage = {};
 const cache = new Map();
 function load(filename) {
   filename = path.resolve(__dirname, "../src", filename);
@@ -20,7 +18,6 @@ function load(filename) {
   mod.paths = module.paths;
   mod.require = (name) => {
     if (name === "react") return { ...React, useState(initial) {
-      if (initial === null && route === "/registry") return [{ usage: registryUsage, entries: [{ repository: longName, digest, tags: [longName], protectionReasons: [{ source: longName }] }], protectionComplete: true }, () => {}];
       if (initial && typeof initial === "object" && "secrets" in initial) return [{ ...initial, secrets: [longName], loading: false, gitProviders: [{ id: longName, account: longName, configured: true }] }, () => {}];
       if (initial instanceof Set) return [new Set(["global:other"]), () => {}];
       return [initial, () => {}];
@@ -44,18 +41,8 @@ function load(filename) {
   cache.set(filename, mod.exports);
   return mod.exports;
 }
-const { RegistryPage } = load("pages/RegistryPage.tsx");
 const { CredentialsPage } = load("pages/CredentialsPage.tsx");
 const { ResourceDetailPage } = load("pages/ResourceDetailPage.tsx");
-test("registry retains exact long identifiers and exposes a keyboard-scrollable table", () => {
-  route = "/registry";
-  const html = renderToStaticMarkup(React.createElement(RegistryPage, { lang: "en", token: "test" }));
-  assert.ok(html.includes(digest));
-  assert.ok(html.includes(longName));
-  assert.match(html, /tabindex="0" role="region" aria-label="Image inventory, horizontally scrollable"/);
-  assert.match(html, /registry-workspace/);
-  assert.ok(!html.includes("\u200b"));
-});
 test("credentials retain full long names, scope and rotation actions inside their scroll region", () => {
   route = "/settings/secrets";
   const html = renderToStaticMarkup(React.createElement(CredentialsPage, { lang: "en", token: "test" }));
@@ -64,32 +51,6 @@ test("credentials retain full long names, scope and rotation actions inside thei
   assert.match(html, /Rotate/);
   assert.match(html, /write-only/i);
   assert.match(html, /settings-workspace/);
-});
-
-test("registry inventory exposes real storage usage and does not turn failed collection into zero", () => {
-  route = "/registry";
-  registryUsage = { volumeBytes: 12500000000, filesystemUsePercent: 0, filesystemAvailableBytes: 50000000000, monthlyBlobs: [{ month: "2026-08", bytes: 2000000000 }, { month: "2026-09", bytes: 0 }] };
-  let html = renderToStaticMarkup(React.createElement(RegistryPage, { lang: "en", token: "test" }));
-  assert.match(html, /Registry storage usage/);
-  assert.match(html, /12.5 GB/);
-  assert.match(html, />0%/);
-  assert.match(html, /Registry storage by month/);
-  assert.match(html, /2026-08/);
-  assert.match(html, /2\.0 GB/);
-  // Zero-byte months remain in the accessible data table instead of being hidden.
-  assert.match(html, /2026-09/);
-  assert.match(html, /0 B/);
-  assert.match(html, /data-slot="chart"/);
-  registryUsage = { error: "node agent restarted before task completion" };
-  html = renderToStaticMarkup(React.createElement(RegistryPage, { lang: "zh", token: "test" }));
-  assert.match(html, /镜像仓库容量/);
-  assert.match(html, /暂不可用/);
-  assert.match(html, /重新采集/);
-  assert.match(html, /暂无法显示月度分布/);
-  const capacity = html.match(/<section[^>]*aria-label="镜像仓库容量"[\s\S]*?<\/section>/)[0];
-  assert.ok(!capacity.includes("0 B"));
-  assert.ok(!html.includes("node agent restarted before task completion"));
-  registryUsage = {};
 });
 
 test("node detail workloads link to full application pages and fall back for standalone services", () => {

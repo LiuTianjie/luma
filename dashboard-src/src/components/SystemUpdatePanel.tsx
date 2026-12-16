@@ -29,6 +29,8 @@ import {
   type RouteSentinel,
 } from "../systemUpdateApi";
 import { formatDateTime } from "../format";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 function versionFromRef(value: string) {
   return value.trim().replace(/^v/, "");
@@ -97,6 +99,8 @@ export function SystemUpdatePanel({
   onRefresh: () => Promise<void> | void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canMaintain = hasPermission(principal, "cluster:maintenance:write");
   const initialRef = controlVersion ? `v${controlVersion}` : "";
   const [installRef, setInstallRef] = useState(initialRef);
   const [controlImage, setControlImage] = useState(defaultControlImage(initialRef));
@@ -280,16 +284,17 @@ export function SystemUpdatePanel({
         </CardHeader>
         <CardContent>
           <FieldGroup className="grid gap-4 md:grid-cols-2">
-            <Field data-disabled={Boolean(busy)}>
+            <Field data-disabled={Boolean(busy) || !canMaintain}>
               <FieldLabel htmlFor="system-install-ref">{zh ? "目标发布版本" : "Release ref"}</FieldLabel>
-              <Input id="system-install-ref" value={installRef} onChange={(event) => onRefChange(event.target.value)} placeholder="v0.1.358" spellCheck={false} disabled={Boolean(busy)} />
+              <Input id="system-install-ref" value={installRef} onChange={(event) => onRefChange(event.target.value)} placeholder="v0.1.358" spellCheck={false} disabled={Boolean(busy) || !canMaintain} />
             </Field>
-            <Field data-disabled={Boolean(busy)}>
+            <Field data-disabled={Boolean(busy) || !canMaintain}>
               <FieldLabel htmlFor="system-control-image">{zh ? "Control 镜像" : "Control image"}</FieldLabel>
-              <Input id="system-control-image" value={controlImage} onChange={(event) => { setControlImage(event.target.value); setConfirm(""); }} placeholder="ghcr.io/liutianjie/luma-control:v0.1.358" spellCheck={false} disabled={Boolean(busy)} />
+              <Input id="system-control-image" value={controlImage} onChange={(event) => { setControlImage(event.target.value); setConfirm(""); }} placeholder="ghcr.io/liutianjie/luma-control:v0.1.358" spellCheck={false} disabled={Boolean(busy) || !canMaintain} />
             </Field>
           </FieldGroup>
         </CardContent>
+        {canMaintain ? (
         <CardFooter className="flex-wrap gap-2">
           <Button type="button" disabled={loading || Boolean(statusLoadError) || !installRef.trim() || !controlImage.trim() || Boolean(busy) || managerRunning || imageRunning} onClick={() => void requestManagerUpdate()}>
             {managerRunning || imageRunning ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <ServerCog data-icon="inline-start" />}
@@ -304,6 +309,7 @@ export function SystemUpdatePanel({
             {busy === "sentinel" ? (zh ? "正在检查路由…" : "Checking routes…") : (zh ? "检查全部公网路由" : "Check public routes")}
           </Button>
         </CardFooter>
+        ) : null}
       </Card>
 
       <AlertDialog open={confirm !== ""} onOpenChange={(open) => { if (!open) setConfirm(""); }}>

@@ -180,6 +180,7 @@ test('useDashboardAuth clears QueryClient cache on luma:unauthorized and signOut
   };
 
   const apiClient = loadDashboardTs('apiClient');
+  const rbac = loadDashboardTs('lib/rbac');
   const authApiStub = {
     exchangeToken: async () => {},
     fetchAuthConfig: async () => ({ passkeys: 0 }),
@@ -192,6 +193,7 @@ test('useDashboardAuth clears QueryClient cache on luma:unauthorized and signOut
     react,
     './apiClient': apiClient,
     './authApi': authApiStub,
+    './lib/rbac': rbac,
     './queryClient': { useDashboardQueryClient: () => client },
   });
 
@@ -207,6 +209,9 @@ test('useDashboardAuth clears QueryClient cache on luma:unauthorized and signOut
     await new Promise((resolve) => setImmediate(resolve));
     const signedIn = render();
     assert.equal(signedIn.status, 'signedIn');
+    assert.equal(signedIn.principal?.role, 'owner');
+    assert.deepEqual(signedIn.principal?.permissions, ['*']);
+    assert.deepEqual(signedIn.principal?.appScopes, ['*']);
     assert.ok(listeners.has(UNAUTHORIZED_EVENT), 'signed-in auth listens for luma:unauthorized');
 
     client.setQueryData(['dashboard', 'overview', '', signedIn.token], { summary: { totalNodes: 3 } });

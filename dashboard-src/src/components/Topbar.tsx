@@ -10,6 +10,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { activeNavChild, buildNavGroups, navWorkspace } from "../navItems";
+import { principalLabel, resolvePrincipal, roleBadgeVariant, roleLabel, type Principal } from "../lib/rbac";
 import { ROUTE_BY_PAGE } from "../routes";
 import { useRouter, spaLink } from "../router";
 import type { DashboardViewModel, NavPage } from "../dashboardViewModel";
@@ -25,6 +26,7 @@ const DOCS_BASE = "https://liutianjie.github.io/luma/docs/";
 type Props = {
   vm: DashboardViewModel;
   clusterId: string;
+  principal?: Principal | null;
   activeNavPage: NavPage | null;
   lang: Lang;
   lastUpdated: Date | null;
@@ -38,6 +40,7 @@ type Props = {
 export function Topbar({
   vm,
   clusterId,
+  principal,
   activeNavPage,
   lang,
   lastUpdated,
@@ -48,12 +51,13 @@ export function Topbar({
   onSignOut,
 }: Props) {
   const zh = lang === "zh";
+  const resolvedPrincipal = resolvePrincipal(principal);
   const { path, navigate } = useRouter();
   const applicationRoute = parseApplicationPath(path);
   // Node and service detail pages name the object as the last crumb.
   const objectRoute = parseObjectRoute(path);
   const objectName = objectRoute?.kind === "node" || objectRoute?.kind === "service" ? objectRoute.name : "";
-  const item = activeNavPage ? buildNavGroups(lang, vm).flatMap(group => group.items).find(entry => entry.id === navWorkspace(activeNavPage)) : undefined;
+  const item = activeNavPage ? buildNavGroups(lang, vm, resolvedPrincipal).flatMap(group => group.items).find(entry => entry.id === navWorkspace(activeNavPage)) : undefined;
   const child = activeNavChild(item, path);
   // Task pages without a sidebar entry still name themselves under their owning workspace.
   const pageTitle = activeNavPage === "deploy" ? (zh ? "创建应用" : "Create application")
@@ -221,9 +225,16 @@ export function Topbar({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} className="w-60">
             <DropdownMenuGroup>
-              <DropdownMenuLabel className="flex flex-col gap-0.5 py-2">
-                <span className="text-[0.8125rem] font-medium text-foreground">{zh ? "管理员" : "Administrator"}</span>
-                {clusterId ? <span className="truncate font-mono text-[0.6875rem] font-normal text-muted-foreground" translate="no">{clusterId}</span> : null}
+              <DropdownMenuLabel className="flex flex-col gap-1 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[0.8125rem] font-medium text-foreground">{principalLabel(resolvedPrincipal, lang)}</span>
+                  <Badge variant={roleBadgeVariant(resolvedPrincipal.role)} className="h-4.5 px-1.5 text-[0.625rem]">
+                    {roleLabel(resolvedPrincipal.role, lang)}
+                  </Badge>
+                </div>
+                <span className="truncate font-mono text-[0.6875rem] font-normal text-muted-foreground" translate="no">
+                  @{resolvedPrincipal.username}{clusterId ? ` · ${clusterId}` : ""}
+                </span>
               </DropdownMenuLabel>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />

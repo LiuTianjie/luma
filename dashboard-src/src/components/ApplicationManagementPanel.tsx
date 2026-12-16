@@ -69,6 +69,8 @@ import { ApplicationDashboards } from "./ApplicationDashboards";
 import { AddonRequiredCard } from "./AddonRequiredCard";
 import { EyeObservabilityPanel } from "./EyeObservabilityPanel";
 import { hasAddonCapability, type DashboardAddonsSummary } from "../addonCapabilities";
+import { canAccessApp, hasAnyPermission, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import { useRouter, toHref } from "../router";
 import { StepLog } from "../deploy/StepLog";
 import { ObservabilityPanel } from "./ObservabilityPanel";
@@ -229,12 +231,18 @@ export function ApplicationManagementPanel({
   selectedStack?: string | null;
   onSelectApplication: (stack: string | null) => void;
 }) {
+  const principal = usePrincipal();
   const effectiveAddons = addons || payload?.addons;
   const hasObserveStatus = hasAddonCapability(effectiveAddons, "observe.status");
   const hasObserveLogs = hasAddonCapability(effectiveAddons, "observe.logs");
   const hasObserveTraces = hasAddonCapability(effectiveAddons, "observe.traces");
   const hasObserveDashboards = hasAddonCapability(effectiveAddons, "observe.dashboards");
   const hasEyeRum = hasAddonCapability(effectiveAddons, "eye.rum");
+  const canAppDeploy = (stack: string) => hasPermission(principal, "app:deploy") && canAccessApp(principal, stack);
+  const canAppOperate = (stack: string) => hasPermission(principal, "app:operate") && canAccessApp(principal, stack);
+  const canAppLogs = (stack: string) => hasPermission(principal, "app:logs:read") && canAccessApp(principal, stack);
+  const canAppShell = (stack: string) => hasPermission(principal, "app:shell") && canAccessApp(principal, stack);
+  const canAppSecrets = (stack: string) => hasAnyPermission(principal, ["app:secrets:read", "app:secrets:write"]) && canAccessApp(principal, stack);
   const { path, search, navigate } = useRouter();
   const route = parseApplicationPath(path);
   const tab = route.tab;
@@ -270,8 +278,14 @@ export function ApplicationManagementPanel({
   }, [hasEyeRum, selected?.stack, token]);
   const eyeMatched = Boolean(selected && eyeMatch?.stack === selected.stack && eyeMatch.matched);
   const visibleTabs = useMemo(
-    () => visibleApplicationTabs(effectiveAddons, { eyeMatched, activeTab: tab }),
-    [effectiveAddons, eyeMatched, tab],
+    () => visibleApplicationTabs(effectiveAddons, { eyeMatched, activeTab: tab }).filter((item) => {
+      if (!selected) return true;
+      if (item.id === "secrets") return canAppSecrets(selected.stack) || tab === "secrets";
+      if (item.id === "logs") return canAppLogs(selected.stack) || tab === "logs";
+      return true;
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [effectiveAddons, eyeMatched, tab, selected?.stack, principal],
   );
   const setSelected = (app: Application | null) =>
     onSelectApplication(app?.stack || null);
@@ -826,110 +840,130 @@ export function ApplicationManagementPanel({
     navigate(destination);
   };
   const moreLabel = lang === "zh" ? "更多操作" : "More actions";
-  const renderActions = (app: Application) => (
-    <div className="flex flex-wrap items-center justify-end gap-1">
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={!firstLogService(app)}
-        onClick={() => openApplicationLogs(app)}
-      >
-        <FileText data-icon="inline-start" />
-        {logLabel}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={Boolean(configBusy || updatingApp)}
-        onClick={() => void openUpdate(app)}
-      >
-        {updatingApp === app.stack || configBusy === app.stack ? (
-          <Spinner aria-hidden="true" data-icon="inline-start" />
-        ) : (
-          <Pencil data-icon="inline-start" />
-        )}
-        {updatingApp === app.stack
-          ? lang === "zh"
-            ? "更新中…"
-            : "Updating…"
-          : configBusy === app.stack
-            ? t(lang, "loadingConfig")
-            : t(lang, "updateApp")}
-      </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          render={
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={`${app.stack} · ${moreLabel}`}
-            />
-          }
-        >
-          <MoreHorizontal data-icon="inline-start" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuGroup>
-            <DropdownMenuItem onClick={() => openDetails(app)}>
-              <Settings2 />
-              {t(lang, "details")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={
-                rollbackState?.app === app.stack && rollbackState.loading
-              }
-              onClick={() => void openVersions(app)}
-            >
-              <History />
-              {t(lang, "versions")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={Boolean(actionBusy)}
-              onClick={() => void restart(app)}
-            >
-              <RotateCw />
-              {actionBusy === app.stack
-                ? t(lang, "restarting")
-                : t(lang, "restart")}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
-  );
-  const renderServiceActions = (service: DashboardService) => (
-    <div className="flex flex-wrap items-center gap-1">
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={!service.fullName}
-        onClick={() => openServiceLogs(service, selected?.services || [])}
-      >
-        <FileText data-icon="inline-start" />
-        {logLabel}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={
-          !service.fullName || !serviceIsRunning(service) || !onServiceTerminal
-        }
-        title={
-          !serviceIsRunning(service)
-            ? lang === "zh"
-              ? "服务未运行，无法进入容器"
-              : "Service is not running"
-            : shellLabel
-        }
-        onClick={() => {
-          if (selected) onServiceTerminal?.(service, selected.stack);
-        }}
-      >
-        <SquareTerminal data-icon="inline-start" />
-        {shellLabel}
-      </Button>
-    </div>
-  );
+  const renderActions = (app: Application) => {
+    const allowLogs = canAppLogs(app.stack);
+    const allowDeploy = canAppDeploy(app.stack);
+    const allowOperate = canAppOperate(app.stack);
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-1">
+        {allowLogs ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!firstLogService(app)}
+            onClick={() => openApplicationLogs(app)}
+          >
+            <FileText data-icon="inline-start" />
+            {logLabel}
+          </Button>
+        ) : null}
+        {allowDeploy ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={Boolean(configBusy || updatingApp)}
+            onClick={() => void openUpdate(app)}
+          >
+            {updatingApp === app.stack || configBusy === app.stack ? (
+              <Spinner aria-hidden="true" data-icon="inline-start" />
+            ) : (
+              <Pencil data-icon="inline-start" />
+            )}
+            {updatingApp === app.stack
+              ? lang === "zh"
+                ? "更新中…"
+                : "Updating…"
+              : configBusy === app.stack
+                ? t(lang, "loadingConfig")
+                : t(lang, "updateApp")}
+          </Button>
+        ) : null}
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`${app.stack} · ${moreLabel}`}
+              />
+            }
+          >
+            <MoreHorizontal data-icon="inline-start" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuGroup>
+              <DropdownMenuItem onClick={() => openDetails(app)}>
+                <Settings2 />
+                {t(lang, "details")}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={
+                  rollbackState?.app === app.stack && rollbackState.loading
+                }
+                onClick={() => void openVersions(app)}
+              >
+                <History />
+                {t(lang, "versions")}
+              </DropdownMenuItem>
+              {allowOperate ? (
+                <DropdownMenuItem
+                  disabled={Boolean(actionBusy)}
+                  onClick={() => void restart(app)}
+                >
+                  <RotateCw />
+                  {actionBusy === app.stack
+                    ? t(lang, "restarting")
+                    : t(lang, "restart")}
+                </DropdownMenuItem>
+              ) : null}
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    );
+  };
+  const renderServiceActions = (service: DashboardService) => {
+    const stackName = selected?.stack || service.stack || "";
+    const allowLogs = canAppLogs(stackName);
+    const allowShell = canAppShell(stackName);
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {allowLogs ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!service.fullName}
+            onClick={() => openServiceLogs(service, selected?.services || [])}
+          >
+            <FileText data-icon="inline-start" />
+            {logLabel}
+          </Button>
+        ) : null}
+        {allowShell ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={
+              !service.fullName || !serviceIsRunning(service) || !onServiceTerminal
+            }
+            title={
+              !serviceIsRunning(service)
+                ? lang === "zh"
+                  ? "服务未运行，无法进入容器"
+                  : "Service is not running"
+                : shellLabel
+            }
+            onClick={() => {
+              if (selected) onServiceTerminal?.(service, selected.stack);
+            }}
+          >
+            <SquareTerminal data-icon="inline-start" />
+            {shellLabel}
+          </Button>
+        ) : null}
+      </div>
+    );
+  };
   const appLink = (app: Application) => (
     <Button
       variant="link"
@@ -968,39 +1002,43 @@ export function ApplicationManagementPanel({
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={Boolean(actionBusy)}
-            onClick={() => void restart(selected)}
-          >
-            {actionBusy === selected.stack ? (
-              <Spinner aria-hidden="true" data-icon="inline-start" />
-            ) : (
-              <RotateCw data-icon="inline-start" />
-            )}
-            {actionBusy === selected.stack
-              ? t(lang, "restarting")
-              : t(lang, "restart")}
-          </Button>
-          <Button
-            size="sm"
-            disabled={Boolean(configBusy || updatingApp)}
-            onClick={() => void openUpdate(selected)}
-          >
-            {updatingApp === selected.stack || configBusy === selected.stack ? (
-              <Spinner aria-hidden="true" data-icon="inline-start" />
-            ) : (
-              <Pencil data-icon="inline-start" />
-            )}
-            {updatingApp === selected.stack
-              ? lang === "zh"
-                ? "更新中…"
-                : "Updating…"
-              : configBusy === selected.stack
-                ? t(lang, "loadingConfig")
-                : t(lang, "updateApp")}
-          </Button>
+          {canAppOperate(selected.stack) ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={Boolean(actionBusy)}
+              onClick={() => void restart(selected)}
+            >
+              {actionBusy === selected.stack ? (
+                <Spinner aria-hidden="true" data-icon="inline-start" />
+              ) : (
+                <RotateCw data-icon="inline-start" />
+              )}
+              {actionBusy === selected.stack
+                ? t(lang, "restarting")
+                : t(lang, "restart")}
+            </Button>
+          ) : null}
+          {canAppDeploy(selected.stack) ? (
+            <Button
+              size="sm"
+              disabled={Boolean(configBusy || updatingApp)}
+              onClick={() => void openUpdate(selected)}
+            >
+              {updatingApp === selected.stack || configBusy === selected.stack ? (
+                <Spinner aria-hidden="true" data-icon="inline-start" />
+              ) : (
+                <Pencil data-icon="inline-start" />
+              )}
+              {updatingApp === selected.stack
+                ? lang === "zh"
+                  ? "更新中…"
+                  : "Updating…"
+                : configBusy === selected.stack
+                  ? t(lang, "loadingConfig")
+                  : t(lang, "updateApp")}
+            </Button>
+          ) : null}
         </div>
       </header>
       <Tabs
@@ -1256,7 +1294,7 @@ export function ApplicationManagementPanel({
                               <Badge value={t(lang, "currentVersion")} />
                             ) : targetVersion === null ? (
                               <Badge value="-" />
-                            ) : (
+                            ) : canAppOperate(selected.stack) ? (
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -1275,7 +1313,7 @@ export function ApplicationManagementPanel({
                                   ? t(lang, "rollingBack")
                                   : t(lang, "rollbackToVersion")}
                               </Button>
-                            )
+                            ) : undefined
                           }
                         />
                       );
