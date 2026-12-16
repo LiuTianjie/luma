@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiGet, apiPost } from "../apiClient";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { Lang } from "../types";
 import { AlertCircle, CheckCircle2, ExternalLink, KeyRound, RefreshCw } from "@/components/icons";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +19,8 @@ const SETTINGS_PATH = "/v1/dashboard/observe/settings";
 
 export function ObserveSettingsPanel({ lang, token }: { lang: Lang; token: string }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteObserve = hasPermission(principal, "observe:write");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -110,12 +114,12 @@ export function ObserveSettingsPanel({ lang, token }: { lang: Lang; token: strin
                 : "Set a password when enabling. Visitors enter it to view dashboards explicitly shared in Grafana. Other dashboards, logs, traces and management APIs require Luma sign-in. Turning this off requires Luma sign-in for public links too."}</FieldDescription>
             </FieldContent>
             <Switch id="grafana-public-sharing" checked={settings?.grafanaPublicSharingEnabled ?? false}
-              disabled={!settings || busy} onCheckedChange={(checked) => checked ? openPassword() : void changeSharing(false)} />
+              disabled={!settings || busy || !canWriteObserve} onCheckedChange={(checked) => checked ? openPassword() : void changeSharing(false)} />
           </Field>
           {settings?.grafanaPublicSharingEnabled ? (
             <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/50 px-4 py-3 ring-1 ring-hairline">
               <p className="flex items-center gap-2 text-[0.8125rem]"><KeyRound className="size-4 text-muted-foreground" aria-hidden="true" />{zh ? "已启用密码保护" : "Password protection is enabled"}</p>
-              <Button variant="outline" size="sm" disabled={busy} onClick={openPassword}>{zh ? "修改密码" : "Change password"}</Button>
+              {canWriteObserve ? <Button variant="outline" size="sm" disabled={busy} onClick={openPassword}>{zh ? "修改密码" : "Change password"}</Button> : null}
             </div>
           ) : null}
           {(!settings && !error) || busy ? (

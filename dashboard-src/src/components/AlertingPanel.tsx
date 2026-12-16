@@ -39,6 +39,8 @@ import type {
   AlertTab,
 } from "../alertingApi";
 import { spaLink, useRouter, useSearchParams } from "../router";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import { SelectControl } from "./primitives";
 import { AlertCircle, ArrowLeft, Bell, BellSlash, CheckCircle2, MoreHorizontal, Pause, Pencil, Play, Plus } from "@/components/icons";
 import { formatClock, useObserveRefresh } from "./observeRefresh";
@@ -255,6 +257,8 @@ export function AlertingPanel({
   addons?: DashboardAddonsSummary;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteObserve = hasPermission(principal, "observe:write");
   const queryClient = useDashboardQueryClient();
   const hasObserveAlerts = hasAddonCapability(addons, "observe.alerts");
   const refreshHost = useObserveRefresh();
@@ -1190,7 +1194,7 @@ export function AlertingPanel({
                   />
                 )}
               </CardContent>
-              {["pending", "firing"].includes(detail.incident.status) && (
+              {canWriteObserve && ["pending", "firing"].includes(detail.incident.status) && (
                 <CardFooter className="flex flex-wrap gap-2">
                   <IncidentActions item={detail.incident} zh={zh} busy={busy}
                     onStop={(item) => actOnIncident(item, "ack")}
@@ -1208,13 +1212,15 @@ export function AlertingPanel({
                 <div className="ml-auto flex flex-wrap items-center gap-2">
                   {crossLink}
                   {appFilterControl}
-                  <Button
-                    disabled={busy || !presets.length}
-                    onClick={() => navigate(`/observe/rules/new${appQuery ? `?${appQuery}` : ""}`)}
-                  >
-                    <Plus data-icon="inline-start" aria-hidden="true" />
-                    {zh ? "新建规则" : "Create rule"}
-                  </Button>
+                  {canWriteObserve ? (
+                    <Button
+                      disabled={busy || !presets.length}
+                      onClick={() => navigate(`/observe/rules/new${appQuery ? `?${appQuery}` : ""}`)}
+                    >
+                      <Plus data-icon="inline-start" aria-hidden="true" />
+                      {zh ? "新建规则" : "Create rule"}
+                    </Button>
+                  ) : null}
                 </div>
               </div>
               <CardContent className="-mt-(--card-spacing)">
@@ -1293,39 +1299,41 @@ export function AlertingPanel({
                             </div>
                           </TableCell>
                           <TableCell className="text-right">
-                            <DropdownMenu>
-                              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" disabled={busy} aria-label={`${item.name} · ${zh ? "更多操作" : "More actions"}`} />}>
-                                <MoreHorizontal />
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end" className="w-44">
-                                <DropdownMenuGroup>
-                                  <DropdownMenuItem onClick={() => navigate(href)}>
-                                    <Pencil />{zh ? "编辑" : "Edit"}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem onClick={() =>
-                                    void act((signal) =>
-                                      postAlerting("rules", token, { ...item, enabled: !item.enabled }, signal),
-                                    )
-                                  }>
-                                    {item.enabled ? <Pause /> : <Play />}
-                                    {item.enabled ? (zh ? "停用" : "Disable") : (zh ? "启用" : "Enable")}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem onClick={() =>
-                                    void act((signal) =>
-                                      postAlerting(
-                                        "rules",
-                                        token,
-                                        { ...item, silencedUntil: silenced ? 0 : Math.floor(Date.now() / 1000) + 3600 },
-                                        signal,
-                                      ),
-                                    )
-                                  }>
-                                    {silenced ? <Bell /> : <BellSlash />}
-                                    {silenced ? (zh ? "解除静默" : "Unsilence") : (zh ? "静默 1 小时" : "Silence 1 hour")}
-                                  </DropdownMenuItem>
-                                </DropdownMenuGroup>
-                              </DropdownMenuContent>
-                            </DropdownMenu>
+                            {canWriteObserve ? (
+                              <DropdownMenu>
+                                <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" disabled={busy} aria-label={`${item.name} · ${zh ? "更多操作" : "More actions"}`} />}>
+                                  <MoreHorizontal />
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="w-44">
+                                  <DropdownMenuGroup>
+                                    <DropdownMenuItem onClick={() => navigate(href)}>
+                                      <Pencil />{zh ? "编辑" : "Edit"}
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() =>
+                                      void act((signal) =>
+                                        postAlerting("rules", token, { ...item, enabled: !item.enabled }, signal),
+                                      )
+                                    }>
+                                      {item.enabled ? <Pause /> : <Play />}
+                                      {item.enabled ? (zh ? "停用" : "Disable") : (zh ? "启用" : "Enable")}
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem onClick={() =>
+                                      void act((signal) =>
+                                        postAlerting(
+                                          "rules",
+                                          token,
+                                          { ...item, silencedUntil: silenced ? 0 : Math.floor(Date.now() / 1000) + 3600 },
+                                          signal,
+                                        ),
+                                      )
+                                    }>
+                                      {silenced ? <Bell /> : <BellSlash />}
+                                      {silenced ? (zh ? "解除静默" : "Unsilence") : (zh ? "静默 1 小时" : "Silence 1 hour")}
+                                    </DropdownMenuItem>
+                                  </DropdownMenuGroup>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            ) : null}
                           </TableCell>
                         </TableRow>
                         );
@@ -1751,18 +1759,20 @@ export function AlertingPanel({
                   </FieldGroup>
                 </CardContent>
                 <CardFooter className="flex flex-wrap gap-2">
-                  <Button type="submit" disabled={busy}>
-                    {busy && (
-                      <Spinner data-icon="inline-start" aria-hidden="true" />
-                    )}
-                    {busy
-                      ? zh
-                        ? "保存中…"
-                        : "Saving…"
-                      : zh
-                        ? "保存规则"
-                        : "Save rule"}
-                  </Button>
+                  {canWriteObserve ? (
+                    <Button type="submit" disabled={busy}>
+                      {busy && (
+                        <Spinner data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      {busy
+                        ? zh
+                          ? "保存中…"
+                          : "Saving…"
+                        : zh
+                          ? "保存规则"
+                          : "Save rule"}
+                    </Button>
+                  ) : null}
                   <Button
                     variant="outline"
                     type="button"
@@ -1771,7 +1781,7 @@ export function AlertingPanel({
                   >
                     {zh ? "取消" : "Cancel"}
                   </Button>
-                  {rule.id && (
+                  {canWriteObserve && rule.id && (
                     <Button
                       variant="destructive"
                       type="button"
@@ -1796,25 +1806,27 @@ export function AlertingPanel({
                     ? "应用需启用并发布机器人，开通消息发送权限，并将机器人加入目标群；保存后可手动测试。"
                     : "Enable and publish the app bot, grant message-sending permission and add it to the target group. Save, then send a test."}
                 </CardDescription>
-                <CardAction>
-                  <Button
-                    disabled={busy}
-                    onClick={() =>
-                      editChannel({
-                        id: "",
-                        name: zh ? "飞书告警" : "Feishu alerts",
-                        type: "feishu",
-                        enabled: true,
-                        appId: "",
-                        chatId: "",
-                        appSecretConfigured: false,
-                      })
-                    }
-                  >
-                    <Plus data-icon="inline-start" aria-hidden="true" />
-                    {zh ? "添加渠道" : "Add channel"}
-                  </Button>
-                </CardAction>
+                {canWriteObserve ? (
+                  <CardAction>
+                    <Button
+                      disabled={busy}
+                      onClick={() =>
+                        editChannel({
+                          id: "",
+                          name: zh ? "飞书告警" : "Feishu alerts",
+                          type: "feishu",
+                          enabled: true,
+                          appId: "",
+                          chatId: "",
+                          appSecretConfigured: false,
+                        })
+                      }
+                    >
+                      <Plus data-icon="inline-start" aria-hidden="true" />
+                      {zh ? "添加渠道" : "Add channel"}
+                    </Button>
+                  </CardAction>
+                ) : null}
               </CardHeader>
               <CardContent>
                 {channels.length ? (
@@ -1884,42 +1896,44 @@ export function AlertingPanel({
                             </dl>
                           </TableCell>
                           <TableCell>
-                            <div className="flex justify-end gap-2">
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => editChannel(item)}
-                              >
-                                {zh ? "编辑" : "Edit"}
-                              </Button>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                disabled={
-                                  busy ||
-                                  !item.enabled ||
-                                  !item.appSecretConfigured
-                                }
-                                onClick={() =>
-                                  void act(async (signal) => {
-                                    const result = await postAlerting<{
-                                      delivery: AlertDelivery;
-                                    }>(
-                                      `channels/${encodeURIComponent(item.id)}/test`,
-                                      token,
-                                      {},
-                                      signal,
-                                    );
-                                    setNotice(
-                                      `${zh ? "测试消息已排队，发送结果见下方记录。ID：" : "Test queued; check delivery status below. ID: "}${result.delivery.id}`,
-                                    );
-                                  })
-                                }
-                              >
-                                {zh ? "发送测试消息" : "Send test message"}
-                              </Button>
-                            </div>
+                            {canWriteObserve ? (
+                              <div className="flex justify-end gap-2">
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => editChannel(item)}
+                                >
+                                  {zh ? "编辑" : "Edit"}
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={
+                                    busy ||
+                                    !item.enabled ||
+                                    !item.appSecretConfigured
+                                  }
+                                  onClick={() =>
+                                    void act(async (signal) => {
+                                      const result = await postAlerting<{
+                                        delivery: AlertDelivery;
+                                      }>(
+                                        `channels/${encodeURIComponent(item.id)}/test`,
+                                        token,
+                                        {},
+                                        signal,
+                                      );
+                                      setNotice(
+                                        `${zh ? "测试消息已排队，发送结果见下方记录。ID：" : "Test queued; check delivery status below. ID: "}${result.delivery.id}`,
+                                      );
+                                    })
+                                  }
+                                >
+                                  {zh ? "发送测试消息" : "Send test message"}
+                                </Button>
+                              </div>
+                            ) : null}
                           </TableCell>
                         </TableRow>
                       ))}
@@ -2119,18 +2133,20 @@ export function AlertingPanel({
                   </FieldGroup>
                 </CardContent>
                 <CardFooter className="flex flex-wrap gap-2">
-                  <Button type="submit" disabled={busy}>
-                    {busy && (
-                      <Spinner data-icon="inline-start" aria-hidden="true" />
-                    )}
-                    {busy
-                      ? zh
-                        ? "保存中…"
-                        : "Saving…"
-                      : zh
-                        ? "保存渠道"
-                        : "Save channel"}
-                  </Button>
+                  {canWriteObserve ? (
+                    <Button type="submit" disabled={busy}>
+                      {busy && (
+                        <Spinner data-icon="inline-start" aria-hidden="true" />
+                      )}
+                      {busy
+                        ? zh
+                          ? "保存中…"
+                          : "Saving…"
+                        : zh
+                          ? "保存渠道"
+                          : "Save channel"}
+                    </Button>
+                  ) : null}
                   <Button
                     variant="outline"
                     type="button"
@@ -2139,7 +2155,7 @@ export function AlertingPanel({
                   >
                     {zh ? "取消" : "Cancel"}
                   </Button>
-                  {channel.id && (
+                  {canWriteObserve && channel.id && (
                     <Button
                       variant="destructive"
                       type="button"

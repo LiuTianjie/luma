@@ -54,6 +54,8 @@ import { apiGet, apiPost, authHeaders, consumeNdjson } from "../apiClient";
 import { BuilderRunnerOnboardingCard } from "../components/BuilderRunnerOnboardingCard";
 import { fetchBuilderStatus, type BuilderStatus } from "../deploy/deployApi";
 import { useRouter, useSearchParams } from "../router";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { Lang } from "../types";
 import { PageHeader } from "./PageHeader";
 
@@ -203,7 +205,7 @@ type AddonsPayload = {
   };
 };
 
-function fmtMemory(mb: number): string {
+export function fmtMemory(mb: number): string {
   if (!mb || mb <= 0) return "0 GiB";
   if (mb < 1024) return `${Math.round(mb)} MiB`;
   const gib = mb / 1024;
@@ -211,7 +213,7 @@ function fmtMemory(mb: number): string {
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)} GiB`;
 }
 
-function resolveEffectiveRequirements(addon: AddonItem, presetId: string): {
+export function resolveEffectiveRequirements(addon: AddonItem, presetId: string): {
   minMemoryMb: number;
   recommendedMemoryMb: number;
   minCpu: number;
@@ -231,7 +233,7 @@ function resolveEffectiveRequirements(addon: AddonItem, presetId: string): {
   };
 }
 
-function sortNodesForAddon(
+export function sortNodesForAddon(
   nodes: AddonNodeDetail[],
   opts: { addonId: string; presetId: string; exposure: string; managerNode: string },
 ): AddonNodeDetail[] {
@@ -251,7 +253,7 @@ function sortNodesForAddon(
   });
 }
 
-function pickBestNode(
+export function pickBestNode(
   nodeDetails: AddonNodeDetail[],
   opts: { region: string; addonId: string; presetId: string; exposure: string; managerNode: string },
 ): string {
@@ -275,12 +277,12 @@ const CAPABILITY_LABELS: Record<string, [string, string]> = {
   "eye.rum": ["前端埋点与崩溃", "Frontend RUM & crashes"],
 };
 
-function loc(text: LocalizedText | undefined, lang: Lang, fallback = ""): string {
+export function loc(text: LocalizedText | undefined, lang: Lang, fallback = ""): string {
   if (!text) return fallback;
   return (lang === "zh" ? text.zh || text.en : text.en || text.zh) || fallback;
 }
 
-function fieldTier(field: AddonConfigField): "basic" | "recommended" | "advanced" {
+export function fieldTier(field: AddonConfigField): "basic" | "recommended" | "advanced" {
   if (field.tier === "basic" || field.tier === "recommended" || field.tier === "advanced") {
     return field.tier;
   }
@@ -320,6 +322,8 @@ export function AddonsPage({
   onUnauthorized?: () => void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canManageAddons = hasPermission(principal, "cluster:addons:write");
   const { path, navigate } = useRouter();
   const searchParams = useSearchParams();
   const [data, setData] = useState<AddonsPayload | null>(null);
@@ -1451,7 +1455,7 @@ export function AddonsPage({
                     />
                   ) : null}
 
-                  {!addon.installed ? (
+                  {!addon.installed && canManageAddons ? (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-background px-2.5 py-1 font-mono text-[0.7rem] text-muted-foreground">
                       <span className="truncate">{installCmd}</span>
                       <Button
@@ -1469,6 +1473,7 @@ export function AddonsPage({
 
                   <div className="flex flex-wrap items-center gap-2">
                     {isStaticBundle ? (() => {
+                      if (!canManageAddons) return null;
                       const activeOp = bundleOp && bundleOp.addonId === addon.id ? bundleOp : null;
                       const isRunning = activeOp?.status === "running";
                       const updateState = activeOp?.action === "update" ? activeOp.status : null;
@@ -1607,15 +1612,17 @@ export function AddonsPage({
                             <ArrowUpRight className="ml-1 size-3.5" />
                           </Button>
                         ) : null}
-                        <Button
-                          size="sm"
-                          variant={addon.installed ? "outline" : "default"}
-                          onClick={() => openEditor(addon, data)}
-                        >
-                          <Settings className="mr-1 size-3.5" />
-                          {addon.installed ? (zh ? "配置" : "Configure") : zh ? "一键安装" : "Install"}
-                        </Button>
-                        {addon.installed && !isRequired ? (
+                        {canManageAddons ? (
+                          <Button
+                            size="sm"
+                            variant={addon.installed ? "outline" : "default"}
+                            onClick={() => openEditor(addon, data)}
+                          >
+                            <Settings className="mr-1 size-3.5" />
+                            {addon.installed ? (zh ? "配置" : "Configure") : zh ? "一键安装" : "Install"}
+                          </Button>
+                        ) : null}
+                        {canManageAddons && addon.installed && !isRequired ? (
                           <Button
                             size="icon-sm"
                             variant="ghost"

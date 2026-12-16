@@ -16,6 +16,8 @@ import { issueKey, useDismissedIssues } from "../useDismissedIssues";
 import { groupOverviewIssues, nodePressure } from "./overviewModel";
 import { PageHeader } from "./PageHeader";
 import { spaLink, useRouter } from "../router";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 function severityVariant(severity: string) {
   return severity === "critical" ? "destructive" as const : severity === "warning" ? "warning" as const : "outline" as const;
@@ -37,6 +39,8 @@ export function OverviewPage({ lang, payload, vm, onNavigate, onSelectNode }: {
   onSelectNode: (node: DashboardNode) => void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canDeploy = hasPermission(principal, "app:deploy");
   const { navigate } = useRouter();
   const readiness = payload.readiness || {};
   const affectedApps = vm.applications.filter((app) => !["healthy", "running"].includes(app.status));
@@ -84,7 +88,7 @@ export function OverviewPage({ lang, payload, vm, onNavigate, onSelectNode }: {
         title: zh ? "集群总览" : "Cluster overview",
         description: zh ? "应用健康、待处理诊断与节点容量。" : "Application health, open diagnostics, and node capacity.",
         metrics: [],
-        action: vm.applications.length ? (
+        action: vm.applications.length && canDeploy ? (
           <Button onClick={() => onNavigate("deploy")}>
             <Plus data-icon="inline-start" />
             {t(lang, "createApplication")}
@@ -92,7 +96,7 @@ export function OverviewPage({ lang, payload, vm, onNavigate, onSelectNode }: {
         ) : undefined,
       }} />
 
-      {vm.applications.length === 0 ? (
+      {vm.applications.length === 0 && canDeploy ? (
         <Alert>
           <Info />
           <AlertTitle>{zh ? "下一步：部署 hello-world" : "Next: deploy hello-world"}</AlertTitle>

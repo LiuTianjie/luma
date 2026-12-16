@@ -9,6 +9,8 @@ import type { DashboardAddonsSummary } from "../addonCapabilities";
 import type { DashboardPayload, DashboardService, Lang } from "../types";
 import { PageHeader } from "./PageHeader";
 import { useRouter, useSearchParams } from "../router";
+import { canAccessApp, hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 export function ApplicationsPage({
   lang,
@@ -39,7 +41,12 @@ export function ApplicationsPage({
     if (legacySelect && !parseApplicationPath(path).stack) navigate(applicationPath(legacySelect), { replace: true });
   }, [legacySelect, path, navigate]);
   const zh = lang === "zh";
-  const applications = useMemo(() => groupApplications(payload.services || []), [payload.services]);
+  const principal = usePrincipal();
+  const canDeploy = hasPermission(principal, "app:deploy");
+  const applications = useMemo(
+    () => groupApplications(payload.services || []).filter((app) => canAccessApp(principal, app.stack)),
+    [payload.services, principal],
+  );
   const counts = payload.applicationPage?.counts;
   const healthy = counts?.healthy ?? applications.filter((app) => app.status === "healthy" || app.status === "running").length;
   const degraded = counts?.degraded ?? applications.filter((app) => app.status === "degraded" || app.status === "pending").length;
@@ -59,12 +66,12 @@ export function ApplicationsPage({
             { label: zh ? "降级" : "Degraded", value: degraded },
             { label: zh ? "失败" : "Failed", value: failed },
           ],
-          action: (
+          action: canDeploy ? (
             <Button onClick={onCreateApplication}>
               <Plus data-icon="inline-start" />
               {t(lang, "createApplication")}
             </Button>
-          ),
+          ) : undefined,
         }}
       /> : null}
       <ApplicationManagementPanel

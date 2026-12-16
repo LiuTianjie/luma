@@ -14,11 +14,13 @@ export const UNAUTHORIZED_EVENT = "luma:unauthorized";
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -56,7 +58,11 @@ export async function readJson<T = Record<string, unknown>>(response: Response):
     if (!response.ok) throw new ApiError(message, response.status);
     throw new Error(message);
   }
-  if (!response.ok) throw new ApiError(String(payload.error || `HTTP ${response.status}`), response.status);
+  if (!response.ok) {
+    const errorInfo = payload.errorInfo && typeof payload.errorInfo === "object" ? (payload.errorInfo as { code?: unknown }) : null;
+    const code = typeof errorInfo?.code === "string" ? errorInfo.code : undefined;
+    throw new ApiError(String(payload.error || `HTTP ${response.status}`), response.status, code);
+  }
   return payload as T;
 }
 

@@ -39,6 +39,8 @@ import { invalidateDashboardQueries, queryClient, useDashboardQueryClient } from
 import { useDashboardAuth } from "./useDashboardAuth";
 import { useDashboardData } from "./useDashboardData";
 import { useTheme } from "./useTheme";
+import { canAccessApp, hasPermission } from "./lib/rbac";
+import { PrincipalProvider } from "./lib/rbacContext";
 
 const TerminalDrawer = lazy(() => import("./components/TerminalDrawer").then((module) => ({ default: module.TerminalDrawer })));
 
@@ -146,7 +148,6 @@ function AppShell() {
     || resolvedPage === "deployments"
     || resolvedPage === "credentials"
     || resolvedPage === "setup"
-    || resolvedPage === "registry"
     // Observability has its own alerting/metrics requests. Do not make its
     // first paint wait for the large fleet snapshot; the snapshot only fills
     // optional node/app filters after it arrives.
@@ -177,8 +178,8 @@ function AppShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [token]);
   const paletteEntries = useMemo(
-    () => paletteOpen ? buildPaletteEntries(lang, buildNavGroups(lang, vm), vm.applications.map(app => app.stack), vm.nodes.map(node => node.name || "").filter(Boolean), vm.addons) : [],
-    [paletteOpen, lang, vm],
+    () => paletteOpen ? buildPaletteEntries(lang, buildNavGroups(lang, vm, auth.principal), vm.applications.map(app => app.stack), vm.nodes.map(node => node.name || "").filter(Boolean), vm.addons, auth.principal) : [],
+    [paletteOpen, lang, vm, auth.principal],
   );
 
   const setLang = (nextLang: Lang) => {
@@ -247,7 +248,7 @@ function AppShell() {
     return (
       <AuthLayout lang={lang} onLangChange={setLang}>
         {enrolling ? (
-          <EnrollPanel lang={lang} onEnrolled={() => { auth.adoptSession(); router.navigate("/settings/security", { replace: true }); }} />
+          <EnrollPanel lang={lang} onEnrolled={(enrolledPrincipal) => { auth.adoptSession(enrolledPrincipal); router.navigate("/settings/security", { replace: true }); }} />
         ) : auth.status === "checking" ? (
           <div className="flex justify-center py-10 text-muted-foreground" role="status" aria-label={lang === "zh" ? "正在检查登录状态" : "Checking sign-in"}><Spinner /></div>
         ) : (
@@ -268,54 +269,69 @@ function AppShell() {
     );
   }
 
+  const canOpenTerminalTarget = terminalTarget
+    ? terminalTarget.kind === "node"
+      ? hasPermission(auth.principal, "node:shell")
+      : hasPermission(auth.principal, "app:shell") && canAccessApp(auth.principal, terminalTarget.stack || terminalTarget.service?.stack || "")
+    : false;
+
   return (
-    <TooltipProvider>
-      <SidebarProvider
-        className="h-dvh min-h-0 overflow-hidden"
-        open={!sidebarCollapsed}
-        onOpenChange={(open) => {
-          setSidebarCollapsed(!open);
-          if (!open) localStorage.setItem(SIDEBAR_KEY, "collapsed");
-          else localStorage.removeItem(SIDEBAR_KEY);
-        }}
-      >
-        <Button nativeButton={false} role="link" render={<a href="#main" />} className="sr-only absolute! min-h-0! min-w-0! focus:not-sr-only focus:fixed! focus:top-2 focus:left-2 focus:z-50">
-          {lang === "zh" ? "跳到主内容" : "Skip to main content"}
-        </Button>
-        <AppSidebar
-          lang={lang}
-          clusterId={clusterId}
-          vm={vm}
-          showFleetSummary={["full", "overview", "fleet", "network", "metrics"].includes(payload?.scope || "")}
-          activeNavPage={activeNavPage}
-          onNavigate={navigate}
-          onPrefetch={preloadPage}
-          onOpenPalette={() => setPaletteOpen(true)}
-        />
-        <SidebarInset id="main" tabIndex={-1} className="h-full min-h-0 min-w-0 overflow-hidden bg-canvas outline-none">
-          {token && !terminalTarget ? (
-            <Topbar
-              vm={vm}
-              clusterId={clusterId}
-              activeNavPage={activeNavPage}
-              lang={lang}
-              lastUpdated={lastUpdated}
-              syncStatus={visibleStatus}
-              themeMode={themeMode}
-              onThemeModeChange={setThemeMode}
-              onLangChange={setLang}
-              onSignOut={() => void auth.signOut()}
-            />
-          ) : (
-            <div className="flex h-10 shrink-0 items-center border-b border-border bg-background px-2 lg:hidden">
-              <SidebarTrigger aria-label={lang === "zh" ? "打开导航" : "Open navigation"} />
-            </div>
-          )}
-          <div ref={contentRef} className={terminalTarget ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "console-content"}>
-            <div className={terminalTarget ? "flex h-full min-h-0 flex-col" : "console-page"}>
-              <ErrorBanner lang={lang} errors={errors} />
-              {payload || pageCanRenderWithoutDashboard ? (
-                terminalTarget ? <Suspense fallback={<PageLoading lang={lang} />}><TerminalDrawer key={router.path} lang={lang} target={terminalTarget} token={token} onClose={closeTerminal} inline /></Suspense>
+    <PrincipalProvider principal={auth.principal}>
+      <TooltipProvider>
+        <SidebarProvider
+          className="h-dvh min-h-0 overflow-hidden"
+          open={!sidebarCollapsed}
+          onOpenChange={(open) => {
+            setSidebarCollapsed(!open);
+            if (!open) localStorage.setItem(SIDEBAR_KEY, "collapsed");
+            else localStorage.removeItem(SIDEBAR_KEY);
+          }}
+        >
+          <Button nativeButton={false} role="link" render={<a href="#main" />} className="sr-only absolute! min-h-0! min-w-0! focus:not-sr-only focus:fixed! focus:top-2 focus:left-2 focus:z-50">
+            {lang === "zh" ? "跳到主内容" : "Skip to main content"}
+          </Button>
+          <AppSidebar
+            lang={lang}
+            clusterId={clusterId}
+            vm={vm}
+            principal={auth.principal}
+            showFleetSummary={["full", "overview", "fleet", "network", "metrics"].includes(payload?.scope || "")}
+            activeNavPage={activeNavPage}
+            onNavigate={navigate}
+            onPrefetch={preloadPage}
+            onOpenPalette={() => setPaletteOpen(true)}
+          />
+          <SidebarInset id="main" tabIndex={-1} className="h-full min-h-0 min-w-0 overflow-hidden bg-canvas outline-none">
+            {token && !terminalTarget ? (
+              <Topbar
+                vm={vm}
+                clusterId={clusterId}
+                principal={auth.principal}
+                activeNavPage={activeNavPage}
+                lang={lang}
+                lastUpdated={lastUpdated}
+                syncStatus={visibleStatus}
+                themeMode={themeMode}
+                onThemeModeChange={setThemeMode}
+                onLangChange={setLang}
+                onSignOut={() => void auth.signOut()}
+              />
+            ) : (
+              <div className="flex h-10 shrink-0 items-center border-b border-border bg-background px-2 lg:hidden">
+                <SidebarTrigger aria-label={lang === "zh" ? "打开导航" : "Open navigation"} />
+              </div>
+            )}
+            <div ref={contentRef} className={terminalTarget && canOpenTerminalTarget ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "console-content"}>
+              <div className={terminalTarget && canOpenTerminalTarget ? "flex h-full min-h-0 flex-col" : "console-page"}>
+                <ErrorBanner lang={lang} errors={errors} />
+                {payload || pageCanRenderWithoutDashboard ? (
+                  terminalTarget ? (
+                    canOpenTerminalTarget ? (
+                      <Suspense fallback={<PageLoading lang={lang} />}><TerminalDrawer key={router.path} lang={lang} target={terminalTarget} token={token} onClose={closeTerminal} inline /></Suspense>
+                    ) : (
+                      <Card><CardContent><Empty><EmptyHeader><EmptyMedia variant="icon"><TriangleAlert /></EmptyMedia><EmptyTitle role="heading" aria-level={1}>{lang === "zh" ? "没有终端访问权限" : "Terminal access restricted"}</EmptyTitle></EmptyHeader><Button variant="outline" onClick={closeTerminal}>{lang === "zh" ? "返回" : "Back"}</Button></Empty></CardContent></Card>
+                    )
+                  )
                 : objectRoute && objectRoute.kind !== "update" ? (routeNode || routeService ? <ResourceDetailPage lang={lang} token={token} node={routeNode} service={routeService} services={vm.services} applicationNames={vm.applications.map(app => app.stack)} onRefresh={refreshPage} onTerminal={() => { if (routeNode) openNodeTerminal(routeNode); else if (routeService) openServiceTerminal(routeService, routeService.stack || ""); }} />
                   : <Card><CardContent><Empty><EmptyHeader><EmptyMedia variant="icon"><SearchX /></EmptyMedia><EmptyTitle role="heading" aria-level={1}>{lang === "zh" ? "对象不存在或已移除" : "Object not found or removed"}</EmptyTitle></EmptyHeader><Button variant="outline" onClick={() => navigate("overview")}>{lang === "zh" ? "返回总览" : "Back to overview"}</Button></Empty></CardContent></Card>)
                 : editName && !updateContext ? <>
@@ -353,9 +369,10 @@ function AppShell() {
             </div>
           </div>
         </SidebarInset>
-        <CommandPalette lang={lang} open={paletteOpen} onOpenChange={setPaletteOpen} entries={paletteEntries} onSelect={(href) => router.navigate(href)} />
-        <Toaster />
-      </SidebarProvider>
-    </TooltipProvider>
+          <CommandPalette lang={lang} open={paletteOpen} onOpenChange={setPaletteOpen} entries={paletteEntries} onSelect={(href) => router.navigate(href)} />
+          <Toaster />
+        </SidebarProvider>
+      </TooltipProvider>
+    </PrincipalProvider>
   );
 }

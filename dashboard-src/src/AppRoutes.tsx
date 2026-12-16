@@ -17,7 +17,6 @@ const loadAddonsPage = () => import("./pages/AddonsPage").then((module) => ({ de
 const loadNodesPage = () => import("./pages/NodesPage").then((module) => ({ default: module.NodesPage }));
 const loadObservabilityPage = () => import("./pages/ObservabilityPage").then((module) => ({ default: module.ObservabilityPage }));
 const loadStoragePage = () => import("./pages/StoragePage").then((module) => ({ default: module.StoragePage }));
-const loadRegistryPage = () => import("./pages/RegistryPage").then((module) => ({ default: module.RegistryPage }));
 const loadMaintenancePage = () => import("./pages/MaintenancePage").then((module) => ({ default: module.MaintenancePage }));
 const loadSecurityPage = () => import("./pages/SecurityPage").then((module) => ({ default: module.SecurityPage }));
 const ApplicationsPage = lazy(loadApplicationsPage);
@@ -31,7 +30,6 @@ const NodesPage = lazy(loadNodesPage);
 const NotFound = lazy(() => import("./pages/NotFound").then((module) => ({ default: module.NotFound })));
 const ObservabilityPage = lazy(loadObservabilityPage);
 const StoragePage = lazy(loadStoragePage);
-const RegistryPage = lazy(loadRegistryPage);
 const MaintenancePage = lazy(loadMaintenancePage);
 const SecurityPage = lazy(loadSecurityPage);
 
@@ -76,7 +74,6 @@ export function preloadPage(page: NavPage): void {
     : page === "nodes" ? loadNodesPage
     : page === "observability" ? loadObservabilityPage
     : page === "storage" ? loadStoragePage
-    : page === "registry" ? loadRegistryPage
     : page === "maintenance" ? loadMaintenancePage
     : page === "security" ? loadSecurityPage
     : null;
@@ -154,9 +151,6 @@ export function AppRoutes(props: AppRoutesProps): ReactNode {
       break;
     case "storage":
       content = <StoragePage lang={lang} vm={vm} token={token} />;
-      break;
-    case "registry":
-      content = <RegistryPage lang={lang} token={token} />;
       break;
     case "credentials":
       content = <CredentialsPage lang={lang} token={token} />;

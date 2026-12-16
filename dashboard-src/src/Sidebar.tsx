@@ -16,8 +16,10 @@ import {
   SidebarMenuSubItem,
 } from "@/components/ui/sidebar";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuLinkItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { ChevronDown, PanelLeftIcon, Search } from "@/components/icons";
+import { Badge } from "@/components/ui/badge";
+import { ChevronDown, PanelLeftIcon, Search, UserCircle } from "@/components/icons";
 import { cn } from "@/lib/utils";
+import { principalLabel, resolvePrincipal, roleBadgeVariant, roleLabel, type Principal } from "./lib/rbac";
 import { activeNavChild, buildNavGroups, navWorkspace, type NavGroup } from "./navItems";
 import { NAV_ICONS } from "./navIcons";
 import type { DashboardViewModel, NavPage } from "./dashboardViewModel";
@@ -33,6 +35,7 @@ export function AppSidebar({
   lang,
   clusterId,
   vm,
+  principal,
   showFleetSummary = true,
   activeNavPage,
   onNavigate,
@@ -42,6 +45,7 @@ export function AppSidebar({
   lang: Lang;
   clusterId: string;
   vm: DashboardViewModel;
+  principal?: Principal | null;
   showFleetSummary?: boolean;
   activeNavPage: NavPage | null;
   onNavigate: (page: NavPage) => void;
@@ -50,7 +54,8 @@ export function AppSidebar({
 }) {
   const zh = lang === "zh";
   const { open, isMobile, setOpenMobile, toggleSidebar } = useSidebar();
-  const groups: NavGroup[] = buildNavGroups(lang, vm);
+  const resolvedPrincipal = resolvePrincipal(principal);
+  const groups: NavGroup[] = buildNavGroups(lang, vm, resolvedPrincipal);
   const { path, navigate: navigatePath } = useRouter();
   const activeWorkspace = activeNavPage ? navWorkspace(activeNavPage) : null;
   // Icon-only mode hides nested lists, so workspaces with secondary pages open a flyout instead.
@@ -140,18 +145,27 @@ export function AppSidebar({
                         tooltip={item.label}
                         className={cn(hasChildren && active && "font-medium text-foreground [&>svg:first-child]:text-primary")}
                         render={
-                          <a
-                            href={toHref(ROUTE_BY_PAGE[item.id])}
-                            aria-current={active && !activeChild ? "page" : undefined}
-                            onClick={(event) => {
-                              if (!isPlainLeftClick(event)) return;
-                              event.preventDefault();
-                              onNavigate(item.id);
-                              closeMobile();
-                            }}
-                            onPointerEnter={() => onPrefetch?.(item.id)}
-                            onFocus={() => onPrefetch?.(item.id)}
-                          />
+                          (() => {
+                            const defaultHref = ROUTE_BY_PAGE[item.id];
+                            const targetHref = hasChildren && !item.children!.some((child) => child.href === defaultHref)
+                              ? item.children![0].href
+                              : defaultHref;
+                            return (
+                              <a
+                                href={toHref(targetHref)}
+                                aria-current={active && !activeChild ? "page" : undefined}
+                                onClick={(event) => {
+                                  if (!isPlainLeftClick(event)) return;
+                                  event.preventDefault();
+                                  if (targetHref !== defaultHref) navigatePath(targetHref);
+                                  else onNavigate(item.id);
+                                  closeMobile();
+                                }}
+                                onPointerEnter={() => onPrefetch?.(item.id)}
+                                onFocus={() => onPrefetch?.(item.id)}
+                              />
+                            );
+                          })()
                         }
                       >
                         <Icon />
@@ -190,6 +204,17 @@ export function AppSidebar({
       </SidebarContent>
 
       <SidebarFooter className="border-t border-sidebar-border p-2.5 group-data-[collapsible=icon]:p-2">
+        <a
+          {...spaLink("/settings/security", navigatePath, closeMobile)}
+          className="mb-1.5 flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring group-data-[collapsible=icon]:hidden"
+          title={`${principalLabel(resolvedPrincipal, lang)} (@${resolvedPrincipal.username}) · ${roleLabel(resolvedPrincipal.role, lang)}`}
+        >
+          <UserCircle className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{principalLabel(resolvedPrincipal, lang)}</span>
+          <Badge variant={roleBadgeVariant(resolvedPrincipal.role)} className="h-4.5 px-1.5 text-[0.625rem]">
+            {roleLabel(resolvedPrincipal.role, lang)}
+          </Badge>
+        </a>
         <div className="flex items-center justify-between gap-1 group-data-[collapsible=icon]:justify-center">
           {showFleetSummary && vm.nodes.length ? (
             <a

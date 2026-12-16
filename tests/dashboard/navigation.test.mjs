@@ -36,7 +36,6 @@ test('only the most specific secondary page is active', () => {
   assert.equal(childFor('/terminal/node/manager'), '/fleet');
   assert.equal(childFor('/fleet/regions'), '/fleet/regions');
   assert.equal(childFor('/storage/governance'), '/storage');
-  assert.equal(childFor('/registry/policy'), '/registry');
   assert.equal(childFor('/settings/secrets/new'), '/settings/secrets');
   assert.equal(childFor('/settings/maintenance'), '/settings/maintenance');
   assert.equal(childFor('/settings/security'), '/settings/security');
@@ -98,11 +97,13 @@ test('installed addons dynamically mount observe and eye navigation entries with
   assert.equal(new Set(allLabels).size, allLabels.length);
 });
 
-test('external-only registry clusters hide self-hosted Registry nav item', () => {
-  const externalVm = {
-    issueCounts: { critical: 0, warning: 0, info: 0 },
-    hasManagedRegistry: false,
-  };
-  const infra = buildNavGroups('zh', externalVm).flatMap((g) => g.items).find((e) => e.id === 'nodes');
+test('deprecated self-hosted managed Registry route and nav item are removed', () => {
+  const infra = buildNavGroups('zh', vm).flatMap((g) => g.items).find((e) => e.id === 'nodes');
   assert.ok(!infra.children.some((c) => c.href === '/registry'));
+  assert.equal(pageForPath('/registry'), 'notfound');
+  assert.equal(pageForPath('/registry/policy'), 'notfound');
+  // External private registry credentials remain intact under Settings.
+  const settings = buildNavGroups('zh', vm).flatMap((g) => g.items).find((e) => e.id === 'credentials');
+  assert.ok(settings.children.some((c) => c.href === '/settings/registries'));
+  assert.equal(pageForPath('/settings/registries'), 'credentials');
 });

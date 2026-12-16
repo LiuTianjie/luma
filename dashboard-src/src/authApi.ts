@@ -5,7 +5,8 @@
 // later request rides on that cookie. Option and response objects cross the wire
 // as JSON with base64url binary fields, converted here so this works without the
 // newer PublicKeyCredential JSON helpers.
-import { apiGet, apiPost, readJson } from "./apiClient";
+import { apiGet, apiPost, readJson } from "./apiClient.ts";
+import type { Principal } from "./lib/rbac";
 
 export type AuthConfig = {
   passkeys: { available: boolean; registered: boolean };
@@ -23,6 +24,7 @@ export type BrowserSession = {
   absoluteExpiresAt: number;
   userAgent: string;
   current?: boolean;
+  principal?: Principal;
 };
 
 export type Passkey = {
@@ -155,15 +157,15 @@ export async function fetchCurrentSession(): Promise<BrowserSession | null> {
   const response = await fetch("/v1/auth/session");
   if (response.status === 401) return null;
   if (response.status === 404) throw new SignInUnavailable("sign-in API unavailable");
-  const payload = await readJson<{ session: BrowserSession }>(response);
-  return payload.session;
+  const payload = await readJson<{ session: BrowserSession; principal?: Principal }>(response);
+  return payload.principal ? { ...payload.session, principal: payload.principal } : payload.session;
 }
 
 // Trade the management token for a session cookie. The token is sent once and
 // is not kept anywhere in the browser afterwards.
 export async function exchangeToken(token: string): Promise<BrowserSession> {
-  const payload = await postJson<{ session: BrowserSession }>("/v1/auth/session", {}, { Authorization: `Bearer ${token.trim()}` });
-  return payload.session;
+  const payload = await postJson<{ session: BrowserSession; principal?: Principal }>("/v1/auth/session", {}, { Authorization: `Bearer ${token.trim()}` });
+  return payload.principal ? { ...payload.session, principal: payload.principal } : payload.session;
 }
 
 export async function signOutSession(): Promise<void> {
@@ -179,16 +181,16 @@ export async function signInWithPasskey(): Promise<BrowserSession> {
     throw ceremonyError(error);
   }
   if (!credential) throw new Error("No passkey was selected.");
-  const payload = await postJson<{ session: BrowserSession }>("/v1/auth/passkey/authenticate/verify", {
+  const payload = await postJson<{ session: BrowserSession; principal?: Principal }>("/v1/auth/passkey/authenticate/verify", {
     challengeId: options.challengeId,
     credential: authenticationJson(credential as PublicKeyCredential),
   });
-  return payload.session;
+  return payload.principal ? { ...payload.session, principal: payload.principal } : payload.session;
 }
 
 // Add a passkey. A signed-in operator passes their credential; a browser opened
 // from a one-time enrollment link passes the code instead and is signed in.
-export async function registerPasskey({ token, enrollmentCode, name }: { token?: string; enrollmentCode?: string; name: string }): Promise<{ passkey: Passkey; session?: BrowserSession }> {
+export async function registerPasskey({ token, enrollmentCode, name }: { token?: string; enrollmentCode?: string; name: string }): Promise<{ passkey: Passkey; session?: BrowserSession; principal?: Principal }> {
   const body = enrollmentCode ? { enrollmentCode } : {};
   const options = token
     ? await apiPost<{ challengeId: string; publicKey: JsonRecord; suggestedName?: string }>("/v1/auth/passkey/register/options", token, body)

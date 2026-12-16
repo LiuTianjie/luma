@@ -13,7 +13,6 @@ export const ROUTE_BY_PAGE: Record<NavPage, string> = {
   addons: "/addons",
   observability: "/observe",
   storage: "/storage",
-  registry: "/registry",
   credentials: "/settings/secrets",
   maintenance: "/settings/maintenance",
   security: "/settings/security",
@@ -50,7 +49,6 @@ export function pageForPath(path: string): ResolvedPage {
   if (path === "/addons" || path.startsWith("/addons/")) return "addons";
   if (path === "/observe" || path.startsWith("/observe/")) return "observability";
   if (path === "/storage" || path.startsWith("/storage/")) return "storage";
-  if (path === "/registry" || path.startsWith("/registry/")) return "registry";
   if (path === "/settings/maintenance" || path.startsWith("/settings/maintenance/")) return "maintenance";
   if (path === "/settings/security" || path.startsWith("/settings/security/")) return "security";
   if (path === "/settings" || path.startsWith("/settings/")) return "credentials";

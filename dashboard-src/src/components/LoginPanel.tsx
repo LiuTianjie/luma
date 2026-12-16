@@ -136,7 +136,7 @@ export function LoginPanel({
           ) : null}
           {canAddPasskeyLater ? (
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {zh ? "登录后可在 设置 → 登录与 Passkey 添加 Passkey，之后就不需要再粘贴 Token。" : "After signing in, add a passkey in Settings → Sign-in so you no longer need to paste the token."}
+              {zh ? "登录后可在 设置 → 安全与访问 添加 Passkey，之后就不需要再粘贴 Token。" : "After signing in, add a passkey in Settings → Security & access so you no longer need to paste the token."}
             </p>
           ) : null}
         </FieldGroup>

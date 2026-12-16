@@ -14,6 +14,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Switch } from "@/components/ui/switch";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 
 function egressLabel(egress: string, zh: boolean) {
   if (egress === "proxy") return zh ? "网关代理" : "Proxy";
@@ -35,6 +37,8 @@ export function RegionPanel({
   onRefresh: () => Promise<void> | void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteSettings = hasPermission(principal, "cluster:settings:write");
   const { confirm, element } = useConfirm(lang);
   const [name, setName] = useState("");
   const [egress, setEgress] = useState<"proxy" | "direct">("proxy");
@@ -127,6 +131,7 @@ export function RegionPanel({
   return (
     <div className="flex flex-col gap-6">
       {element}
+      {canWriteSettings ? (
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -184,6 +189,7 @@ export function RegionPanel({
           </CardFooter>
         </Card>
       </form>
+      ) : null}
       {error ? <Alert variant="destructive"><AlertCircle /><AlertTitle>{zh ? "区域操作失败" : "Region operation failed"}</AlertTitle><AlertDescription>{error}</AlertDescription></Alert> : null}
       <Card>
         <CardHeader>
@@ -216,7 +222,7 @@ export function RegionPanel({
                 </div>
               </TableCell>
               <TableCell>
-                {region.builtin ? null : (
+                {region.builtin || !canWriteSettings ? null : (
                   <div className="flex flex-wrap gap-2">
                   <Button variant="outline" size="sm" disabled={Boolean(busy)} aria-label={`${region.name} HTTP Relay`} onClick={() => void toggleExposure(region, "tailscale-relay")}>
                     {busy === `update:${region.name}:tailscale-relay` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}

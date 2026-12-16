@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertCircle, Copy, FingerprintPattern, Link2, LogOut, RefreshCw, ShieldCheck } from "@/components/icons";
+import { AlertCircle, Copy, FingerprintPattern, Link2, LogOut, RefreshCw, ShieldCheck, UserCircle } from "@/components/icons";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   createEnrollmentLink,
   fetchAuthSettings,
@@ -26,9 +27,20 @@ import {
   type Passkey,
 } from "../authApi";
 import { isSessionCredential } from "../apiClient";
+import { AccessControlSection } from "../components/AccessControlSection";
 import { useConfirm } from "../components/ConfirmDialog";
 import { PrimaryCell } from "../components/primitives";
 import { formatDateTime } from "../format";
+import {
+  formatAppScopes,
+  hasAnyPermission,
+  hasPermission,
+  principalLabel,
+  roleBadgeVariant,
+  roleLabel,
+} from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
+import { spaLink, useRouter } from "../router";
 import type { Lang } from "../types";
 import { PageHeader } from "./PageHeader";
 
@@ -61,6 +73,23 @@ const isUnauthorized = (message: string) => /unauthorized|bearer token/i.test(me
 
 export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; token: string; onUnauthorized: () => void }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const { path, navigate } = useRouter();
+  const canEditSecurityPolicy = hasPermission(principal, "cluster:security:write");
+  const canViewMembers = hasAnyPermission(principal, ["rbac:read", "rbac:write"]);
+  const canViewTokens = hasAnyPermission(principal, ["rbac:read", "rbac:write", "tokens:self"]);
+  const subPath = path.split("/")[3] || "";
+  const activeTab = subPath === "members" && canViewMembers
+    ? "members"
+    : subPath === "tokens" && canViewTokens
+      ? "tokens"
+      : "passkeys";
+  const securityTabs = [
+    { id: "passkeys", href: "/settings/security", zh: "登录与 Passkey", en: "Sign-in & passkeys" },
+    ...(canViewMembers ? [{ id: "members", href: "/settings/security/members", zh: "成员与角色", en: "Members & roles" }] : []),
+    ...(canViewTokens ? [{ id: "tokens", href: "/settings/security/tokens", zh: "API Token", en: "API tokens" }] : []),
+  ] as const;
+
   const { confirm, element: confirmElement } = useConfirm(lang);
   const [state, setState] = useState<SecurityState>({ passkeys: [], sessions: [], settings: null, loading: true, error: "" });
   const [busy, setBusy] = useState("");
@@ -70,11 +99,20 @@ export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; toke
   const [link, setLink] = useState<{ url: string; expiresAt: number } | null>(null);
   const supported = passkeysSupported();
   const sessionMode = isSessionCredential(token);
+  const hostname = typeof window !== "undefined" ? window.location.hostname : "control";
 
   const refresh = useCallback(async () => {
     setState((current) => ({ ...current, loading: true, error: "" }));
     try {
-      const [passkeys, sessions, settings] = await Promise.all([listPasskeys(token), listBrowserSessions(token), fetchAuthSettings(token)]);
+      const [passkeys, sessions, settings] = await Promise.all([
+        listPasskeys(token),
+        listBrowserSessions(token),
+        fetchAuthSettings(token).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isUnauthorized(msg)) throw err;
+          return null;
+        }),
+      ]);
       setState({ passkeys: passkeys.passkeys, sessions: sessions.sessions, settings, loading: false, error: "" });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -207,13 +245,50 @@ export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; toke
       <PageHeader meta={{
         metrics: [],
         eyebrow: zh ? "设置" : "Settings",
-        title: zh ? "登录与 Passkey" : "Sign-in and passkeys",
+        title: zh ? "安全与访问控制" : "Security & access control",
         description: zh
-          ? "浏览器用 Passkey 或一次性输入的管理 Token 登录，之后由服务端会话维持；管理 Token 始终是 CLI 和 CI 的凭据。"
-          : "Browsers sign in with a passkey or a one-time management token entry and then hold a server-side session. The management token stays the CLI and CI credential.",
-        action: <Button variant="outline" size="sm" disabled={state.loading} onClick={() => void refresh()}><RefreshCw data-icon="inline-start" />{zh ? "刷新" : "Refresh"}</Button>,
+          ? "管理 Passkey、浏览器会话、团队成员角色与作用域 API Token。"
+          : "Manage passkeys, browser sessions, team member roles, and scoped API tokens.",
+        action: activeTab === "passkeys"
+          ? <Button variant="outline" size="sm" disabled={state.loading} onClick={() => void refresh()}><RefreshCw data-icon="inline-start" />{zh ? "刷新" : "Refresh"}</Button>
+          : undefined,
       }} />
 
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-3 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <UserCircle className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="font-medium text-foreground">{principalLabel(principal, lang)}</span>
+          <span className="font-mono text-muted-foreground" translate="no">@{principal.username}</span>
+          <Badge variant={roleBadgeVariant(principal.role)}>{roleLabel(principal.role, lang)}</Badge>
+        </div>
+        <span className="font-mono text-muted-foreground">
+          {zh ? "应用范围：" : "App scopes: "}{formatAppScopes(principal.appScopes, lang)}
+        </span>
+      </div>
+
+      {securityTabs.length > 1 ? (
+        <Tabs value={activeTab}>
+          <TabsList variant="line" aria-label={zh ? "安全与访问分区" : "Security and access sections"}>
+            {securityTabs.map((item) => (
+              <TabsTrigger
+                key={item.id}
+                value={item.id}
+                nativeButton={false}
+                render={<a {...spaLink(item.href, navigate)} aria-current={activeTab === item.id ? "page" : undefined} />}
+              >
+                {zh ? item.zh : item.en}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      ) : null}
+
+      {activeTab === "members" ? (
+        <AccessControlSection lang={lang} token={token} view="members" onUnauthorized={onUnauthorized} />
+      ) : activeTab === "tokens" ? (
+        <AccessControlSection lang={lang} token={token} view="tokens" onUnauthorized={onUnauthorized} />
+      ) : (
+      <>
       {notice ? <Alert><ShieldCheck /><AlertTitle>{zh ? "操作完成" : "Completed"}</AlertTitle><AlertDescription>{notice}</AlertDescription></Alert> : null}
       {actionError ? <Alert variant="destructive"><AlertCircle /><AlertTitle>{zh ? "操作失败" : "Operation failed"}</AlertTitle><AlertDescription className="wrap-anywhere">{actionError}</AlertDescription></Alert> : null}
       {state.error ? <Alert variant="destructive"><AlertCircle /><AlertTitle>{zh ? "读取失败" : "Load failed"}</AlertTitle><AlertDescription className="wrap-anywhere">{state.error}</AlertDescription></Alert> : null}
@@ -221,7 +296,7 @@ export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; toke
       <Card>
         <CardHeader>
           <CardTitle role="heading" aria-level={2}>Passkeys</CardTitle>
-          <CardDescription>{zh ? `RP ID 是 Control 域名 ${window.location.hostname}；Passkey 只能在这个域名上使用。` : `The RP ID is the Control domain ${window.location.hostname}; passkeys only work on this domain.`}</CardDescription>
+          <CardDescription>{zh ? `RP ID 是 Control 域名 ${hostname}；Passkey 只能在这个域名上使用。` : `The RP ID is the Control domain ${hostname}; passkeys only work on this domain.`}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
           {initialLoading ? (
@@ -299,28 +374,32 @@ export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; toke
         </CardContent>
       </Card>
 
+      {canEditSecurityPolicy || settings ? (
       <Card>
         <CardHeader>
           <CardTitle role="heading" aria-level={2}>{zh ? "登录策略" : "Sign-in policy"}</CardTitle>
-          <CardDescription>{zh ? "无论如何设置，CLI 和 CI 都继续使用管理 Token。" : "Whatever you choose, the CLI and CI keep using the management token."}</CardDescription>
+          <CardDescription>{zh ? "无论如何设置，CLI 和 CI 都继续使用管理 Token 或作用域 API Token。" : "Whatever you choose, the CLI and CI keep using the management token or scoped API tokens."}</CardDescription>
         </CardHeader>
         <CardContent>
           <Field orientation="horizontal">
             <FieldContent>
               <FieldLabel htmlFor="require-passkey">{zh ? "要求 Passkey 登录" : "Require a passkey"}</FieldLabel>
-              <FieldDescription>{settings && !settings.passkeyCount
-                ? (zh ? "先添加一个 Passkey 才能开启。" : "Add a passkey before turning this on.")
-                : (zh ? "开启后浏览器不能再用管理 Token 登录。恢复：luma passkey require off。" : "Browsers can no longer sign in with the management token. Recover with luma passkey require off.")}</FieldDescription>
+              <FieldDescription>{!canEditSecurityPolicy
+                ? (zh ? "仅集群所有者可修改全局登录策略。" : "Only cluster owners can modify the cluster-wide sign-in policy.")
+                : settings && !settings.passkeyCount
+                  ? (zh ? "先添加一个 Passkey 才能开启。" : "Add a passkey before turning this on.")
+                  : (zh ? "开启后浏览器不能再用管理 Token 登录。恢复：luma passkey require off。" : "Browsers can no longer sign in with the management token. Recover with luma passkey require off.")}</FieldDescription>
             </FieldContent>
             <Switch
               id="require-passkey"
               checked={Boolean(settings?.requirePasskey)}
-              disabled={!settings || Boolean(busy) || (!settings.passkeyCount && !settings.requirePasskey)}
+              disabled={!canEditSecurityPolicy || !settings || Boolean(busy) || (!settings.passkeyCount && !settings.requirePasskey)}
               onCheckedChange={(checked) => void toggleRequire(checked)}
             />
           </Field>
         </CardContent>
       </Card>
+      ) : null}
 
       <Card>
         <CardHeader>
@@ -372,6 +451,8 @@ export function SecurityPage({ lang, token, onUnauthorized }: { lang: Lang; toke
           )}
         </CardContent>
       </Card>
+      </>
+      )}
     </div>
   );
 }

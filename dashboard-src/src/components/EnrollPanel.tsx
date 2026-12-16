@@ -7,6 +7,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { passkeysSupported, registerPasskey } from "../authApi";
+import type { Principal } from "../lib/rbac";
 import type { Lang } from "../types";
 
 // The one-time code travels in the URL fragment, which browsers never send to
@@ -17,7 +18,7 @@ export function enrollmentCodeFromHash(hash: string): string {
 
 // Adds the first (or another) passkey from a link printed by `luma passkey enroll`
 // or created in Settings. Finishing it signs this browser in.
-export function EnrollPanel({ lang, onEnrolled }: { lang: Lang; onEnrolled: () => void }) {
+export function EnrollPanel({ lang, onEnrolled }: { lang: Lang; onEnrolled: (principal?: Principal) => void }) {
   const [code] = useState(() => enrollmentCodeFromHash(window.location.hash));
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -31,9 +32,9 @@ export function EnrollPanel({ lang, onEnrolled }: { lang: Lang; onEnrolled: () =
     setBusy(true);
     setError("");
     try {
-      await registerPasskey({ enrollmentCode: code, name });
+      const result = await registerPasskey({ enrollmentCode: code, name });
       window.history.replaceState(window.history.state, "", window.location.pathname);
-      onEnrolled();
+      onEnrolled(result.principal);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {

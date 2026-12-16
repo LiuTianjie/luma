@@ -15,6 +15,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { configureSetup, runSetupChecks, setBuildConfig, type SetupCheckPayload } from "../setupApi";
 import { setSecret } from "../controlResourcesApi";
 import { PageHeader } from "./PageHeader";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { Lang, Readiness } from "../types";
 import { formatDateTime } from "../format";
 
@@ -87,6 +89,8 @@ export function SetupPage({
   onRefresh: () => Promise<void> | void;
 }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteSettings = hasPermission(principal, "cluster:settings:write");
   const { navigate } = useRouter();
   const [form, setForm] = useState<SetupForm>(() => ({
     ...emptyForm,
@@ -240,8 +244,8 @@ export function SetupPage({
         <Card>
           <CardHeader><CardTitle>{zh ? "保存与验证" : "Save and verify"}</CardTitle><CardDescription>{zh ? "空白字段不会覆盖已有 Secret；敏感值只写入不回显。验证使用已保存的配置。" : "Blank fields do not overwrite existing secrets. Sensitive values are write-only. Verification uses the saved configuration."}</CardDescription></CardHeader>
           <CardFooter className="flex-wrap gap-2">
-            <Button type="submit" disabled={busy !== ""}>{busy === "save" ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}{busy === "save" ? (zh ? "保存中…" : "Saving…") : (zh ? "保存配置" : "Save configuration")}</Button>
-            <Button type="button" variant="outline" disabled={busy !== ""} onClick={() => void verify()}>{busy === "check" ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <RefreshCw data-icon="inline-start" />}{busy === "check" ? (zh ? "验证中…" : "Checking…") : (zh ? "立即验证依赖" : "Verify dependencies")}</Button>
+            <Button type="submit" disabled={busy !== "" || !canWriteSettings}>{busy === "save" ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}{busy === "save" ? (zh ? "保存中…" : "Saving…") : (zh ? "保存配置" : "Save configuration")}</Button>
+            <Button type="button" variant="outline" disabled={busy !== "" || !canWriteSettings} onClick={() => void verify()}>{busy === "check" ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <RefreshCw data-icon="inline-start" />}{busy === "check" ? (zh ? "验证中…" : "Checking…") : (zh ? "立即验证依赖" : "Verify dependencies")}</Button>
           </CardFooter>
         </Card>
         </FieldGroup>

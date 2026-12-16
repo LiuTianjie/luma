@@ -210,24 +210,6 @@ export async function retryBuildRunStream(token: string, id: string, onStep: (st
   return consumeStream(response, onStep);
 }
 
-export async function registryServeStream(
-  request: { token: string; node: string; port?: string; image?: string; name?: string },
-  onStep: (step: DeployStep) => void,
-): Promise<unknown> {
-  const body: Record<string, unknown> = { node: request.node };
-  if (request.port && request.port.trim()) body.port = Number(request.port);
-  for (const [src, dst] of [["image", "image"], ["name", "name"]] as const) {
-    const value = request[src];
-    if (value && value.trim()) body[dst] = value.trim();
-  }
-  const response = await fetch("/v1/registry/serve/stream", {
-    method: "POST",
-    headers: authHeaders(request.token, true),
-    body: JSON.stringify(body),
-  });
-  return consumeStream(response, onStep);
-}
-
 // Thin wrapper over the shared NDJSON consumer for deploy/build step streams.
 function consumeStream(response: Response, onStep: (step: DeployStep) => void): Promise<unknown> {
   return consumeNdjson(response, (event) => onStep(event as DeployStep), {

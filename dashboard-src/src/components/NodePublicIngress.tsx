@@ -10,6 +10,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { useConfirm } from "./ConfirmDialog";
 import { setNodePublicIngress } from "../dnsApi";
 import { formatDateTime } from "../format";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { DashboardNode, Lang, NodePublicIngress as Ingress } from "../types";
 
 function isManager(node: DashboardNode): boolean {
@@ -19,6 +21,8 @@ function isManager(node: DashboardNode): boolean {
 /** Lets a node with a public address serve its own HTTP traffic (exposure: node-edge). */
 export function NodePublicIngress({ lang, token, node, onChanged }: { lang: Lang; token: string; node: DashboardNode; onChanged?: () => Promise<void> | void }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteNodes = hasPermission(principal, "cluster:nodes:write");
   const { confirm, element } = useConfirm(lang);
   const [override, setOverride] = useState<Ingress | null>(null);
   const ingress = override || node.publicIngress || { enabled: false };
@@ -93,7 +97,7 @@ export function NodePublicIngress({ lang, token, node, onChanged }: { lang: Lang
         {unsupported ? <p className="text-sm text-muted-foreground">{unsupported}</p> : (
           <Field data-disabled={Boolean(busy)} className="max-w-md">
             <FieldLabel htmlFor={`public-ip-${name}`}>{zh ? "公网 IP" : "Public IP"}</FieldLabel>
-            <Input id={`public-ip-${name}`} value={address} onChange={(event) => setAddress(event.target.value)} placeholder="47.100.1.20" inputMode="decimal" autoComplete="off" spellCheck={false} disabled={Boolean(busy)} />
+            <Input id={`public-ip-${name}`} value={address} onChange={(event) => setAddress(event.target.value)} placeholder="47.100.1.20" inputMode="decimal" autoComplete="off" spellCheck={false} disabled={Boolean(busy) || !canWriteNodes} />
             <FieldDescription>
               {zh
                 ? "填客户端从公网访问的地址。云服务器安全组要放行 TCP 80/443；国内节点的域名需要在该云厂商完成备案接入。"
@@ -110,7 +114,7 @@ export function NodePublicIngress({ lang, token, node, onChanged }: { lang: Lang
         ) : null}
         {error ? <Alert variant="destructive"><CircleAlert /><AlertTitle>{zh ? "操作失败" : "Operation failed"}</AlertTitle><AlertDescription>{error}</AlertDescription></Alert> : null}
       </CardContent>
-      {unsupported ? null : (
+      {unsupported || !canWriteNodes ? null : (
         <CardFooter className="flex flex-wrap gap-2">
           <Button type="button" disabled={Boolean(busy) || !address.trim() || node.agentStatus !== "ready"} onClick={() => void enable()}>
             {busy === "enable" ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}

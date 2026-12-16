@@ -13,6 +13,8 @@ import { useConfirm } from "./ConfirmDialog";
 import { SelectControl } from "./primitives";
 import { addDnsZone, checkDnsZone, fetchDnsZones, removeDnsZone, type DnsProviderId, type DnsZone } from "../dnsApi";
 import { formatDateTime } from "../format";
+import { hasPermission } from "../lib/rbac";
+import { usePrincipal } from "../lib/rbacContext";
 import type { Lang } from "../types";
 
 const PROVIDERS: DnsProviderId[] = ["cloudflare", "alidns", "dnspod"];
@@ -64,6 +66,8 @@ function statusBadge(zone: DnsZone, zh: boolean) {
 
 export function DnsZonesPanel({ lang, token }: { lang: Lang; token: string }) {
   const zh = lang === "zh";
+  const principal = usePrincipal();
+  const canWriteSettings = hasPermission(principal, "cluster:settings:write");
   const { confirm, element } = useConfirm(lang);
   const [zones, setZones] = useState<DnsZone[]>([]);
   const [loading, setLoading] = useState(true);
@@ -216,26 +220,28 @@ export function DnsZonesPanel({ lang, token }: { lang: Lang; token: string }) {
                       <TableCell>{users.length ? <span title={users.join(", ")}>{users.length <= 2 ? users.join(", ") : `${users.slice(0, 2).join(", ")} +${users.length - 2}`}</span> : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell>{zone.checkedAt ? formatDateTime(zone.checkedAt, lang) : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell>
-                        <div className="flex justify-end gap-2 whitespace-nowrap">
-                          <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => void check(zone)}>
-                            {busy === `check:${zone.name}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
-                            {zh ? "检查" : "Check"}
-                          </Button>
-                          {zone.primary ? null : <>
-                            <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => rotate(zone)}>{zh ? "更换凭据" : "Rotate key"}</Button>
-                            <Button
-                              variant="destructive"
-                              size="sm"
-                              disabled={Boolean(busy) || users.length > 0}
-                              title={users.length ? (zh ? "仍有应用使用这个域名" : "Applications still use this zone") : undefined}
-                              aria-label={zh ? `移除域名 ${zone.name}` : `Remove zone ${zone.name}`}
-                              onClick={() => void remove(zone)}
-                            >
-                              {busy === `remove:${zone.name}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <Trash2 data-icon="inline-start" />}
-                              {zh ? "移除" : "Remove"}
+                        {canWriteSettings ? (
+                          <div className="flex justify-end gap-2 whitespace-nowrap">
+                            <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => void check(zone)}>
+                              {busy === `check:${zone.name}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : null}
+                              {zh ? "检查" : "Check"}
                             </Button>
-                          </>}
-                        </div>
+                            {zone.primary ? null : <>
+                              <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => rotate(zone)}>{zh ? "更换凭据" : "Rotate key"}</Button>
+                              <Button
+                                variant="destructive"
+                                size="sm"
+                                disabled={Boolean(busy) || users.length > 0}
+                                title={users.length ? (zh ? "仍有应用使用这个域名" : "Applications still use this zone") : undefined}
+                                aria-label={zh ? `移除域名 ${zone.name}` : `Remove zone ${zone.name}`}
+                                onClick={() => void remove(zone)}
+                              >
+                                {busy === `remove:${zone.name}` ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <Trash2 data-icon="inline-start" />}
+                                {zh ? "移除" : "Remove"}
+                              </Button>
+                            </>}
+                          </div>
+                        ) : null}
                       </TableCell>
                     </TableRow>
                   );
@@ -251,6 +257,7 @@ export function DnsZonesPanel({ lang, token }: { lang: Lang; token: string }) {
       {error ? <Alert variant="destructive"><AlertCircle /><AlertTitle>{zh ? "域名操作失败" : "Zone operation failed"}</AlertTitle><AlertDescription>{error}</AlertDescription></Alert> : null}
       {notice ? <Alert><AlertCircle /><AlertTitle>{zh ? "完成" : "Done"}</AlertTitle><AlertDescription>{notice}</AlertDescription></Alert> : null}
 
+      {canWriteSettings ? (
       <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <Card>
           <CardHeader>
@@ -326,6 +333,7 @@ export function DnsZonesPanel({ lang, token }: { lang: Lang; token: string }) {
           </CardFooter>
         </Card>
       </form>
+      ) : null}
     </div>
   );
 }
