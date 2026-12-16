@@ -111,6 +111,8 @@ def handle_log_query(token: str, params: dict) -> dict:
     require_token(load_auth_state(), token, token_type="deploy")
     now = time.time()
     query, limit, offset = normalize(params, now)
+    from . import rbac
+    rbac.require_app_access(query["app"])
     if query.get('filter'):
         saved = log_filters.lookup(query['app'], query['filter'], query.get('filterRevision'))
         query['filterRevision'] = saved['revision']

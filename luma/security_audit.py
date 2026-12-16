@@ -26,7 +26,15 @@ def credential_id(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()[:24] if token else "anonymous"
 
 
-def authenticated(kind: str, identifier: str = "") -> None:
+def authenticated(
+    kind: str,
+    identifier: str = "",
+    *,
+    user_id: str = "",
+    username: str = "",
+    role: str = "",
+    token_id: str = "",
+) -> None:
     context = _context.get()
     if context is not None:
         context["authenticated"] = True
@@ -36,12 +44,39 @@ def authenticated(kind: str, identifier: str = "") -> None:
             context["actorKind"] = kind
             if identifier:
                 context["actor"] = identifier
+        if user_id:
+            context["userId"] = user_id
+        if username:
+            context["username"] = username
+        if role:
+            context["role"] = role
+        if token_id:
+            context["tokenId"] = token_id
 
 
-def session_actor(public_id: str, passkey_id: str) -> None:
+def session_actor(
+    public_id: str,
+    passkey_id: str,
+    *,
+    user_id: str = "",
+    username: str = "",
+    role: str = "",
+) -> None:
     context = _context.get()
     if context is not None:
-        context.update({"actorKind": "session", "actor": public_id, "passkey": credential_id(passkey_id) if passkey_id else "", "authenticated": True})
+        updates: dict[str, Any] = {
+            "actorKind": "session",
+            "actor": public_id,
+            "passkey": credential_id(passkey_id) if passkey_id else "",
+            "authenticated": True,
+        }
+        if user_id:
+            updates["userId"] = user_id
+        if username:
+            updates["username"] = username
+        if role:
+            updates["role"] = role
+        context.update(updates)
 
 
 def record(kind: str, **fields: Any) -> None:

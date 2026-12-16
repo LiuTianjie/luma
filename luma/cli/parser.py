@@ -55,6 +55,8 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("git-provider", "Manage saved GitHub and Gitea credentials"),
         ("cdn", "Check, refresh and clean up Alibaba Cloud ESA records"),
         ("passkey", "Enroll dashboard passkeys and manage browser sign-in"),
+        ("user", "Manage RBAC users, roles, app scopes and passkey invites"),
+        ("token", "Create, list and revoke scoped RBAC API tokens"),
         ("manager", "Repair manager networking, DNS and IP changes"),
         ("security", "Prepare and apply reviewed Nomad security migrations"),
     )),
@@ -829,6 +831,69 @@ def _add_cluster_commands(sub: argparse._SubParsersAction) -> None:
     passkey_sign_out = _command(passkey_sub, "sign-out", "End browser sessions (all of them unless --session is given)")
     passkey_sign_out.add_argument("--session", default="", help="Session ID from 'luma passkey sessions'")
     _add_control_arguments(passkey_sign_out)
+
+    user = _command(
+        sub, "user",
+        description="Manage RBAC users, built-in roles (owner, admin, deployer, viewer), app scopes, and passkey invites.",
+    )
+    user_sub = _commands(user, "user_command")
+    user_list = _command(user_sub, "list", "List RBAC users")
+    _add_control_arguments(user_list)
+    _add_output_arguments(user_list)
+    user_create = _command(user_sub, "create", "Create a new RBAC user")
+    user_create.add_argument("username", help="Unique lowercase username (e.g. alice)")
+    user_create.add_argument("--role", required=True, choices=("owner", "admin", "deployer", "viewer"), help="Built-in RBAC role")
+    user_create.add_argument("--display-name", default="", help="Display name shown in the Dashboard")
+    user_create.add_argument("--email", default="", help="Optional contact email")
+    user_create.add_argument("--scopes", default="*", help="Comma-separated app scope patterns (default: '*'; e.g. 'bidai-*')")
+    _add_control_arguments(user_create)
+    _add_output_arguments(user_create)
+    user_invite = _command(user_sub, "invite", "Generate a one-time passkey invite link for a user")
+    user_invite.add_argument("user", help="User ID (usr_...) or username")
+    user_invite.add_argument("--name", default="", help="Suggested passkey label, for example 'Alice MacBook'")
+    _add_control_arguments(user_invite)
+    _add_output_arguments(user_invite)
+    user_set_role = _command(user_sub, "set-role", "Change a user's RBAC role")
+    user_set_role.add_argument("user", help="User ID (usr_...) or username")
+    user_set_role.add_argument("role", choices=("owner", "admin", "deployer", "viewer"), help="New built-in RBAC role")
+    _add_control_arguments(user_set_role)
+    _add_output_arguments(user_set_role)
+    user_set_scopes = _command(user_sub, "set-scopes", "Set a user's allowed application glob patterns")
+    user_set_scopes.add_argument("user", help="User ID (usr_...) or username")
+    user_set_scopes.add_argument("scopes", help="Comma-separated app scope patterns (e.g. 'bidai-*,tifenxia-*' or '*')")
+    _add_control_arguments(user_set_scopes)
+    _add_output_arguments(user_set_scopes)
+    user_disable = _command(user_sub, "disable", "Disable a user and revoke their active sessions and tokens")
+    user_disable.add_argument("user", help="User ID (usr_...) or username")
+    _add_control_arguments(user_disable)
+    _add_output_arguments(user_disable)
+    user_enable = _command(user_sub, "enable", "Re-enable a disabled user")
+    user_enable.add_argument("user", help="User ID (usr_...) or username")
+    _add_control_arguments(user_enable)
+    _add_output_arguments(user_enable)
+
+    token = _command(
+        sub, "token",
+        description="Create, list, and revoke scoped RBAC API tokens (ltk_...). Plaintext tokens are shown once on creation.",
+    )
+    token_sub = _commands(token, "token_command")
+    token_list = _command(token_sub, "list", "List API tokens visible to the signed-in principal")
+    _add_control_arguments(token_list)
+    _add_output_arguments(token_list)
+    token_create = _command(token_sub, "create", "Create a new scoped API token")
+    token_create.add_argument("name", help="Descriptive name for this token (e.g. ci-bidai-deploy)")
+    token_create.add_argument("--role", default="", choices=("owner", "admin", "deployer", "viewer"), help="Role for this token (default: caller's or target user's role)")
+    token_create.add_argument("--user", default="", help="Owner user ID or username (default: current user)")
+    token_create.add_argument("--kind", default="user", choices=("user", "service"), help="Token kind: user (default) or service")
+    token_create.add_argument("--scopes", default="", help="Comma-separated app scope patterns (default: inherit from user)")
+    token_create.add_argument("--permissions", default="", help="Optional comma-separated subset of atomic permissions")
+    token_create.add_argument("--expires-days", type=float, default=None, help="Optional expiry in days (omitted = never expires)")
+    _add_control_arguments(token_create)
+    _add_output_arguments(token_create)
+    token_revoke = _command(token_sub, "revoke", "Revoke an API token immediately")
+    token_revoke.add_argument("id", help="Token ID (tok_...) from 'luma token list'")
+    _add_control_arguments(token_revoke)
+    _add_output_arguments(token_revoke)
 
     manager = _command(sub, "manager", description="Repair the manager. Run these on the manager itself.")
     manager_sub = _commands(manager, "manager_command")

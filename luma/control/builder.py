@@ -26,13 +26,62 @@ def _client(token: str):
     state = load_auth_state()
     require_token(state, token, token_type="deploy")
     # The endpoint is operator configuration, never a browser-supplied URL.
-    # Reuse SSO server-side; the browser keeps only its HttpOnly Control session.
-    return BuilderClient(service_url(state), token), state
+    # Reuse Control's server-to-server credential after Control RBAC succeeds.
+    bearer = str(state.get("deployToken") or "").strip() or str(token)
+    return BuilderClient(service_url(state), bearer), state
 
 
 def status(token: str) -> dict[str, Any]:
     client, _ = _client(token)
     return client.request("GET", "/v1/status")
+
+
+def _repo_app_name(repo_url: str) -> str:
+    raw = str(repo_url or "").strip()
+    if not raw:
+        return ""
+    path = urllib.parse.urlsplit(raw).path if "://" in raw else raw.split(":", 1)[-1]
+    tail = path.rstrip("/").rsplit("/", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    return tail.strip()
+
+
+def _manifest_app_name(raw_manifest: Any) -> str:
+    if not isinstance(raw_manifest, str) or not raw_manifest.strip():
+        return ""
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(raw_manifest)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    name = parsed.get("name")
+    return str(name).strip() if isinstance(name, str) and name.strip() else ""
+
+
+def _build_detail_app_target(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    build = payload.get("build") if isinstance(payload.get("build"), dict) else payload
+    if not isinstance(build, dict):
+        return ""
+    for key in ("app", "service", "deployment", "name", "slug"):
+        val = build.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    manifest_name = _manifest_app_name(build.get("manifest"))
+    if manifest_name:
+        return manifest_name
+    for key in ("repoUrl", "repo_url", "repository", "source"):
+        val = build.get(key)
+        if isinstance(val, str) and val.strip():
+            tail = _repo_app_name(val)
+            if tail:
+                return tail
+    return ""
 
 
 def submit(token: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -53,6 +102,20 @@ def submit(token: str, body: dict[str, Any]) -> dict[str, Any]:
         request["repoUrl"] = server.normalize_import_repo_url(str(body.get("repoUrl") or "").strip())
     if not request["repoUrl"]:
         raise LumaError("repoUrl or providerId + repository is required")
+    from . import rbac
+
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        if "manifest" in request and request["manifest"] is not None and str(request["manifest"]).strip():
+            manifest_name = _manifest_app_name(request["manifest"])
+            if not manifest_name:
+                raise rbac.ForbiddenError(
+                    "forbidden: manifest must declare an application name within your appScopes"
+                )
+            principal.require_app(manifest_name)
+        else:
+            repo_tail = _repo_app_name(request["repoUrl"])
+            principal.require_app(repo_tail)
     # Control's saved accounts browse repositories. Builder resolves its own
     # scoped clone credential by the resulting URL, not a Control credential ID.
     request["deploy"] = True
@@ -67,4 +130,10 @@ def detail(token: str, build_id: str, after_seq: str = "0") -> dict[str, Any]:
     except ValueError as exc:
         raise LumaError("afterSeq must be an integer") from exc
     client, _ = _client(token)
-    return client.request("GET", f"/v1/builds/{build_id}?afterSeq={after}")
+    result = client.request("GET", f"/v1/builds/{build_id}?afterSeq={after}")
+    from . import rbac
+
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        principal.require_app(_build_detail_app_target(result))
+    return result

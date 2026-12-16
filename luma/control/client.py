@@ -1130,6 +1130,96 @@ class ControlClient:
     def revoke_browser_sessions(self, *, session_id: str = "") -> Dict[str, Any]:
         return self.request("POST", "/v1/auth/sessions/revoke", {"id": session_id} if session_id else {"all": True})
 
+    def rbac_me(self) -> Dict[str, Any]:
+        return self.request("GET", "/v1/rbac/me")
+
+    def list_rbac_users(self) -> Dict[str, Any]:
+        return self.request("GET", "/v1/rbac/users")
+
+    def create_rbac_user(
+        self,
+        *,
+        username: str,
+        role: str,
+        display_name: str = "",
+        email: str = "",
+        app_scopes: list[str] | None = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"username": username, "role": role}
+        if display_name:
+            body["displayName"] = display_name
+        if email:
+            body["email"] = email
+        if app_scopes is not None:
+            body["appScopes"] = list(app_scopes)
+        return self.request("POST", "/v1/rbac/users", body)
+
+    def update_rbac_user(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        email: str | None = None,
+        role: str | None = None,
+        app_scopes: list[str] | None = None,
+        status: str | None = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if display_name is not None:
+            body["displayName"] = display_name
+        if email is not None:
+            body["email"] = email
+        if role is not None:
+            body["role"] = role
+        if app_scopes is not None:
+            body["appScopes"] = list(app_scopes)
+        if status is not None:
+            body["status"] = status
+        return self.request("POST", f"/v1/rbac/users/{urllib.parse.quote(str(user_id), safe='')}", body)
+
+    def invite_rbac_user(self, user_id: str, *, name: str = "") -> Dict[str, Any]:
+        return self.request(
+            "POST",
+            f"/v1/rbac/users/{urllib.parse.quote(str(user_id), safe='')}/invite",
+            {"name": name} if name else {},
+        )
+
+    def disable_rbac_user(self, user_id: str) -> Dict[str, Any]:
+        return self.request("POST", f"/v1/rbac/users/{urllib.parse.quote(str(user_id), safe='')}/disable", {})
+
+    def enable_rbac_user(self, user_id: str) -> Dict[str, Any]:
+        return self.request("POST", f"/v1/rbac/users/{urllib.parse.quote(str(user_id), safe='')}/enable", {})
+
+    def list_rbac_tokens(self) -> Dict[str, Any]:
+        return self.request("GET", "/v1/rbac/tokens")
+
+    def create_rbac_token(
+        self,
+        *,
+        name: str,
+        user_id: str = "",
+        kind: str = "user",
+        role: str = "",
+        app_scopes: list[str] | None = None,
+        permissions: list[str] | None = None,
+        expires_in_days: float | None = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"name": name, "kind": kind}
+        if user_id:
+            body["userId"] = user_id
+        if role:
+            body["role"] = role
+        if app_scopes is not None:
+            body["appScopes"] = list(app_scopes)
+        if permissions is not None:
+            body["permissions"] = list(permissions)
+        if expires_in_days is not None:
+            body["expiresInDays"] = expires_in_days
+        return self.request("POST", "/v1/rbac/tokens", body)
+
+    def revoke_rbac_token(self, token_id: str) -> Dict[str, Any]:
+        return self.request("POST", f"/v1/rbac/tokens/{urllib.parse.quote(str(token_id), safe='')}/revoke", {})
+
     def cdn_check(self) -> Dict[str, Any]:
         return self.request("POST", "/v1/cdn/check", {}, timeout=60)
 

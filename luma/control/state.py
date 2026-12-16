@@ -364,8 +364,46 @@ def require_token(state: Dict[str, Any], token: str, *, token_type: str) -> None
     }.get(token_type)
     if not key:
         raise LumaError(f"unknown token type: {token_type}")
-    expected = str(state.get(key) or "")
-    if not expected or not secrets.compare_digest(expected, token):
-        raise LumaError("unauthorized")
     from ..security_audit import authenticated, credential_id
+    if token_type == "deploy":
+        from . import rbac
+
+        if isinstance(token, rbac.SessionCredential):
+            rbac.bind_principal(token.principal)
+            authenticated(
+                "session",
+                token.session_public_id,
+                user_id=token.principal.id,
+                username=token.principal.username,
+                role=token.principal.role,
+            )
+            return
+        expected = str(state.get(key) or "")
+        if expected and isinstance(token, str) and secrets.compare_digest(expected, token):
+            owner = rbac.owner_principal(auth_kind="root-token")
+            rbac.bind_principal(owner)
+            authenticated(
+                token_type,
+                credential_id(token),
+                user_id=owner.id,
+                username=owner.username,
+                role=owner.role,
+            )
+            return
+        if isinstance(token, str) and token.startswith(rbac.TOKEN_PREFIX):
+            principal = rbac.resolve_api_token(token, touch=True)
+            rbac.bind_principal(principal)
+            authenticated(
+                "api-token",
+                f"{principal.id}:{principal.token_id}",
+                user_id=principal.id,
+                username=principal.username,
+                role=principal.role,
+                token_id=principal.token_id,
+            )
+            return
+        raise LumaError("unauthorized")
+    expected = str(state.get(key) or "")
+    if not expected or not isinstance(token, str) or not secrets.compare_digest(expected, token):
+        raise LumaError("unauthorized")
     authenticated(token_type, credential_id(token))

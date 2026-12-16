@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from ...errors import LumaError
-from .. import dashboard_auth
+from .. import dashboard_auth, rbac
 from ..logs import LogUnavailable
 
 _APIROUTE_SUPPORTS_STRICT_CONTENT_TYPE = (
@@ -41,6 +41,8 @@ def error_response_for_exception(exc: Exception) -> Response:
 
     if isinstance(exc, RequestValidationError):
         return server._asgi_error(400, LumaError(format_validation_error(exc)), code="luma_error")
+    if isinstance(exc, rbac.ForbiddenError):
+        return server._asgi_error(exc.status, exc, code=exc.code)
     if isinstance(exc, dashboard_auth.AuthError):
         response = server._asgi_error(exc.status, exc, code=exc.code)
         if exc.status == 429:
@@ -86,6 +88,12 @@ def raw_binary_body(max_bytes: int) -> Callable[[Any], Any]:
     return decorator
 
 
+def allow_empty_body(fn: Any) -> Any:
+    """Mark an AuthenticatedAPIRoute POST endpoint as tolerating an empty request body."""
+    fn._luma_allow_empty_body = True
+    return fn
+
+
 class AuthenticatedAPIRoute(APIRoute):
     """FastAPI route preserving auth-before-parse, streaming body-size limits,
     old CLI Content-Type tolerance, and exact Luma error envelopes."""
@@ -98,13 +106,19 @@ class AuthenticatedAPIRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         original_handler = super().get_route_handler()
         raw_max_bytes = getattr(self.endpoint, "_luma_raw_binary_max_bytes", None)
+        allow_empty = bool(getattr(self.endpoint, "_luma_allow_empty_body", False))
 
         async def custom_route_handler(request: Request) -> Response:
             from .. import server
 
+            ctx_token = None
             try:
                 token = await server._request_credential(request)
                 request.state.luma_token = token
+                principal = await server._resolve_request_principal(request, token)
+                ctx_token = rbac.bind_principal(principal)
+                if principal is not None:
+                    rbac.require_route_permission(request.method, request.url.path, principal)
                 if request.method in {"POST", "PUT", "PATCH"}:
                     await run_in_threadpool(server._prevalidate_post_token, request.url.path, token)
                     if isinstance(raw_max_bytes, int) and raw_max_bytes > 0:
@@ -124,7 +138,7 @@ class AuthenticatedAPIRoute(APIRoute):
                         body = await server._read_json_body(
                             request,
                             max_bytes=server.MAX_AUTHENTICATED_BODY_BYTES,
-                            allow_empty=False,
+                            allow_empty=allow_empty,
                         )
                         request.state.luma_body = body
                         request._body = json.dumps(
@@ -133,6 +147,9 @@ class AuthenticatedAPIRoute(APIRoute):
                 return await original_handler(request)
             except Exception as exc:
                 return error_response_for_exception(exc)
+            finally:
+                if ctx_token is not None:
+                    rbac.reset_principal(ctx_token)
 
         return custom_route_handler
 
@@ -142,6 +159,10 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(_request: Request, exc: RequestValidationError) -> Response:
+        return error_response_for_exception(exc)
+
+    @app.exception_handler(rbac.ForbiddenError)
+    async def _handle_forbidden_error(_request: Request, exc: rbac.ForbiddenError) -> Response:
         return error_response_for_exception(exc)
 
     @app.exception_handler(dashboard_auth.AuthError)
