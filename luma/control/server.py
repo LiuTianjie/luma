@@ -3043,7 +3043,8 @@ def _dashboard_log_reader(token: str, service_name: str, *, tail: int = 120, sin
     config = load_config(Path(os.environ.get("LUMA_CONTROL_CONFIG") or "luma.yaml"))
     _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))
     job, task = _nomad_log_target_from_state(state, service)
-    rbac.require_app_access(service, job)
+    if job:
+        rbac.require_app_access(job)
     client = NomadApi(nomad_addr(config, state), token=nomad_token(state, role="logs"), credential_role="logs", refresh_token=True)
     return LogReader(client, job, task, service, tail=tail, allocation=allocation,
                      previous=previous, cursor=cursor)
@@ -3078,7 +3079,8 @@ def handle_dashboard_runtime_events(token: str, service_name: str) -> Dict[str, 
     _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))
     client = NomadApi(nomad_addr(config, state), token=nomad_token(state))
     job_id, task_filter = _nomad_log_target_from_state(state, service)
-    rbac.require_app_access(service, job_id)
+    if job_id:
+        rbac.require_app_access(job_id)
     job, allocations, job_id, task_filter = _runtime_job_and_allocations(client, job_id, task_filter, service)
     image, task_name = _nomad_job_task_image(job, task_filter or job_id)
     if not image and not task_filter:
@@ -3125,6 +3127,54 @@ def _require_history_token(token: str) -> None:
     require_token(load_auth_state(), token, token_type="deploy")
 
 
+def _repo_tail_name(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    path = urllib.parse.urlsplit(raw).path if "://" in raw else raw.split(":", 1)[-1]
+    tail = path.rstrip("/").rsplit("/", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    return tail.strip()
+
+
+def _history_record_app_name(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    for key in ("application", "slug", "name"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            return val
+    result = item.get("result")
+    if isinstance(result, Mapping):
+        for key in ("service", "deployment", "slug", "name"):
+            val = str(result.get(key) or "").strip()
+            if val:
+                return val
+    request = item.get("request")
+    if isinstance(request, Mapping):
+        raw_manifest = request.get("manifest")
+        if isinstance(raw_manifest, str) and raw_manifest.strip():
+            try:
+                parsed = yaml.safe_load(raw_manifest)
+                if isinstance(parsed, dict) and parsed.get("name"):
+                    return str(parsed["name"]).strip()
+            except Exception:
+                pass
+        for key in ("repoUrl", "repository"):
+            tail = _repo_tail_name(request.get(key))
+            if tail:
+                return tail
+    for key in ("source", "repository"):
+        tail = _repo_tail_name(item.get(key))
+        if tail:
+            return tail
+    project_key = str(item.get("projectKey") or "").strip()
+    if project_key:
+        return project_key.rstrip("/").rsplit("/", 1)[-1]
+    return ""
+
+
 def _filter_history_records(payload: Dict[str, Any], list_key: str) -> Dict[str, Any]:
     principal = rbac.current_principal()
     if principal is None or principal.has_all_apps():
@@ -3135,7 +3185,7 @@ def _filter_history_records(payload: Dict[str, Any], list_key: str) -> Dict[str,
     filtered = [
         item for item in items
         if isinstance(item, dict)
-        and principal.allows_app(str(item.get("application") or item.get("slug") or item.get("name") or item.get("projectKey") or ""))
+        and principal.allows_app(_history_record_app_name(item))
     ]
     return {**payload, list_key: filtered}
 
@@ -3144,10 +3194,14 @@ def _require_history_record_access(record: Any) -> None:
     principal = rbac.current_principal()
     if principal is None or principal.has_all_apps() or not isinstance(record, dict):
         return
-    inner = record.get("record") or record.get("build") or record.get("event") or record
-    if isinstance(inner, dict):
-        target = str(inner.get("application") or inner.get("slug") or inner.get("name") or inner.get("projectKey") or "").strip()
-        principal.require_app(target)
+    for key in ("run", "event", "record", "item"):
+        candidate = record.get(key)
+        if isinstance(candidate, Mapping):
+            target = _history_record_app_name(candidate)
+            if target:
+                principal.require_app(target)
+                return
+    principal.require_app(_history_record_app_name(record))
 
 
 def handle_history_list(token: str, query: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -3171,7 +3225,7 @@ def handle_build_run_list(token: str, query: Dict[str, Any] | None = None) -> Di
     if isinstance(query, Mapping) and query.get("app"):
         rbac.require_app_access(str(query["app"]))
     from ..secret_redaction import redact_document
-    return _filter_history_records(redact_document(control_history.list_builds(query)), "builds")
+    return _filter_history_records(redact_document(control_history.list_builds(query)), "runs")
 
 
 def handle_build_run_get(token: str, build_id: str, query: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -3450,7 +3504,8 @@ def _start_service_pull_diagnostics(token: str, service_name: str, *, timeout: i
     config = load_config(config_path)
     _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))
     target = _nomad_pull_diagnostic_target(config, state, service)
-    rbac.require_app_access(service, str(target.get("job") or ""))
+    if target.get("job"):
+        rbac.require_app_access(str(target["job"]))
     registry_auth = registry_auth_for_image(
         state.get("registries") if isinstance(state.get("registries"), dict) else {},
         target["image"],
@@ -4678,6 +4733,7 @@ def handle_local_build_prepare(token: str, body: Dict[str, Any]) -> Dict[str, An
     if not repo_url:
         raise LumaError("repoUrl is required for a local build")
     raw_project_key = _image_repo_from_repo_url(repo_url)
+    rbac.require_app_access(raw_project_key.rstrip("/").rsplit("/", 1)[-1])
     build_config = _build_config(state)
     raw_registry_host = str(
         body.get("registryHost")
@@ -4813,14 +4869,25 @@ def handle_local_build_complete(token: str, build_id: str, body: Dict[str, Any],
     run = load_entity("buildRuns", build_id)
     if not isinstance(run, dict):
         raise LumaError(f"build run not found: {build_id}")
+    rbac.require_app_access(_history_record_app_name(run))
     if str(run.get("mode") or "") != "local":
         raise LumaError(f"build run is not a local build: {build_id}")
     if str(run.get("status") or "") != "running":
         raise LumaError(f"local build run is not active: {build_id}")
+    build_result = body.get("buildResult") if isinstance(body.get("buildResult"), dict) else {}
+    raw_manifest_preview = str(build_result.get("manifest") or "").strip()
+    if raw_manifest_preview:
+        try:
+            parsed_manifest = yaml.safe_load(raw_manifest_preview)
+            if isinstance(parsed_manifest, dict) and parsed_manifest.get("name"):
+                rbac.require_app_access(str(parsed_manifest["name"]).strip())
+        except rbac.ForbiddenError:
+            raise
+        except Exception:
+            pass
     if int(run.get("expiresAt") or 0) <= int(time.time()):
         _complete_build_run(build_id, "failed", message="local build lease expired before upload completed")
         raise LumaError(f"local build lease expired: {build_id}")
-    build_result = body.get("buildResult") if isinstance(body.get("buildResult"), dict) else {}
     _validate_local_build_result(run, build_result)
 
     def claim(current: Dict[str, Any]) -> Dict[str, Any]:
@@ -4940,6 +5007,7 @@ def handle_local_build_fail(token: str, build_id: str, body: Dict[str, Any]) -> 
     run = _build_runs(state).get(build_id)
     if not isinstance(run, dict) or str(run.get("mode") or "") != "local":
         raise LumaError(f"local build run not found: {build_id}")
+    rbac.require_app_access(_history_record_app_name(run))
     status = str(run.get("status") or "")
     if status in {"succeeded", "failed", "canceled"}:
         return {"run": _build_run_public(run), "replayed": True}
@@ -7561,7 +7629,9 @@ def handle_deployment_config(token: str, name: str) -> Dict[str, Any]:
     record = _service_deployment_record(state, wanted) or _compose_deployment_record(state, wanted)
     if not record:
         raise LumaError(f"deployment not found: {wanted}")
-    rbac.require_app_access(wanted, str(record.get("slug") or ""), str(record.get("name") or ""))
+    canonical = str(record.get("slug") or record.get("name") or "").strip()
+    if canonical:
+        rbac.require_app_access(canonical)
     from ..secret_redaction import redact_document
     return redact_document({
         "kind": str(record.get("kind") or ""),
@@ -15278,7 +15348,9 @@ def _terminal_browser_target(token: str, node_name: str, service: str) -> tuple[
             principal.require_app(service)
         target = _resolve_application_terminal_target(state, service)
         if principal is not None:
-            principal.require_app(service, str(target.get("job") or ""), str(target.get("service") or ""))
+            canonical_job = str(target.get("job") or "").strip()
+            if canonical_job:
+                principal.require_app(canonical_job)
         return target["node"], target
     if principal is not None:
         principal.require_permission("node:shell")
@@ -16146,9 +16218,12 @@ async def _asgi_auth(request: Request) -> Response:
             principal.require_permission("cluster:security:write")
             return _auth_json(await run_in_threadpool(dashboard_auth.update_settings, body))
         if method == "POST" and path == "/v1/auth/enrollments":
-            if not (principal.has_permission("cluster:security:write") or principal.has_permission("rbac:write")):
-                raise rbac.ForbiddenError("creating passkey enrollment links requires rbac:write or cluster:security:write")
             requested_uid = str(body.get("userId") or principal.id).strip()
+            self_browser_enroll = requested_uid == principal.id and principal.auth_kind != "api-token"
+            if not self_browser_enroll and not (
+                principal.has_permission("cluster:security:write") or principal.has_permission("rbac:write")
+            ):
+                raise rbac.ForbiddenError("creating passkey enrollment links requires rbac:write or cluster:security:write")
             return _auth_json(await run_in_threadpool(
                 functools.partial(dashboard_auth.create_enrollment, body, user_id=requested_uid, caller=principal)
             ))

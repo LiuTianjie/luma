@@ -390,6 +390,7 @@ def list_sessions(current_id: str = "", *, now: float | None = None, user_id: st
 def revoke_sessions(body: Mapping[str, Any], *, caller: Optional[rbac.Principal] = None) -> Dict[str, Any]:
     public_id = str(body.get("id") or "").strip()
     session_hash = ""
+    cache_user_id = ""
     with database.transaction(owner="dashboard_auth.revoke_sessions") as conn:
         _schema(conn)
         if public_id:
@@ -408,11 +409,13 @@ def revoke_sessions(body: Mapping[str, Any], *, caller: Optional[rbac.Principal]
             revoked = conn.execute("DELETE FROM dashboard_sessions WHERE public_id=?", (public_id,)).rowcount
         elif body.get("all") is True:
             if caller is not None and not caller.has_permission("cluster:security:write"):
-                raise rbac.ForbiddenError("revoking all browser sessions requires cluster:security:write")
-            revoked = conn.execute("DELETE FROM dashboard_sessions").rowcount
+                cache_user_id = caller.id
+                revoked = conn.execute("DELETE FROM dashboard_sessions WHERE user_id=?", (caller.id,)).rowcount
+            else:
+                revoked = conn.execute("DELETE FROM dashboard_sessions").rowcount
         else:
             raise LumaError("specify a session id or all=true")
-    _invalidate_addon_cache(session_hash=session_hash)
+    _invalidate_addon_cache(user_id=cache_user_id, session_hash=session_hash)
     return {"revoked": revoked}
 
 

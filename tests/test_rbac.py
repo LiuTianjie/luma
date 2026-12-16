@@ -292,13 +292,26 @@ class MultiUserPasskeyTests(RbacTestBase):
         sessions = self.client.get("/v1/auth/sessions").json()["sessions"]
         self.assertTrue(all(s["userId"] == alice["id"] for s in sessions))
 
-        # Alice cannot remove owner's passkey, revoke all sessions, or toggle global requirePasskey.
+        # Alice cannot remove owner's passkey or toggle global requirePasskey.
         rem = self.client.post("/v1/auth/passkeys/remove", headers={"Origin": ORIGIN}, json={"id": owner_pk["id"]})
         self.assertEqual(rem.status_code, 403)
         self.assertEqual(rem.json()["errorInfo"]["code"], "forbidden")
 
-        rev_all = self.client.post("/v1/auth/sessions/revoke", headers={"Origin": ORIGIN}, json={"all": True})
-        self.assertEqual(rev_all.status_code, 403)
+        # Alice's browser session CAN create a self-only enrollment link (SecurityPage compatibility),
+        # but CANNOT create one for another user or via a non-privileged API token.
+        self_enroll = self.client.post("/v1/auth/enrollments", headers={"Origin": ORIGIN}, json={"name": "Alice Phone"})
+        self.assertEqual(self_enroll.status_code, 200, self_enroll.text)
+        self.assertIn("#code=", self_enroll.json()["url"])
+        other_enroll = self.client.post(
+            "/v1/auth/enrollments",
+            headers={"Origin": ORIGIN},
+            json={"name": "Hijack", "userId": rbac.OWNER_USER_ID},
+        )
+        self.assertEqual(other_enroll.status_code, 403)
+
+        alice_api_tok, _ = self.create_token("alice-api-enroll-test", user_id=alice["id"], role="deployer")
+        api_enroll = self.client.post("/v1/auth/enrollments", headers=self.bearer(alice_api_tok), json={})
+        self.assertEqual(api_enroll.status_code, 403)
 
         # Find owner session ID and verify Alice cannot revoke it individually.
         self.with_session(owner_session)
@@ -312,6 +325,15 @@ class MultiUserPasskeyTests(RbacTestBase):
 
         pol = self.client.post("/v1/auth/settings", headers={"Origin": ORIGIN}, json={"requirePasskey": True})
         self.assertEqual(pol.status_code, 403)
+
+        # Alice's "Sign out all" (all=True) cleanly revokes ONLY Alice's own sessions, leaving owner intact!
+        rev_self_all = self.client.post("/v1/auth/sessions/revoke", headers={"Origin": ORIGIN}, json={"all": True})
+        self.assertEqual(rev_self_all.status_code, 200, rev_self_all.text)
+        self.assertGreaterEqual(rev_self_all.json()["revoked"], 1)
+        self.with_session(alice_session)
+        self.assertEqual(self.client.get("/v1/auth/session").status_code, 401)
+        self.with_session(owner_session)
+        self.assertEqual(self.client.get("/v1/auth/session").status_code, 200)
 
 
 class RolePermissionMatrixTests(RbacTestBase):
@@ -405,23 +427,27 @@ class RolePermissionMatrixTests(RbacTestBase):
         self.assertEqual(self.client.get("/v1/control-resources", headers=self.bearer(self.viewer_tok)).json()["secrets"], [])
 
     def test_admin_cannot_escalate_or_touch_owner_accounts_or_tokens(self):
-        # Admin cannot create owner user.
-        res = self.client.post(
-            "/v1/rbac/users",
-            headers=self.bearer(self.admin_tok),
-            json={"username": "evil-owner", "role": "owner"},
-        )
-        self.assertEqual(res.status_code, 403)
+        # Admin has rbac:read (aligned with rbac-ui), NOT rbac:write.
+        self.assertEqual(self.client.get("/v1/rbac/users", headers=self.bearer(self.admin_tok)).status_code, 200)
+        self.assertNotIn("rbac:write", rbac.ROLE_PERMISSIONS["admin"])
+        self.assertIn("rbac:read", rbac.ROLE_PERMISSIONS["admin"])
 
-        # Admin cannot promote existing user to owner.
+        # Admin cannot create any user (owner or viewer).
+        for role in ("owner", "viewer"):
+            res = self.client.post(
+                "/v1/rbac/users",
+                headers=self.bearer(self.admin_tok),
+                json={"username": f"evil-{role}", "role": role},
+            )
+            self.assertEqual(res.status_code, 403)
+
+        # Admin cannot promote, modify, invite, or disable accounts.
         res2 = self.client.post(
             f"/v1/rbac/users/{self.deployer['id']}",
             headers=self.bearer(self.admin_tok),
             json={"role": "owner"},
         )
         self.assertEqual(res2.status_code, 403)
-
-        # Admin cannot modify, invite, or disable usr_owner.
         self.assertEqual(
             self.client.post(f"/v1/rbac/users/{rbac.OWNER_USER_ID}", headers=self.bearer(self.admin_tok), json={"displayName": "Hacked"}).status_code,
             403,
@@ -445,6 +471,22 @@ class RolePermissionMatrixTests(RbacTestBase):
             self.client.post(f"/v1/rbac/tokens/{owner_rec['id']}/revoke", headers=self.bearer(self.admin_tok), json={}).status_code,
             403,
         )
+
+        # Defense-in-depth: even a synthetic non-owner principal holding rbac:write cannot mint a token for an owner user.
+        non_owner_rbac_writer = rbac.Principal(
+            id=self.admin["id"],
+            username=self.admin["username"],
+            display_name="Admin Writer",
+            role="admin",
+            app_scopes=("*",),
+            permissions=tuple(sorted(rbac.ROLE_PERMISSIONS["admin"] | {"rbac:write"})),
+            auth_kind="api-token",
+        )
+        with self.assertRaises(rbac.ForbiddenError):
+            rbac.create_api_token(
+                non_owner_rbac_writer,
+                {"name": "for-owner", "userId": rbac.OWNER_USER_ID, "role": "viewer"},
+            )
 
     def test_dashboard_redacts_join_token_for_non_node_writers(self):
         with patch.object(server, "load_config") as mock_cfg, \
@@ -608,15 +650,139 @@ class AppScopeIsolationTests(RbacTestBase):
         events = [json.loads(line) for line in stream_res.text.splitlines() if line.strip()]
         self.assertTrue(any(ev.get("status") == "fail" and "forbidden" in str(ev.get("message", "")) for ev in events), events)
 
-        # Independent builder submit must enforce app_scopes for scoped deployers.
+        # Independent builder submit must enforce app_scopes without allowing ignored body fields to bypass!
         with patch.dict(os.environ, {"LUMA_BUILD_URL": "https://build.example.com"}):
-            builder_res = self.client.post(
-                "/v1/builder/builds",
-                headers=self.bearer(self.dep_tok),
-                json={"repoUrl": "https://github.com/acme/tifenxia-api", "manifest": _service_manifest("tifenxia-api")},
+            for bad_builder_body in (
+                {"repoUrl": "https://github.com/acme/tifenxia-api", "manifest": _service_manifest("tifenxia-api")},
+                {"repoUrl": "https://github.com/acme/prod-payments.git", "manifest": _service_manifest("prod-payments"), "name": "bidai-fake"},
+                {"repoUrl": "https://github.com/acme/prod-payments.git", "app": "bidai-fake"},
+                {"repoUrl": "https://github.com/acme/bidai-api.git", "manifest": "image: nginx:alpine\nregion: global\n"},
+            ):
+                builder_res = self.client.post(
+                    "/v1/builder/builds",
+                    headers=self.bearer(self.dep_tok),
+                    json=bad_builder_body,
+                )
+                self.assertEqual(builder_res.status_code, 403, (bad_builder_body, builder_res.text))
+                self.assertEqual(builder_res.json()["errorInfo"]["code"], "forbidden")
+
+            # Builder detail must enforce app_scopes on returned build metadata.
+            from luma.cli.builder import BuilderClient
+
+            with patch.object(BuilderClient, "request", return_value={"build": {"id": "b1", "repoUrl": "https://github.com/acme/tifenxia-api.git"}}):
+                detail_denied = self.client.get("/v1/builder/builds/b1", headers=self.bearer(self.view_tok))
+                self.assertEqual(detail_denied.status_code, 403, detail_denied.text)
+            with patch.object(BuilderClient, "request", return_value={"build": {"id": "b2", "repoUrl": "https://github.com/acme/bidai-api.git"}}):
+                detail_ok = self.client.get("/v1/builder/builds/b2", headers=self.bearer(self.view_tok))
+                self.assertEqual(detail_ok.status_code, 200, detail_ok.text)
+
+        # Build runs history list ("runs") and detail ("run") + local build prepare/complete/fail app_scopes!
+        def seed_builds(state: dict) -> None:
+            state["buildConfig"] = {"registryHost": "acr.example.com", "registryNamespace": "myorg"}
+            state["nodes"] = {
+                "n1": {
+                    "name": "n1",
+                    "region": "global",
+                    "agent": {"status": "ready", "os": "linux", "arch": "amd64", "capabilities": ["docker-image"]},
+                }
+            }
+            runs = state.setdefault("buildRuns", {})
+            runs["build-bidai-1"] = {
+                "id": "build-bidai-1",
+                "mode": "local",
+                "status": "running",
+                "source": "https://github.com/acme/bidai-api.git",
+                "projectKey": "myorg/acme-bidai-api",
+                "request": {"repoUrl": "https://github.com/acme/bidai-api.git", "registryHost": "acr.example.com"},
+                "createdAt": 200,
+                "updatedAt": 200,
+                "expiresAt": 9_999_999_999,
+            }
+            runs["build-tifenxia-1"] = {
+                "id": "build-tifenxia-1",
+                "mode": "local",
+                "status": "running",
+                "source": "https://github.com/acme/tifenxia-api.git",
+                "projectKey": "myorg/acme-tifenxia-api",
+                "request": {"repoUrl": "https://github.com/acme/tifenxia-api.git", "registryHost": "acr.example.com"},
+                "createdAt": 201,
+                "updatedAt": 201,
+                "expiresAt": 9_999_999_999,
+            }
+
+        mutate_state(seed_builds)
+        builds_list = self.client.get("/v1/builds", headers=self.bearer(self.view_tok))
+        self.assertEqual(builds_list.status_code, 200, builds_list.text)
+        self.assertEqual([r["id"] for r in builds_list.json()["runs"]], ["build-bidai-1"])
+        self.assertEqual(self.client.get("/v1/builds/build-bidai-1", headers=self.bearer(self.view_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/v1/builds/build-tifenxia-1", headers=self.bearer(self.view_tok)).status_code, 403)
+
+        # Local build prepare/complete/fail enforce app_scopes BEFORE mutating SQLite (even with registryNamespace).
+        prep_denied = self.client.post(
+            "/v1/builds/local/prepare",
+            headers=self.bearer(self.dep_tok),
+            json={"repoUrl": "https://github.com/acme/tifenxia-api.git"},
+        )
+        self.assertEqual(prep_denied.status_code, 403, prep_denied.text)
+        prep_ok = self.client.post(
+            "/v1/builds/local/prepare",
+            headers=self.bearer(self.dep_tok),
+            json={
+                "repoUrl": "https://github.com/acme/bidai-web.git",
+                "registryHost": "acr.example.com",
+                "registryNamespace": "myorg",
+                "targetRegions": ["global"],
+            },
+        )
+        self.assertEqual(prep_ok.status_code, 200, prep_ok.text)
+        self.assertEqual(prep_ok.json()["run"]["projectKey"], "myorg/acme-bidai-web")
+
+        comp_denied = self.client.post(
+            "/v1/builds/local/build-tifenxia-1/complete",
+            headers=self.bearer(self.dep_tok),
+            json={"buildResult": {"image": "acr.example.com/myorg/acme-tifenxia-api:local-tifenxia-1"}},
+        )
+        self.assertEqual(comp_denied.status_code, 403, comp_denied.text)
+        fail_denied = self.client.post(
+            "/v1/builds/local/build-tifenxia-1/fail",
+            headers=self.bearer(self.dep_tok),
+            json={"message": "sabotage"},
+        )
+        self.assertEqual(fail_denied.status_code, 403, fail_denied.text)
+        # Ensure build-tifenxia-1 status was NOT mutated by the forbidden complete/fail attempts!
+        tifenxia_run = self.client.get("/v1/builds/build-tifenxia-1", headers=self.bearer()).json()["run"]
+        self.assertEqual(tifenxia_run["status"], "running")
+
+        # Second-stage canonical job/slug checks must reject even if requested service alias matches bidai-*.
+        with patch.object(server, "_nomad_log_target_from_state", return_value=("tifenxia-core", "web")), \
+             patch.object(server, "load_config") as mock_cfg:
+            mock_cfg.return_value.defaults = {"engine": "nomad"}
+            self.assertEqual(
+                self.client.get("/v1/dashboard/logs?service=bidai-alias", headers=self.bearer(self.view_tok)).status_code,
+                403,
             )
-            self.assertEqual(builder_res.status_code, 403, builder_res.text)
-            self.assertEqual(builder_res.json()["errorInfo"]["code"], "forbidden")
+            self.assertEqual(
+                self.client.get("/v1/dashboard/runtime-events?service=bidai-alias", headers=self.bearer(self.view_tok)).status_code,
+                403,
+            )
+        with patch.object(server, "_nomad_pull_diagnostic_target", return_value={"job": "tifenxia-core", "task": "web", "allocId": "a1", "node": "n1", "image": "x"}), \
+             patch.object(server, "load_config") as mock_cfg:
+            mock_cfg.return_value.defaults = {"engine": "nomad"}
+            self.assertEqual(
+                self.client.post("/v1/dashboard/pull-diagnostics", headers=self.bearer(self.dep_tok), json={"service": "bidai-alias"}).status_code,
+                403,
+            )
+        with patch.object(server, "_service_deployment_record", return_value={"kind": "service", "name": "tifenxia-core", "slug": "tifenxia-core"}):
+            self.assertEqual(
+                self.client.get("/v1/deployments/bidai-alias/config", headers=self.bearer(self.view_tok)).status_code,
+                403,
+            )
+        with patch.object(server, "_resolve_application_terminal_target", return_value={"node": "n1", "job": "tifenxia-core", "service": "bidai-alias", "task": "web", "allocId": "a1"}):
+            with self.client.websocket_connect("/v1/terminal/browser?service=bidai-alias") as ws:
+                ws.send_json({"type": "auth", "token": self.dep_tok})
+                msg = ws.receive_json()
+                self.assertEqual(msg["type"], "error")
+                self.assertIn("forbidden", msg["message"])
 
         # WebSocket container shell on out-of-scope service -> 1008 forbidden!
         with self.client.websocket_connect("/v1/terminal/browser?service=tifenxia-api") as ws:

@@ -75,7 +75,7 @@ ALL_PERMISSIONS: frozenset[str] = frozenset({
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "owner": frozenset({"*"}),
-    "admin": ALL_PERMISSIONS - {"cluster:security:write"},
+    "admin": ALL_PERMISSIONS - {"cluster:security:write", "rbac:write"},
     "deployer": frozenset({
         "cluster:read",
         "app:read",
@@ -672,10 +672,8 @@ def required_permissions(method: str, path: str) -> tuple[str, ...]:
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:security:write",)
     if p in {"/v1/auth/passkeys", "/v1/auth/sessions"} and m in _SAFE_METHODS:
         return ()
-    if p in {"/v1/auth/passkeys/remove", "/v1/auth/sessions/revoke"}:
+    if p in {"/v1/auth/passkeys/remove", "/v1/auth/sessions/revoke", "/v1/auth/enrollments"}:
         return ()
-    if p == "/v1/auth/enrollments":
-        return ("cluster:security:write", "rbac:write")
 
     # Secrets.
     if p == "/v1/secrets":
@@ -1157,6 +1155,8 @@ def create_api_token(
         ).fetchone()
         if target_user is None:
             raise LumaError(f"user not found: {target_user_id}")
+        if str(target_user["role"]) == "owner" and not caller.is_owner:
+            raise ForbiddenError("only an owner can create tokens for an owner account")
         if str(target_user["status"]) != "active":
             raise LumaError("cannot create tokens for a disabled user")
 
