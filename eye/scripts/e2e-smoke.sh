@@ -16,7 +16,14 @@ CORE_PID=""
 EDGE_PID=""
 
 cleanup() {
+  local rc=$?
   set +e
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[e2e] Failed with exit code $rc — dumping service logs:" >&2
+    [[ -f "${TMP_DIR}/core.log" ]] && { echo "--- core.log ---" >&2; tail -n 80 "${TMP_DIR}/core.log" >&2; }
+    [[ -f "${TMP_DIR}/edge.log" ]] && { echo "--- edge.log ---" >&2; tail -n 80 "${TMP_DIR}/edge.log" >&2; }
+    docker logs --tail 40 "$CH_NAME" >&2 2>/dev/null || true
+  fi
   [[ -n "$EDGE_PID" ]] && kill "$EDGE_PID" 2>/dev/null || true
   [[ -n "$CORE_PID" ]] && kill "$CORE_PID" 2>/dev/null || true
   docker rm -f "$CH_NAME" >/dev/null 2>&1 || true
@@ -37,7 +44,7 @@ docker run -d --rm --name "$CH_NAME" \
   -v "${ROOT_DIR}/deploy/clickhouse/users.d/luma-eye.xml:/etc/clickhouse-server/users.d/luma-eye.xml:ro" \
   clickhouse/clickhouse-server:24.8-alpine >/dev/null
 
-for _ in $(seq 1 45); do
+for _ in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:${CH_PORT}/ping" >/dev/null 2>&1; then
     break
   fi
@@ -199,11 +206,14 @@ curl -fsS -X POST "http://127.0.0.1:${EDGE_PORT}/api/${DSN_ID}/envelope/?sentry_
   --data-binary "@${TMP_DIR}/sentry.env.gz" >/dev/null
 
 echo "[e2e] Waiting for Edge Zstd Relay -> Core -> ClickHouse flush..."
-for _ in $(seq 1 30); do
+for _ in $(seq 1 60); do
   STATS_JSON="$(./bin/luma-eye stats demo-app --since 24h --json || true)"
+  LOGS_CHECK_JSON="$(./bin/luma-eye logs demo-app --trace "$TRACE_ID" --since 1h --json || true)"
   ERR_CNT="$(printf '%s' "$STATS_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("error_count",0))' 2>/dev/null || echo 0)"
   PV_CNT="$(printf '%s' "$STATS_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("pageviews",0))' 2>/dev/null || echo 0)"
-  if [[ "$ERR_CNT" -ge 2 && "$PV_CNT" -ge 1 ]]; then
+  CUSTOM_CNT="$(printf '%s' "$STATS_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("custom_events",0))' 2>/dev/null || echo 0)"
+  LOG_CNT="$(printf '%s' "$LOGS_CHECK_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d.get("logs",[])))' 2>/dev/null || echo 0)"
+  if [[ "$ERR_CNT" -ge 2 && "$PV_CNT" -ge 1 && "$CUSTOM_CNT" -ge 2 && "$LOG_CNT" -ge 1 ]]; then
     break
   fi
   sleep 0.5

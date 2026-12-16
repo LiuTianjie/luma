@@ -47,6 +47,11 @@ MAX_BUNDLE_FILES = 500
 MAX_RETAINED_RELEASES = 5
 _RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HASHED_ASSET_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.")
+_VERSION_RE = re.compile(
+    r"^v?(?P<core>\d+(?:\.\d+)*)(?P<pre>(?:[-.]?(?:a|b|rc|alpha|beta|dev)[0-9A-Za-z.-]*|-[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$",
+    re.IGNORECASE,
+)
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _BUNDLE_LOCK = threading.Lock()
@@ -72,6 +77,10 @@ def _releases_dir(store: Optional[Path] = None) -> Path:
 
 def _current_link(store: Optional[Path] = None) -> Path:
     return (store or dashboard_store_dir()) / "current"
+
+
+def _previous_link(store: Optional[Path] = None) -> Path:
+    return (store or dashboard_store_dir()) / "previous"
 
 
 def embedded_dashboard_root() -> Optional[Path]:
@@ -111,6 +120,178 @@ def resolve_dashboard_root() -> Tuple[Optional[Path], str]:
     if embedded is not None:
         return embedded, "embedded"
     return None, "bootstrap"
+
+
+def previous_bundle_root(store: Optional[Path] = None) -> Optional[Path]:
+    """Return the single prior hot-swapped release directory (1 generation back) if valid."""
+    root = store or dashboard_store_dir()
+    active_dir = active_bundle_root(root)
+    if active_dir is None:
+        return None
+    try:
+        releases_root = _releases_dir(root).resolve()
+    except OSError:
+        return None
+
+    prev_link = _previous_link(root)
+    if prev_link.exists():
+        try:
+            resolved = prev_link.resolve()
+            resolved.relative_to(releases_root)
+            if resolved != active_dir and resolved.is_dir() and (resolved / "index.html").is_file():
+                return resolved
+        except (OSError, ValueError):
+            pass
+
+    for item in list_dashboard_releases(root):
+        rid = str(item.get("id") or "")
+        if not rid or rid == active_dir.name:
+            continue
+        candidate = _releases_dir(root) / rid
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(releases_root)
+        except (OSError, ValueError):
+            continue
+        if resolved != active_dir and resolved.is_dir() and (resolved / "index.html").is_file():
+            return resolved
+    return None
+
+
+def _clean_asset_rel_path(rel_path: str) -> Optional[Tuple[str, List[str]]]:
+    if not isinstance(rel_path, str):
+        return None
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path:
+        return None
+    if rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
+        return None
+    parts = rel_path.split("/")
+    if any(part in {"", ".", ".."} or part.startswith(".") for part in parts):
+        return None
+    return "/".join(parts), parts
+
+
+def _is_hashed_asset_path(parts: List[str]) -> bool:
+    if len(parts) < 2 or parts[0] != "assets":
+        return False
+    filename = parts[-1]
+    if filename.lower().endswith((".html", ".htm")):
+        return False
+    return bool(_HASHED_ASSET_RE.search(filename))
+
+
+def _safe_file_under(root: Path, rel: str) -> Optional[Path]:
+    try:
+        resolved_root = root.resolve()
+        candidate = (resolved_root / rel).resolve()
+        candidate.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def resolve_asset_path(
+    rel_path: str,
+    *,
+    store: Optional[Path] = None,
+    dashboard_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a dashboard asset path with 1-generation fallback for hashed ``assets/*``.
+
+    Always checks the active release first. If missing and serving a hot-swapped bundle,
+    falls back to the single previous release ONLY for content-hashed assets under
+    ``assets/`` so already-open browser tabs using ``React.lazy()`` do not hit 404
+    immediately after a hot-swap. ``index.html`` and all non-hashed/non-``assets/`` paths
+    are strictly served from the active release only.
+    """
+    cleaned = _clean_asset_rel_path(rel_path)
+    if cleaned is None:
+        return None
+    clean_rel, parts = cleaned
+
+    if dashboard_root is not None:
+        primary_root: Optional[Path] = dashboard_root
+        active = active_bundle_root(store)
+        try:
+            bundle_mode = active is not None and active.resolve() == primary_root.resolve()
+        except OSError:
+            bundle_mode = False
+    elif store is not None:
+        primary_root = active_bundle_root(store)
+        bundle_mode = primary_root is not None
+    else:
+        primary_root, mode = resolve_dashboard_root()
+        bundle_mode = mode == "bundle"
+
+    if primary_root is None:
+        return None
+
+    found = _safe_file_under(primary_root, clean_rel)
+    if found is not None:
+        return found
+
+    if not bundle_mode or clean_rel == "index.html" or not _is_hashed_asset_path(parts):
+        return None
+
+    prev_root = previous_bundle_root(store)
+    if prev_root is None:
+        return None
+    return _safe_file_under(prev_root, clean_rel)
+
+
+def _parse_version(raw: str, *, field_name: str = "version") -> Tuple[Tuple[int, ...], bool]:
+    if not isinstance(raw, str):
+        raise LumaError(f"invalid {field_name}: expected string, got {type(raw).__name__}")
+    clean = raw.strip()
+    match = _VERSION_RE.fullmatch(clean)
+    if not match:
+        raise LumaError(f"invalid {field_name}: {raw!r}")
+    core = tuple(int(part) for part in match.group("core").split("."))
+    is_prerelease = bool(match.group("pre"))
+    return core, is_prerelease
+
+
+def _version_at_least(current: str, minimum: str) -> bool:
+    cur_core, cur_pre = _parse_version(current, field_name="control version")
+    min_core, min_pre = _parse_version(minimum, field_name="minControlVersion")
+    width = max(len(cur_core), len(min_core))
+    cur_padded = cur_core + (0,) * (width - len(cur_core))
+    min_padded = min_core + (0,) * (width - len(min_core))
+    if cur_padded != min_padded:
+        return cur_padded > min_padded
+    if cur_pre and not min_pre:
+        return False
+    return True
+
+
+def validate_min_control_version(
+    min_control_version: Any,
+    *,
+    control_version: Optional[str] = None,
+) -> str:
+    """Validate optional manifest ``minControlVersion`` against ``luma.__version__``."""
+    if min_control_version is None or min_control_version == "":
+        return ""
+    if not isinstance(min_control_version, str):
+        raise LumaError(
+            f"invalid minControlVersion in dashboard manifest: expected string, got {type(min_control_version).__name__}"
+        )
+    clean_min = min_control_version.strip()
+    if not clean_min:
+        return ""
+    _parse_version(clean_min, field_name="minControlVersion")
+    if control_version is None:
+        import luma
+
+        current_ver = str(getattr(luma, "__version__", "") or "").strip()
+    else:
+        current_ver = str(control_version).strip()
+    if not _version_at_least(current_ver, clean_min):
+        raise LumaError(
+            f"dashboard bundle requires Luma Control >= {clean_min} "
+            f"(current version: {current_ver}); upgrade Luma Control first"
+        )
+    return clean_min
 
 
 def _read_release_meta(release_dir: Path) -> Dict[str, Any]:
@@ -186,11 +367,10 @@ def dashboard_bundle_status(store: Optional[Path] = None) -> Dict[str, Any]:
     }
 
 
-def _atomic_switch_current(store: Path, release_id: str) -> None:
-    link_path = _current_link(store)
+def _atomic_switch_symlink(link_path: Path, target: str) -> None:
+    store = link_path.parent
     store.mkdir(parents=True, exist_ok=True)
-    tmp_link = store / f".current.{os.getpid()}.{secrets.token_hex(4)}"
-    target = os.path.join("releases", release_id)
+    tmp_link = store / f".{link_path.name}.{os.getpid()}.{secrets.token_hex(4)}"
     try:
         os.symlink(target, tmp_link)
         os.replace(tmp_link, link_path)
@@ -202,12 +382,21 @@ def _atomic_switch_current(store: Path, release_id: str) -> None:
                 pass
 
 
+def _atomic_switch_current(store: Path, release_id: str) -> None:
+    prev_active = active_bundle_root(store)
+    _atomic_switch_symlink(_current_link(store), os.path.join("releases", release_id))
+    if prev_active is not None and prev_active.name != release_id:
+        _atomic_switch_symlink(_previous_link(store), os.path.join("releases", prev_active.name))
+
+
 def _prune_old_releases(store: Path, keep_active: str) -> None:
+    prev_dir = previous_bundle_root(store)
+    keep_prev = prev_dir.name if prev_dir is not None else ""
     releases = list_dashboard_releases(store)
     kept = 0
     for item in releases:
         rid = str(item["id"])
-        if rid == keep_active:
+        if rid == keep_active or (keep_prev and rid == keep_prev):
             kept += 1
             continue
         if kept < MAX_RETAINED_RELEASES:
@@ -247,9 +436,11 @@ def install_dashboard_bundle_bytes(
     source: str = "upload",
     source_url: str = "",
     expected_sha256: str = "",
+    min_control_version: str = "",
     store: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Validate, atomically extract, and activate a dashboard ``.tar.gz`` bundle."""
+    validated_min_control = validate_min_control_version(min_control_version)
     if not raw_bytes:
         raise LumaError("dashboard bundle archive is empty")
     if len(raw_bytes) > MAX_COMPRESSED_BYTES:
@@ -338,6 +529,8 @@ def install_dashboard_bundle_bytes(
         "fileCount": len(extracted_files),
         "totalBytes": total_bytes,
     }
+    if validated_min_control:
+        meta["minControlVersion"] = validated_min_control
 
     with _BUNDLE_LOCK:
         releases_root.mkdir(parents=True, exist_ok=True)
@@ -522,6 +715,17 @@ def check_remote_dashboard_update(
     manifest = fetch_remote_manifest(clean_manifest_url)
     latest_sha = str(manifest.get("sha256") or "").strip().lower()
     latest_version = str(manifest.get("version") or "").strip()
+    raw_min_control = manifest.get("minControlVersion")
+    min_control_version = ""
+    compatible = True
+    incompatible_reason = ""
+    if raw_min_control is not None and raw_min_control != "":
+        try:
+            min_control_version = validate_min_control_version(raw_min_control)
+        except LumaError as exc:
+            min_control_version = raw_min_control.strip() if isinstance(raw_min_control, str) else ""
+            compatible = False
+            incompatible_reason = str(exc)
     current = status["activeRelease"]
     current_sha = str((current or {}).get("sha256") or "").strip().lower()
     if status["mode"] != "bundle":
@@ -530,18 +734,23 @@ def check_remote_dashboard_update(
         update_available = latest_sha != current_sha
     else:
         update_available = bool(latest_version and latest_version != str((current or {}).get("version") or ""))
+    latest_info: Dict[str, Any] = {
+        "version": latest_version,
+        "sha256": latest_sha,
+        "commit": str(manifest.get("commit") or ""),
+        "builtAt": int(manifest.get("builtAt") or 0),
+        "bundleUrl": str(manifest.get("bundleUrl") or bundle_url or ""),
+        "minControlVersion": min_control_version,
+        "compatible": compatible,
+    }
+    if incompatible_reason:
+        latest_info["incompatibleReason"] = incompatible_reason
     return {
         "checked": True,
         "updateAvailable": update_available,
         "mode": status["mode"],
         "current": current,
-        "latest": {
-            "version": latest_version,
-            "sha256": latest_sha,
-            "commit": str(manifest.get("commit") or ""),
-            "builtAt": int(manifest.get("builtAt") or 0),
-            "bundleUrl": str(manifest.get("bundleUrl") or bundle_url or ""),
-        },
+        "latest": latest_info,
     }
 
 
@@ -551,6 +760,7 @@ def install_dashboard_bundle_from_url(
     manifest_url: str = "",
     version: str = "",
     expected_sha256: str = "",
+    allow_unverified: bool = False,
     emit: Optional[StepEmitter] = None,
     store: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -559,25 +769,55 @@ def install_dashboard_bundle_from_url(
     resolved_version = str(version or "").strip()
     resolved_sha = str(expected_sha256 or "").strip().lower()
     clean_manifest_url = str(manifest_url or "").strip()
+    min_control_version = ""
 
-    if clean_manifest_url and (not resolved_sha or not resolved_version):
+    if clean_manifest_url:
         if emit:
             emit("running", "Inspect release manifest", clean_manifest_url)
         try:
             manifest = fetch_remote_manifest(clean_manifest_url)
+        except LumaError as exc:
+            if not resolved_sha and not allow_unverified:
+                if emit:
+                    emit("error", "Inspect release manifest", f"failed ({exc})")
+                raise LumaError(
+                    f"failed to fetch dashboard release manifest for SHA-256 verification "
+                    f"({clean_manifest_url}): {exc}. Pass expected_sha256 or "
+                    "allow_unverified=True to override."
+                ) from exc
+            if emit:
+                reason = "using explicit expected_sha256" if resolved_sha else "allow_unverified=True"
+                emit("ok", "Inspect release manifest", f"skipped ({exc}; {reason})")
+        else:
+            min_control_version = validate_min_control_version(manifest.get("minControlVersion"))
             if not resolved_version and manifest.get("version"):
                 resolved_version = str(manifest["version"]).strip()
-            if not resolved_sha and manifest.get("sha256"):
-                resolved_sha = str(manifest["sha256"]).strip().lower()
+            manifest_sha = str(manifest.get("sha256") or "").strip().lower()
+            if not resolved_sha and manifest_sha:
+                resolved_sha = manifest_sha
+            elif resolved_sha and manifest_sha and resolved_sha != manifest_sha:
+                raise LumaError(
+                    f"dashboard bundle expected sha256 ({resolved_sha}) disagrees with "
+                    f"manifest sha256 ({manifest_sha})"
+                )
+            if not resolved_sha and not allow_unverified:
+                if emit:
+                    emit("error", "Inspect release manifest", "missing required sha256")
+                raise LumaError(
+                    f"dashboard release manifest ({clean_manifest_url}) is missing required sha256 digest; "
+                    "pass expected_sha256 or allow_unverified=True to override."
+                )
             if emit:
                 emit(
                     "ok",
                     "Inspect release manifest",
                     f"version={resolved_version or 'latest'} sha256={(resolved_sha[:12] if resolved_sha else 'unverified')}",
                 )
-        except LumaError as exc:
-            if emit:
-                emit("ok", "Inspect release manifest", f"skipped ({exc})")
+    elif not resolved_sha and not allow_unverified:
+        raise LumaError(
+            "refusing unverified remote dashboard bundle download without manifest_url or expected_sha256; "
+            "pass allow_unverified=True to override."
+        )
 
     if emit:
         emit("running", "Download dashboard bundle", clean_bundle_url)
@@ -597,6 +837,7 @@ def install_dashboard_bundle_from_url(
         source="remote",
         source_url=clean_bundle_url,
         expected_sha256=resolved_sha,
+        min_control_version=min_control_version,
         store=store,
     )
     rel = installed["release"]
@@ -615,8 +856,12 @@ def package_dashboard_directory(
     version: str = "",
     commit: str = "",
     bundle_url: str = "",
+    min_control_version: str = "",
 ) -> Tuple[bytes, Dict[str, Any]]:
     """Package a built Vite dashboard directory into ``luma-dashboard.tar.gz`` + manifest."""
+    clean_min_control = str(min_control_version or "").strip()
+    if clean_min_control:
+        _parse_version(clean_min_control, field_name="minControlVersion")
     root = Path(source_dir).expanduser().resolve()
     if not (root / "index.html").is_file():
         raise LumaError(f"built dashboard directory is missing index.html: {root}")
@@ -657,6 +902,8 @@ def package_dashboard_directory(
     }
     if bundle_url:
         manifest["bundleUrl"] = str(bundle_url).strip()
+    if clean_min_control:
+        manifest["minControlVersion"] = clean_min_control
     return archive_bytes, manifest
 
 

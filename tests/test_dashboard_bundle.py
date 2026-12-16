@@ -121,6 +121,251 @@ class DashboardBundleUnitTests(unittest.TestCase):
             )
             self.assertEqual(res["release"]["fileCount"], 2)
 
+            # Optional minControlVersion is included when supplied and validated on format
+            _arch2, manifest_min = dashboard_bundle.package_dashboard_directory(
+                src, version="0.3.0", min_control_version="0.2.95"
+            )
+            self.assertEqual(manifest_min["minControlVersion"], "0.2.95")
+            with self.assertRaises(LumaError):
+                dashboard_bundle.package_dashboard_directory(src, version="0.3.0", min_control_version="not-a-version")
+
+    def test_remote_install_refuses_unverified_when_manifest_fetch_fails_or_missing_sha(self):
+        bundle = _make_bundle_bytes(
+            {
+                "index.html": b"<!doctype html><title>Remote</title>",
+                "assets/app-12345678.js": b"console.log('ok');",
+            }
+        )
+        digest = hashlib.sha256(bundle).hexdigest()
+        state = {"manifest_status": 500, "manifest_body": b"boom"}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/manifest.json":
+                    self.send_response(state["manifest_status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(state["manifest_body"])
+                elif self.path == "/bundle.tar.gz":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.end_headers()
+                    self.wfile.write(bundle)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), thread.join(timeout=2)))
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            # 1) Manifest fetch fails -> MUST raise LumaError by default (never silently skip SHA-256)
+            with self.assertRaisesRegex(LumaError, "SHA-256|manifest"):
+                dashboard_bundle.install_dashboard_bundle_from_url(
+                    f"{base}/bundle.tar.gz",
+                    manifest_url=f"{base}/manifest.json",
+                    store=store,
+                )
+            self.assertIsNone(dashboard_bundle.active_bundle_root(store))
+
+            # 2) Neither manifest_url nor expected_sha256 -> MUST raise LumaError by default
+            with self.assertRaisesRegex(LumaError, "unverified"):
+                dashboard_bundle.install_dashboard_bundle_from_url(
+                    f"{base}/bundle.tar.gz",
+                    store=store,
+                )
+
+            # 3) Manifest returns 200 but omits sha256 -> MUST raise LumaError by default
+            state["manifest_status"] = 200
+            state["manifest_body"] = json.dumps({"version": "1.0.0"}).encode("utf-8")
+            with self.assertRaisesRegex(LumaError, "sha256"):
+                dashboard_bundle.install_dashboard_bundle_from_url(
+                    f"{base}/bundle.tar.gz",
+                    manifest_url=f"{base}/manifest.json",
+                    store=store,
+                )
+
+            # 4) Explicit expected_sha256 still works even when manifest fetch fails
+            state["manifest_status"] = 500
+            res_pinned = dashboard_bundle.install_dashboard_bundle_from_url(
+                f"{base}/bundle.tar.gz",
+                manifest_url=f"{base}/manifest.json",
+                expected_sha256=digest,
+                version="1.0.0",
+                store=store,
+            )
+            self.assertEqual(res_pinned["release"]["sha256"], digest)
+
+            # 5) Explicit allow_unverified=True overrides failing manifest fetch
+            res_unverified = dashboard_bundle.install_dashboard_bundle_from_url(
+                f"{base}/bundle.tar.gz",
+                manifest_url=f"{base}/manifest.json",
+                allow_unverified=True,
+                version="1.0.1",
+                store=store,
+            )
+            self.assertEqual(res_unverified["release"]["version"], "1.0.1")
+
+    def test_min_control_version_validation_in_manifest_and_check_update(self):
+        bundle = _make_bundle_bytes({"index.html": b"<!doctype html><title>MinVer</title>"})
+        digest = hashlib.sha256(bundle).hexdigest()
+        bundle_downloads = []
+        manifest_payload: dict[str, object] = {
+            "schemaVersion": "luma.dashboard-bundle/v1",
+            "version": "9.0.0",
+            "sha256": digest,
+            "minControlVersion": "0.3.0",
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/manifest.json":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(manifest_payload).encode("utf-8"))
+                elif self.path == "/bundle.tar.gz":
+                    bundle_downloads.append(1)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.end_headers()
+                    self.wfile.write(bundle)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), thread.join(timeout=2)))
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            with patch("luma.__version__", "0.2.97"):
+                check = dashboard_bundle.check_remote_dashboard_update(f"{base}/manifest.json", store=store)
+                self.assertEqual(check["latest"]["minControlVersion"], "0.3.0")
+                self.assertFalse(check["latest"]["compatible"])
+                self.assertIn("0.3.0", check["latest"]["incompatibleReason"])
+
+                with self.assertRaisesRegex(LumaError, "0\\.3\\.0"):
+                    dashboard_bundle.install_dashboard_bundle_from_url(
+                        f"{base}/bundle.tar.gz",
+                        manifest_url=f"{base}/manifest.json",
+                        store=store,
+                    )
+                # Rejected before downloading archive
+                self.assertEqual(bundle_downloads, [])
+
+            # Numeric version comparison (0.2.10 > 0.2.9, v-prefix, prerelease)
+            manifest_payload["minControlVersion"] = "v0.2.10"
+            with patch("luma.__version__", "0.2.9"):
+                with self.assertRaises(LumaError):
+                    dashboard_bundle.install_dashboard_bundle_from_url(
+                        f"{base}/bundle.tar.gz",
+                        manifest_url=f"{base}/manifest.json",
+                        store=store,
+                    )
+            with patch("luma.__version__", "0.2.10"):
+                installed = dashboard_bundle.install_dashboard_bundle_from_url(
+                    f"{base}/bundle.tar.gz",
+                    manifest_url=f"{base}/manifest.json",
+                    store=store,
+                )
+                self.assertEqual(installed["release"]["minControlVersion"], "v0.2.10")
+                self.assertEqual(len(bundle_downloads), 1)
+
+    def test_resolve_asset_path_falls_back_one_generation_for_hashed_assets_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "dashboard"
+            v1 = _make_bundle_bytes(
+                {
+                    "index.html": b"<title>V1</title>",
+                    "assets/chunk-v1aaaa11.js": b"v1-chunk",
+                    "assets/shared-12345678.js": b"v1-shared",
+                    "assets/logo.svg": b"<svg>v1</svg>",
+                    "assets/page-12345678.html": b"<p>v1</p>",
+                    "top-v1aaaa11.js": b"v1-top",
+                }
+            )
+            v2 = _make_bundle_bytes(
+                {
+                    "index.html": b"<title>V2</title>",
+                    "assets/chunk-v2bbbb22.js": b"v2-chunk",
+                    "assets/shared-12345678.js": b"v2-shared",
+                    "assets/unhashed.js": b"v2-unhashed",
+                    "top-v2bbbb22.js": b"v2-top",
+                }
+            )
+            v3 = _make_bundle_bytes(
+                {
+                    "index.html": b"<title>V3</title>",
+                    "assets/chunk-v3cccc33.js": b"v3-chunk",
+                }
+            )
+
+            dashboard_bundle.install_dashboard_bundle_bytes(v1, version="1.0.0", store=store)
+            dashboard_bundle.install_dashboard_bundle_bytes(v2, version="2.0.0", store=store)
+
+            # Active release (v2) always wins for index.html and matching filenames
+            idx = dashboard_bundle.resolve_asset_path("index.html", store=store)
+            self.assertIsNotNone(idx)
+            self.assertEqual(idx.read_bytes(), b"<title>V2</title>")
+            shared = dashboard_bundle.resolve_asset_path("assets/shared-12345678.js", store=store)
+            self.assertIsNotNone(shared)
+            self.assertEqual(shared.read_bytes(), b"v2-shared")
+
+            # Hashed asset under assets/ from 1 prior generation (v1) resolves without 404
+            prev_chunk = dashboard_bundle.resolve_asset_path("assets/chunk-v1aaaa11.js", store=store)
+            self.assertIsNotNone(prev_chunk)
+            self.assertEqual(prev_chunk.read_bytes(), b"v1-chunk")
+
+            # Non-hashed assets/, HTML under assets/, top-level hashed files, dotfiles & traversal NEVER fall back
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/logo.svg", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/page-12345678.html", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("top-v1aaaa11.js", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path(dashboard_bundle.RELEASE_META_FILE, store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("../releases/v1/assets/chunk-v1aaaa11.js", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("/etc/passwd", store=store))
+
+            # Hot-swap to v3 -> v2 (1 prior gen) falls back, v1 (2 gens old) does NOT
+            dashboard_bundle.install_dashboard_bundle_bytes(v3, version="3.0.0", store=store)
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("assets/chunk-v3cccc33.js", store=store).read_bytes(),
+                b"v3-chunk",
+            )
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("assets/chunk-v2bbbb22.js", store=store).read_bytes(),
+                b"v2-chunk",
+            )
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/chunk-v1aaaa11.js", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/unhashed.js", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("top-v2bbbb22.js", store=store))
+
+            # index.html strictly comes from active release only (never falls back to previous)
+            active_root = dashboard_bundle.active_bundle_root(store)
+            (active_root / "index.html").unlink()
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("index.html", store=store, dashboard_root=active_root))
+
+            # Legacy store without `previous` symlink still resolves 1 prior generation cleanly
+            (active_root / "index.html").write_bytes(b"<title>V3</title>")
+            prev_link = store / "previous"
+            if prev_link.is_symlink():
+                prev_link.unlink()
+            fallback_legacy = dashboard_bundle.resolve_asset_path("assets/chunk-v2bbbb22.js", store=store)
+            self.assertIsNotNone(fallback_legacy)
+            self.assertEqual(fallback_legacy.read_bytes(), b"v2-chunk")
+
 
 class DashboardAddonApiTests(unittest.TestCase):
     def setUp(self):

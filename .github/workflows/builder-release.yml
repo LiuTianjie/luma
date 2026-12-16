@@ -1,16 +1,32 @@
+# Sole canonical GHCR publisher for Luma Build (`luma-build-server` and `luma-build-runner`).
+#
+# Publishes multi-arch (linux/amd64,linux/arm64) images consistently across:
+# - `builder-v*` tag pushes -> immutable `:vX.Y.Z` + `:latest`, plus GitHub Release wheel/sdist
+# - `main` pushes touching builder/runner sources -> rolling `:latest` (used by addons/builder.yaml)
+# - `workflow_dispatch` -> commit-scoped `:sha-<7char>` candidate images without mutating `:latest`
 name: Publish Builder
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "builder-v*"
+    paths:
+      - builder/**
+      - luma/builder_runner.py
+      - luma/runner_http.py
+      - luma/build_sources.py
+      - luma/gitops.py
+      - .github/workflows/builder-release.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: builder-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   checks:
@@ -22,7 +38,10 @@ jobs:
           python-version: "3.12"
       - name: Validate the independent builder release
         run: |
-          test "$GITHUB_REF_NAME" = "builder-v$(python scripts/bump-builder-version.py --check)"
+          builder_version="$(python scripts/bump-builder-version.py --check)"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "builder-v${builder_version}"
+          fi
           python -m pip install -e ".[test]" -e "./builder[test]" build twine
           python -m ruff check builder
           python -m unittest discover -s builder/tests -p 'test_*.py'
@@ -39,6 +58,7 @@ jobs:
     permissions:
       packages: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           - component: server
@@ -54,20 +74,44 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Resolve immutable version
+      - name: Resolve image tags
         id: version
-        run: echo "tag=${GITHUB_REF_NAME#builder-}" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE: ghcr.io/liutianjie/luma-build-${{ matrix.component }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "tags<<EOF"
+            if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == builder-v* ]]; then
+              ver="${GITHUB_REF_NAME#builder-}"
+              echo "${IMAGE}:${ver}"
+              echo "${IMAGE}:latest"
+            elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "main" ]]; then
+              echo "${IMAGE}:latest"
+            else
+              echo "${IMAGE}:sha-${GITHUB_SHA:0:7}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: builder/Dockerfile.${{ matrix.component }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/liutianjie/luma-build-${{ matrix.component }}:${{ steps.version.outputs.tag }}
+          tags: ${{ steps.version.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
           cache-from: type=gha,scope=builder-${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=builder-${{ matrix.component }}
 
   release:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'builder-v')
     needs: [checks, images]
     runs-on: ubuntu-latest
     permissions:
@@ -82,5 +126,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           sha256sum dist/* > dist/SHA256SUMS
-          printf 'Independent luma-build package and server/runner images.\n\nImages: ghcr.io/liutianjie/luma-build-{server,runner}:%s\n\nDeployment is a separate operator action.\n' "${GITHUB_REF_NAME#builder-}" > "$RUNNER_TEMP/release-notes.md"
+          printf 'Independent luma-build package and server/runner images.\n\nImages: ghcr.io/liutianjie/luma-build-{server,runner}:%s (and :latest)\n\nDeployment is a separate operator action.\n' "${GITHUB_REF_NAME#builder-}" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"

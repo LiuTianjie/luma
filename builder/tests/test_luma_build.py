@@ -2159,6 +2159,76 @@ class SecurityAndReliabilityRegressionTests(unittest.TestCase):
                     state_dir=Path("/tmp/unused-runner-state"),
                 )
 
+    def test_builder_packaging_declares_runner_extra_and_isolated_import_contract(self) -> None:
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tomllib
+
+        builder_root = Path(__file__).resolve().parents[1]
+        pyproject = tomllib.loads((builder_root / "pyproject.toml").read_text(encoding="utf-8"))
+        deps = pyproject["project"]["dependencies"]
+        extras = pyproject["project"]["optional-dependencies"]
+
+        self.assertFalse(any(d.startswith("luma-infra") for d in deps))
+        self.assertFalse(any(d.startswith("luma-infra") for d in extras["server"]))
+        self.assertIn("runner", extras)
+        self.assertTrue(any(d.startswith("luma-infra>=") for d in extras["runner"]))
+
+        dockerfile = (builder_root / "Dockerfile.runner").read_text(encoding="utf-8")
+        self.assertIn("import luma_build.runner, luma_build.runner_http", dockerfile)
+
+        # Simulate a standalone luma-build wheel installed without luma-infra (no repo root fallback)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_root = Path(tmp) / "site"
+            shutil.copytree(builder_root / "luma_build", pkg_root / "luma_build")
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            prelude = f"import sys; sys.path.insert(0, {str(pkg_root)!r}); sys.modules['luma'] = None"
+
+            # Standalone CLI works without luma-infra
+            version_run = subprocess.run(
+                [sys.executable, "-I", "-c", f"{prelude}; import luma_build.cli as cli; cli.main(['--version'])"],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=tmp,
+                timeout=15,
+            )
+            self.assertEqual(version_run.returncode, 0, version_run.stderr)
+            self.assertIn("luma-build", version_run.stdout)
+
+            # Standalone runner command exits cleanly with actionable luma-build[runner] guidance
+            runner_cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    f"{prelude}; import luma_build.cli as cli; sys.exit(cli.main(['runner', '--url', 'https://build.test', '--token', 'lbr_x']))",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=tmp,
+                timeout=15,
+            )
+            self.assertEqual(runner_cli.returncode, 1)
+            self.assertIn("luma-build[runner]", runner_cli.stderr)
+            self.assertIn("luma-infra", runner_cli.stderr)
+
+            # Standalone runner_http import raises actionable ImportError
+            http_import = subprocess.run(
+                [sys.executable, "-I", "-c", f"{prelude}; import luma_build.runner_http"],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=tmp,
+                timeout=15,
+            )
+            self.assertNotEqual(http_import.returncode, 0)
+            self.assertIn("ImportError", http_import.stderr)
+            self.assertIn("luma-build[runner]", http_import.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

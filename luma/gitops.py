@@ -10,7 +10,7 @@ from pathlib import Path
 from .errors import LumaError
 
 
-# Bound every git subprocess so a network/proxy stall (clone, push) or a wedged
+# Bound every git subprocess so a network/proxy stall (clone, fetch) or a wedged
 # local git can't hang the CLI indefinitely. Network ops get a longer budget
 # than local ones.
 GIT_NETWORK_TIMEOUT = 300
@@ -234,56 +234,3 @@ def head_commit_full(repo: Path) -> str:
     if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value):
         raise LumaError("git rev-parse returned an invalid full object id")
     return value.lower()
-
-
-def commit(paths: list[Path], message: str) -> str:
-    try:
-        add = subprocess.run(
-            ["git", "add", *[str(path) for path in paths]],
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=GIT_LOCAL_TIMEOUT,
-        )
-        if add.returncode != 0:
-            raise LumaError(f"git add failed:\n{add.stdout.strip()}")
-        result = subprocess.run(
-            ["git", "commit", "-m", message],
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=GIT_LOCAL_TIMEOUT,
-        )
-    except FileNotFoundError as exc:
-        raise LumaError("git is not installed") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise LumaError(f"git commit timed out after {GIT_LOCAL_TIMEOUT}s") from exc
-    if result.returncode != 0:
-        output = result.stdout.strip()
-        if "nothing to commit" in output:
-            return "Git commit skipped: nothing to commit"
-        raise LumaError(f"git commit failed:\n{output}")
-    return result.stdout.strip().splitlines()[-1]
-
-
-def push() -> str:
-    try:
-        result = subprocess.run(
-            ["git", "push"],
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=GIT_NETWORK_TIMEOUT,
-        )
-    except FileNotFoundError as exc:
-        raise LumaError("git is not installed") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise LumaError(
-            f"git push timed out after {GIT_NETWORK_TIMEOUT}s (network or proxy stall)"
-        ) from exc
-    if result.returncode != 0:
-        raise LumaError(f"git push failed:\n{result.stdout.strip()}")
-    return "Git push complete"

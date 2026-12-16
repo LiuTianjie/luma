@@ -6,7 +6,7 @@ stack: luma-build
 primaryService: server
 sourceDir: builder
 description:
-  en: Independent multi-runner container build service with GitHub/Gitea webhooks, BuildKit caching, and ACR/OCI push.
+  en: Independent multi-runner container build service with Git repository imports, BuildKit caching, and ACR/OCI push.
   zh: 独立多 Runner 容器构建队列服务，支持 Git 仓库导入、BuildKit 缓存与自动推送部署。
 auth:
   mode: control-sso

@@ -12,8 +12,15 @@ on:
       - package-lock.json
       - scripts/generate-dashboard-icons.mjs
       - scripts/package-dashboard-bundle.py
+      - luma/control/dashboard_bundle.py
       - .github/workflows/dashboard-bundle.yml
   workflow_dispatch:
+    inputs:
+      min_control_version:
+        description: "Optional minimum Luma Control version required to activate this dashboard bundle (minControlVersion)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -57,6 +64,7 @@ jobs:
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
+          MIN_CONTROL_VERSION: ${{ inputs.min_control_version }}
         run: |
           VERSION=""
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
@@ -65,7 +73,8 @@ jobs:
           python scripts/package-dashboard-bundle.py \
             --output dist-dashboard \
             --commit "${GITHUB_SHA:0:12}" \
-            ${VERSION:+--version "$VERSION"}
+            ${VERSION:+--version "$VERSION"} \
+            ${MIN_CONTROL_VERSION:+--min-control-version "$MIN_CONTROL_VERSION"}
 
       - name: Publish to rolling dashboard-latest release
         env:

@@ -44,6 +44,11 @@ def main() -> None:
     parser.add_argument("--version", default="", help="Release version label (defaults to <luma-version>+<sha>)")
     parser.add_argument("--commit", default="", help="Git commit SHA (defaults to HEAD)")
     parser.add_argument("--bundle-url", default=DEFAULT_DASHBOARD_BUNDLE_URL, help="Public download URL recorded in manifest.json")
+    parser.add_argument(
+        "--min-control-version",
+        default="",
+        help="Optional minimum Luma Control version required to activate this dashboard bundle (recorded as minControlVersion)",
+    )
     args = parser.parse_args()
 
     commit = str(args.commit or _git_short_sha()).strip()
@@ -56,6 +61,7 @@ def main() -> None:
         version=version,
         commit=commit,
         bundle_url=str(args.bundle_url or "").strip(),
+        min_control_version=str(args.min_control_version or "").strip(),
     )
     out_dir = args.output.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

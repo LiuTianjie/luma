@@ -67,8 +67,8 @@ SDK 任务失败规则切到 `task_failures`，停用同一服务上重复的框
 
 
 使用预构建镜像的 Compose 部署可从已通过验证的不可变发布标签单独发布此进程：
-`gh workflow run log-alerts-image.yml --ref v0.2.38`，产物为
-`ghcr.io/liutianjie/luma-log-alerts:v0.2.38`。通过已有 Compose 工作流替换该镜像，
+`gh workflow run addon-images.yml --ref v0.2.38 -f image=luma-observe-log-alerts`，产物为
+`ghcr.io/liutianjie/luma-observe-log-alerts:v0.2.38`（多架构 `linux/amd64,linux/arm64`）。通过已有 Compose 工作流替换该镜像，
 其余 Observe 镜像保持原引用。发布镜像本身不升级运行中的服务，也不修改规则。
 
 ## 按来源限时静默 {#expiring-source-silences}

@@ -15,7 +15,7 @@ from .regions import parse_region_name, validate_region_exposure_syntax
 from .service import VALID_EXPOSURES, parse_redirect_from, slugify, tcp_entrypoint_name
 
 
-VALID_ACCESS_MODES = {"ReadWriteOnce", "ReadWriteMany"}
+VALID_ACCESS_MODES = {"ReadWriteOnce"}
 
 
 @dataclass(frozen=True)

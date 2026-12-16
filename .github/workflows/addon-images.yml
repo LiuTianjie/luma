@@ -1,3 +1,11 @@
+# Canonical GHCR image publisher for Luma-versioned addons (Eye and Observe).
+#
+# Ownership boundaries (no duplicate GHCR packages or arch drift):
+# - addon-images.yml    -> ghcr.io/liutianjie/luma-eye, luma-eye-clickhouse, luma-observe-*
+#                          (including multi-arch luma-observe-log-alerts; replaces legacy
+#                          log-alerts-image.yml and removes conflicting luma-log-alerts name)
+# - builder-release.yml -> ghcr.io/liutianjie/luma-build-server, luma-build-runner (multi-arch)
+# - control-image.yml   -> ghcr.io/liutianjie/luma-control
 name: Build Addon Images
 
 on:
@@ -7,11 +15,16 @@ on:
     tags:
       - "v*"
     paths:
-      - builder/**
       - eye/**
       - observe/**
       - .github/workflows/addon-images.yml
   workflow_dispatch:
+    inputs:
+      image:
+        description: "Optional single addon image name to publish (e.g. luma-observe-log-alerts), or 'all'"
+        required: false
+        default: "all"
+        type: string
 
 permissions:
   contents: read
@@ -19,7 +32,7 @@ permissions:
 
 concurrency:
   group: addon-images-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   verify-addons:
@@ -48,15 +61,9 @@ jobs:
         working-directory: eye
         run: go test -race ./...
 
-      - name: Test Luma Build server and runner
-        run: |
-          python -m pip install -e ".[test]" -e "./builder[test]"
-          python scripts/bump-builder-version.py --check
-          python -m ruff check builder
-          python -m unittest discover -s builder/tests -p 'test_*.py'
-
       - name: Verify Luma Observe parity, lint, and unit tests
         run: |
+          python -m pip install -e ".[test]"
           cmp -s luma/alert_sources.py observe/alert_sources.py
           cmp -s luma/log_alert_rules.py observe/log_alert_rules.py
           cmp -s luma/task_results.py observe/task_results.py
@@ -73,47 +80,61 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: luma-build-server
-            context: builder
-            dockerfile: builder/Dockerfile.server
           - name: luma-eye
             context: eye
             dockerfile: eye/Dockerfile
+            platforms: linux/amd64
           - name: luma-eye-clickhouse
             context: eye/deploy/node-edge
             dockerfile: eye/deploy/node-edge/Dockerfile.clickhouse
+            platforms: linux/amd64
           - name: luma-observe-python
             context: observe
             dockerfile: observe/Dockerfile
+            platforms: linux/amd64
           - name: luma-observe-access
             context: observe
             dockerfile: observe/Dockerfile.access
+            platforms: linux/amd64
           - name: luma-observe-alertmanager
             context: observe
             dockerfile: observe/Dockerfile.alertmanager
+            platforms: linux/amd64
           - name: luma-observe-collector
             context: observe
             dockerfile: observe/Dockerfile.collector
+            platforms: linux/amd64
           - name: luma-observe-grafana
             context: observe
             dockerfile: observe/Dockerfile.grafana
+            platforms: linux/amd64
           - name: luma-observe-log-alerts
             context: observe
             dockerfile: observe/Dockerfile.log-alerts
+            platforms: linux/amd64,linux/arm64
           - name: luma-observe-tempo
             context: observe
             dockerfile: observe/Dockerfile.tempo
+            platforms: linux/amd64
           - name: luma-observe-vmalert
             context: observe
             dockerfile: observe/Dockerfile.vmalert
+            platforms: linux/amd64
     steps:
       - name: Checkout
+        if: github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name
         uses: actions/checkout@v4
 
+      - name: Set up QEMU
+        if: (github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name) && contains(matrix.platforms, 'arm64')
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
+        if: github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -121,22 +142,23 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Docker metadata
+        if: github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/liutianjie/${{ matrix.name }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=tag,enable=${{ github.event_name == 'push' }}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
+            type=raw,value=${{ github.ref_name }},enable=${{ github.ref_type == 'tag' }}
             type=sha,prefix=sha-,format=short,enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Build and push ${{ matrix.name }}
+        if: github.event_name != 'workflow_dispatch' || inputs.image == '' || inputs.image == 'all' || inputs.image == matrix.name
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
