@@ -90,9 +90,7 @@ class ObserveAccessDeployTests(unittest.TestCase):
                         }}), "skipDns": True, "skipOrchestrator": True,
                     })
 
-                with patch.object(server, "_cache_compose_images_on_builder",
-                                  side_effect=lambda _config, _state, deployment, **_kw: (deployment, {})), \
-                     patch.object(server, "deploy_to_nomad") as submit:
+                with patch.object(server, "deploy_to_nomad") as submit:
                     for _ in range(2):
                         with self.assertRaisesRegex(LumaError, "would disable configured access"):
                             deploy("")

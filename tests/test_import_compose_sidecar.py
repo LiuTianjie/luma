@@ -8,16 +8,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from luma.agent import (
-    _run_process_streaming,
-    _select_luma_compose_manifest,
-    build_image,
-    execute_agent_task,
-)
 from luma.cli import build_parser
 from luma.control.client import ControlClient
 from luma.control.server import create_app, handle_build_deploy
 from luma.control.state import init_state, save_state
+from luma.docker_build import (
+    _run_process_streaming,
+    _select_luma_compose_manifest,
+)
 from luma.errors import LumaError
 from luma.repo_paths import normalize_repo_relative_path
 from starlette.testclient import TestClient
@@ -50,28 +48,6 @@ volumes:
 
 
 class ImportComposeSidecarTests(unittest.TestCase):
-    def test_build_image_dispatch_receives_agent_cancellation(self) -> None:
-        cancel_event = threading.Event()
-        captured: dict[str, object] = {}
-
-        def fake_build(
-            payload: dict[str, object],
-            *,
-            progress: object,
-            cancel_event: threading.Event,
-        ) -> dict[str, object]:
-            captured.update(payload=payload, progress=progress, cancel_event=cancel_event)
-            return {"message": "ok"}
-
-        with patch("luma.agent.build_image", side_effect=fake_build):
-            result = execute_agent_task(
-                {"action": "build-image", "payload": {"repoUrl": "https://example.invalid/repo.git"}},
-                cancel_event=cancel_event,
-            )
-
-        self.assertEqual(result, {"message": "ok"})
-        self.assertIs(captured["cancel_event"], cancel_event)
-
     def test_streaming_build_process_is_killed_when_canceled(self) -> None:
         cancel_event = threading.Event()
         timer = threading.Timer(0.1, cancel_event.set)
@@ -214,57 +190,6 @@ class ImportComposeSidecarTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(LumaError, "path escapes repository"):
                 _select_luma_compose_manifest(root, "internal-sidecar.yml")
-
-    def test_build_image_uses_selected_sidecar_instead_of_production(self) -> None:
-        def fake_clone(_url: str, destination: Path, **_kwargs: object) -> None:
-            deploy = destination / "deploy"
-            deploy.mkdir(parents=True)
-            (destination / "luma.compose.yml").write_text(
-                "name: production\ncompose: docker-compose.yml\nregion: cn\nservices:\n  web:\n    exposure: none\n",
-                encoding="utf-8",
-            )
-            (destination / "docker-compose.yml").write_text(
-                VALID_COMPOSE, encoding="utf-8"
-            )
-            (destination / "Dockerfile").write_text(
-                "FROM scratch\n", encoding="utf-8"
-            )
-            (deploy / "luma.compose.staging.yml").write_text(
-                VALID_SIDECAR, encoding="utf-8"
-            )
-            (deploy / "docker-compose.staging.yml").write_text(
-                VALID_COMPOSE, encoding="utf-8"
-            )
-            (deploy / "Dockerfile").write_text(
-                "FROM scratch\n", encoding="utf-8"
-            )
-
-        with patch("luma.gitops.clone", side_effect=fake_clone), patch(
-            "luma.gitops.head_commit", return_value="abc123"
-        ), patch("luma.agent._docker_binary", return_value="docker"), patch(
-            "luma.agent._docker_buildx_available", return_value=True
-        ), patch(
-            "luma.agent._ensure_buildx_builder", return_value="luma-builder"
-        ), patch(
-            "luma.agent._docker_buildx_build",
-            return_value="registry.internal/acme/app:abc123",
-        ):
-            result = build_image(
-                {
-                    "repoUrl": "https://github.com/acme/app.git",
-                    "registryHost": "registry.internal",
-                    "pushHost": "registry.internal",
-                    "repo": "acme/app",
-                    "composeSidecar": "deploy/luma.compose.staging.yml",
-                }
-            )
-
-        self.assertEqual(result["kind"], "compose")
-        self.assertEqual(
-            result["composeSidecar"], "deploy/luma.compose.staging.yml"
-        )
-        self.assertIn("name: app-staging", result["manifest"])
-        self.assertNotIn("name: production", result["manifest"])
 
     def test_control_legacy_remote_sidecar_import_returns_retirement_error(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

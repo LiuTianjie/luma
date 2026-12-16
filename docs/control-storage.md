@@ -178,14 +178,7 @@ coverage or active tasks block cleanup rather than broadening the deletion
 scope. This flow does not clean temporary workspaces, BuildKit/Trivy caches,
 Registry blobs, secrets or application volumes.
 
-Registry has its own retention policy and protected deletion/GC flow. Its
-default mode is `recommend`, marking unreferenced images as cleanup candidates
-after 7 consecutive observed unused days, with a seven-day recovery window
-before GC (see [Registry cleanup candidates](operations.md#registry-cleanup-candidates)).
-Automatic deletion requires explicit `enforce` configuration; changing Control
-history retention does not enable it. Registry manifest deletion and physical
-blob garbage collection are separate steps, and shared layers can remain in use
-by retained images.
+External OCI container registries (such as ACR, GHCR, or Gitea) manage their own image retention and garbage collection; Control stores only encrypted pull credentials (`luma registry login`).
 
 ## Existing installations: legacy state import
 

@@ -158,7 +158,7 @@ def render_metrics(state: dict[str, Any], *, now: float | None = None, compose_j
             if "memoryUsageBytes" in total:
                 emit("luma_service_memory_bytes", "Observed container memory usage, summed per service and node.", total["memoryUsageBytes"], dimensions)
 
-    for collection, kind in (("agentTasks", "agent"), ("builderTasks", "builder"), ("buildRuns", "build")):
+    for collection, kind in (("agentTasks", "agent"), ("buildRuns", "build")):
         tasks = state.get(collection) if isinstance(state.get(collection), dict) else {}
         for status in ("queued", "running"):
             matching = [item for item in tasks.values() if isinstance(item, dict) and item.get("status") == status]

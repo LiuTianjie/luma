@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import base64
 import concurrent.futures
+import contextvars
 import copy
 import errno
 import functools
@@ -44,8 +46,8 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 import yaml
 
-from ..registry_access import join_insecure_registries, registry_host_allows_http
-from ..build_capabilities import NATIVE_ARM_BUILD_CAPABILITY, REQUIRED_BUILD_CAPABILITY, REPOSITORY_BUILD_PLAN_CAPABILITY, native_arm_build_platform, normalize_build_capabilities, require_build_result_capabilities
+from ..registry_access import registry_host_allows_http
+from ..build_capabilities import NATIVE_ARM_BUILD_CAPABILITY, REQUIRED_BUILD_CAPABILITY, native_arm_build_platform, normalize_build_capabilities, require_build_result_capabilities
 from ..cloudflare import CloudflareClient
 from ..dns import delete_dns, sync_dns, with_dns_runtime
 from . import dns_zones, node_ingress, tailscale_key_expiry
@@ -63,7 +65,7 @@ from ..compose import (
     storage_summary,
 )
 from ..config import LumaConfig, load_config, save_config
-from ..compose_network import compose_network_image, macos_compose_ports, uses_macos_compose_network
+from ..compose_network import macos_compose_ports, uses_macos_compose_network
 from ..errors import LumaError
 from .build_events import append_build_run_events
 from .build_alert_details import result_fields as _build_alert_result_fields
@@ -96,17 +98,6 @@ from ..registry import (
     registry_host_from_image,
     registry_auth_for_image,
     registry_auth_matches_image,
-)
-from ..registry_management import (
-    INDEX_MEDIA_TYPES,
-    RegistryHttpClient,
-    apply_protection,
-    collect_state_image_references,
-    managed_image_reference,
-    normalize_policy,
-    scan_registry,
-    validate_digest,
-    validate_repository,
 )
 from ..render import named_volume_sources, render_tailscale_route, render_tcp_route, route_path, stack_path
 from ..regions import (
@@ -253,41 +244,10 @@ FLEET_UPDATE_RETRY_DELAY_SECONDS = 15
 _FLEET_UPDATE_THREADS: dict[str, threading.Thread] = {}
 _CONTROL_IMAGE_PREPARE_LOCK = threading.RLock()
 _CONTROL_IMAGE_PREPARE_THREADS: dict[str, threading.Thread] = {}
-_REGISTRY_SCAN_LOCK = threading.RLock()
-_REGISTRY_CACHE_LOCK = threading.RLock()
-_REGISTRY_SCAN_CACHE_MAX_ENTRIES = 256
-_REGISTRY_SCAN_CACHE: "OrderedDict[str, Any]" = OrderedDict()
-_REGISTRY_SCAN_EPOCHS: "OrderedDict[str, int]" = OrderedDict()
-_REGISTRY_BACKGROUND_SCAN_THREADS: dict[str, threading.Thread] = {}
-_REGISTRY_MAINTENANCE_LOCK = threading.RLock()
-_REGISTRY_AUTOMATION_LOCK = threading.RLock()
-_REGISTRY_AUTOMATION_THREAD: threading.Thread | None = None
-_REGISTRY_AUTOMATION_WAKE = threading.Event()
-_REGISTRY_AUTOMATION_STOP = threading.Event()
 # Active build/deploy execution cannot be blindly replayed after restart.
 # Persist its owning Control process so a replacement can close interrupted
 # attempts. Unstarted management queue entries are durable and resume separately.
 _CONTROL_PROCESS_INSTANCE_ID = f"control-{secrets.token_hex(16)}"
-
-
-def _set_registry_scan_cache(cache_key: str, value: Any) -> None:
-    key = str(cache_key)
-    _REGISTRY_SCAN_CACHE.pop(key, None)
-    _REGISTRY_SCAN_CACHE[key] = value
-    while len(_REGISTRY_SCAN_CACHE) > _REGISTRY_SCAN_CACHE_MAX_ENTRIES:
-        oldest = next(iter(_REGISTRY_SCAN_CACHE))
-        _REGISTRY_SCAN_CACHE.pop(oldest, None)
-
-
-def _bump_registry_scan_epoch(cache_key: str) -> int:
-    key = str(cache_key)
-    epoch = _REGISTRY_SCAN_EPOCHS.get(key, 0) + 1
-    _REGISTRY_SCAN_EPOCHS.pop(key, None)
-    _REGISTRY_SCAN_EPOCHS[key] = epoch
-    while len(_REGISTRY_SCAN_EPOCHS) > _REGISTRY_SCAN_CACHE_MAX_ENTRIES:
-        oldest = next(iter(_REGISTRY_SCAN_EPOCHS))
-        _REGISTRY_SCAN_EPOCHS.pop(oldest, None)
-    return epoch
 
 
 class _NodeAgentLeaseWaiters:
@@ -884,7 +844,9 @@ def _node_record_is_declared_builder(record: Dict[str, Any]) -> bool:
     )
 
 
-def _build_node_records(state: Dict[str, Any], *, require_ready: bool = True) -> list[Dict[str, Any]]:
+def _build_node_records(
+    state: Dict[str, Any], *, require_ready: bool = True, required_capability: str | None = "control-image-mirror-v1"
+) -> list[Dict[str, Any]]:
     nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
     declared = _declared_build_node_names(state)
     if not declared and DEFAULT_BUILD_NODE_NAME in nodes:
@@ -894,7 +856,7 @@ def _build_node_records(state: Dict[str, Any], *, require_ready: bool = True) ->
         record = _node_record_for_name(nodes, name)
         if not isinstance(record, dict):
             continue
-        if require_ready and not _node_agent_is_ready(record, required_capability="docker-build"):
+        if require_ready and not _node_agent_is_ready(record, required_capability=required_capability):
             continue
         item = dict(record)
         item["name"] = name
@@ -902,168 +864,21 @@ def _build_node_records(state: Dict[str, Any], *, require_ready: bool = True) ->
     return records
 
 
-def _require_build_node(state: Dict[str, Any], node_name: str, *, purpose: str) -> str:
+def _require_build_node(
+    state: Dict[str, Any], node_name: str, *, purpose: str, required_capability: str | None = "control-image-mirror-v1"
+) -> str:
     value = str(node_name or "").strip()
     if not value:
         raise LumaError("buildNode is required")
-    allowed = {str(record.get("name") or "").strip() for record in _build_node_records(state, require_ready=True)}
+    allowed = {
+        str(record.get("name") or "").strip()
+        for record in _build_node_records(state, require_ready=True, required_capability=required_capability)
+    }
     if value not in allowed:
         declared = _declared_build_node_names(state)
         suffix = f" Declared build nodes: {', '.join(declared)}." if declared else " No build nodes are declared."
-        raise LumaError(f"{purpose} must target a declared, ready builder node with docker-build capability: {value}.{suffix}")
+        raise LumaError(f"{purpose} must target a declared, ready builder node: {value}.{suffix}")
     return value
-
-
-def _require_builder_capabilities(record: Dict[str, Any], node_name: str, required: list[str]) -> None:
-    missing = [cap for cap in required if not _node_agent_is_ready(record, required_capability=cap)]
-    if missing:
-        raise LumaError(
-            f"builder {node_name} does not support required build capabilities: {', '.join(missing)}; "
-            "update the builder node agent before building"
-        )
-
-
-def _has_native_builder_choices(state: Dict[str, Any]) -> bool:
-    return len({
-        platform for record in _build_node_records(state, require_ready=False)
-        if (platform := _container_platform_for_node(record))
-    }) > 1
-
-
-def _active_agent_task_owners(state: Dict[str, Any]) -> Dict[str, str]:
-    tasks = _agent_tasks(state)
-    owners: Dict[str, str] = {}
-    active = sorted(
-        (
-            task
-            for _task_id, task in _agent_task_items_with_status(tasks, {"queued", "running"})
-            if isinstance(task, dict)
-        ),
-        key=lambda t: (t.get("createdAt", 0), t.get("id", "")),
-    )
-    for task in active:
-        node = str(task.get("nodeName") or "")
-        if node:
-            owners.setdefault(node, str(task.get("buildRunId") or task.get("id") or ""))
-    return owners
-
-
-def _busy_build_nodes(state: Dict[str, Any], *, exclude_run: str = "") -> set[str]:
-    return {
-        node
-        for node, owner in _active_agent_task_owners(state).items()
-        if not exclude_run or owner != exclude_run
-    }
-
-
-BUILD_AFFINITY_LIMIT = 500
-
-
-def _build_affinity_seconds() -> int:
-    """How long pooled builds wait for the builder that holds their warm cache."""
-    try:
-        return max(int(os.environ.get("LUMA_BUILD_AFFINITY_WAIT_SECONDS", "20")), 0)
-    except ValueError as exc:
-        raise LumaError("LUMA_BUILD_AFFINITY_WAIT_SECONDS must be a non-negative integer") from exc
-
-
-def _build_affinity_node(state: Dict[str, Any], project_key: str) -> str:
-    affinity = state.get("buildAffinity") if isinstance(state.get("buildAffinity"), dict) else {}
-    entry = affinity.get(project_key) if project_key else None
-    return str(entry.get("node") or "") if isinstance(entry, dict) else ""
-
-
-def _remember_build_affinity(state: Dict[str, Any], project_key: str, node: str) -> None:
-    """Remember where a project last built, so its BuildKit cache is reused."""
-    if not project_key or not node:
-        return
-    affinity = state.get("buildAffinity") if isinstance(state.get("buildAffinity"), dict) else {}
-    affinity[project_key] = {"node": node, "at": int(time.time())}
-    if len(affinity) > BUILD_AFFINITY_LIMIT:
-        oldest = sorted(affinity, key=lambda key: int((affinity[key] or {}).get("at") or 0))
-        for key in oldest[:len(affinity) - BUILD_AFFINITY_LIMIT]:
-            affinity.pop(key, None)
-    state["buildAffinity"] = affinity
-
-
-def _build_pool_enabled(state: Dict[str, Any], body: Dict[str, Any]) -> bool:
-    """Pooling needs registry endpoints that every builder reaches identically."""
-    config = _build_config(state)
-    registry_host = str(body.get("registryHost") or config.get("registryHost") or "").strip()
-    push_host = str(body.get("pushHost") or config.get("pushHost") or "localhost:5000").strip()
-    push_hostname = urllib.parse.urlsplit("//" + push_host).hostname
-    return bool(registry_host) and push_hostname not in {"localhost", "127.0.0.1", "::1"}
-
-
-def _rank_build_candidates(
-    state: Dict[str, Any], records: list[Dict[str, Any]], *, project_key: str, prefer_idle: bool, exclude_run: str = ""
-) -> list[str]:
-    """Order builders best first: ready, then warm cache (or idle), then default.
-
-    Builds prefer the project's previous builder over an idle one: the lease
-    gives the warm builder a short head start before any idle candidate may
-    take the work. Planning only clones, so it prefers whatever is idle.
-    """
-    default = str(_build_config(state).get("defaultNode") or DEFAULT_BUILD_NODE_NAME)
-    warm = _build_affinity_node(state, project_key)
-    busy = _busy_build_nodes(state, exclude_run=exclude_run)
-
-    def rank(record: Dict[str, Any]) -> tuple:
-        name = str(record.get("name") or "")
-        ready = _node_agent_is_ready(record, required_capability="docker-build")
-        cache = (name != warm, name in busy) if not prefer_idle else (name in busy, name != warm)
-        return (not ready, *cache, name != default, name)
-
-    return [str(record.get("name")) for record in sorted(records, key=rank)]
-
-
-def _compatible_build_records(state: Dict[str, Any], required: list[str]) -> list[Dict[str, Any]]:
-    needed = set(["docker-build", *required])
-    return [record for record in _build_node_records(state, require_ready=False)
-            if needed.issubset((record.get("agent") or {}).get("capabilities") or [])]
-
-
-def _native_build_candidates(
-    state: Dict[str, Any], platforms: list[str], *, fallback: str, required: list[str], project_key: str = "",
-    exclude_run: str = "",
-) -> tuple[list[str], bool]:
-    # Any ARM output makes a native ARM builder mandatory, even when the same
-    # request also builds AMD64 images. Only non-ARM builds may use a fallback.
-    arm_platform = native_arm_build_platform(platforms)
-    if not arm_platform and len(platforms) != 1:
-        return [fallback], False
-    native_platform = arm_platform or platforms[0]
-    native = [record for record in _build_node_records(state, require_ready=False)
-              if (native_arm_build_platform([_container_platform_for_node(record)]) or _container_platform_for_node(record)) == native_platform]
-    if not native:
-        if arm_platform:
-            raise LumaError(f"no declared native builder for {arm_platform}; register an ARM builder such as arm64-builder; ARM emulation is disabled")
-        return [fallback], False
-    needed = set(["docker-build", *required])
-    compatible = [record for record in native if needed.issubset((record.get("agent") or {}).get("capabilities") or [])]
-    if not compatible:
-        raise LumaError(f"native builders for {native_platform} need an agent update supporting {', '.join(required)}")
-    # Retain offline native builders in the plan: the durable queue waits for
-    # one to return instead of silently falling back to architecture emulation.
-    return _rank_build_candidates(state, compatible, project_key=project_key, prefer_idle=False, exclude_run=exclude_run), True
-
-
-def _select_native_build_node(
-    state: Dict[str, Any], platforms: list[str], *, fallback: str, required: list[str]
-) -> tuple[str, bool]:
-    names, native = _native_build_candidates(state, platforms, fallback=fallback, required=required)
-    return names[0], native
-
-
-def _checked_repository_build_plan(result: Dict[str, Any]) -> Dict[str, Any]:
-    require_build_result_capabilities(result, [REPOSITORY_BUILD_PLAN_CAPABILITY], owner="Builder")
-    commit = str(result.get("commit") or "")
-    platforms = result.get("platforms")
-    if (result.get("kind") != "build-plan" or not re.fullmatch(r"[0-9a-f]{40}", commit)
-            or not isinstance(platforms, list) or len(platforms) > 32
-            or any(not isinstance(value, str) or not re.fullmatch(r"[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9]+)?", value) for value in platforms)):
-        raise LumaError("Builder returned an invalid repository build plan")
-    return {"commit": commit, "platforms": sorted(set(platforms))}
 
 
 def _agent_tasks(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -1856,19 +1671,10 @@ def _poll_node_agent_lease_once(
                          if isinstance(task, dict) and task.get("status") == "running"}
         if canonical_node_name in running_nodes:
             return None, changed
-        owners: Dict[str, str] | None = None
         for task_id, task in sorted(_agent_task_items_with_status(tasks, {"queued"})):
             if not isinstance(task, dict) or task.get("status") != "queued":
                 continue
-            pooled = not task.get("nodeName") and isinstance(task.get("poolCandidates"), list)
-            if pooled:
-                # A shared builder pool: the first eligible candidate to
-                # poll binds the task to itself in this transaction.
-                if owners is None:
-                    owners = _active_agent_task_owners(state)
-                if not _pool_lease_eligible(state, task, canonical_node_name, running_nodes, now, owners):
-                    continue
-            elif task.get("nodeName") != canonical_node_name:
+            if task.get("nodeName") != canonical_node_name:
                 continue
             required_capabilities_raw = task.get("requiredCapabilitiesAny")
             required_capabilities = tuple(
@@ -1881,27 +1687,6 @@ def _poll_node_agent_lease_once(
                 continue
             if not required_capabilities and required_capability and not _node_agent_is_ready(record, required_capability=required_capability):
                 continue
-            if task.get("action") == "build-image":
-                try:
-                    required = sorted(set(normalize_build_capabilities((task.get("payload") or {}).get("requireBuildCapabilities")) + [NATIVE_ARM_BUILD_CAPABILITY]))
-                    _require_builder_capabilities(record, canonical_node_name, required)
-                    task.setdefault("payload", {})["requireBuildCapabilities"] = required
-                except LumaError as exc:
-                    if pooled:
-                        continue  # Another candidate may still run it.
-                    task.update(status="failed", message=str(exc), result={}, completedAt=now, updatedAt=now)
-                    changed = True
-                    continue
-            if pooled:
-                by_node = task.pop("payloadByNode", None)
-                node_payload = by_node.get(canonical_node_name) if isinstance(by_node, dict) else None
-                task.setdefault("payload", {}).update(node_payload if isinstance(node_payload, dict) else {})
-                task["nodeName"] = canonical_node_name
-                run = _build_runs(state).get(str(task.get("buildRunId") or "")) if task.get("buildRunId") else None
-                if isinstance(run, dict):
-                    run["buildNode"] = canonical_node_name
-                    run.setdefault("request", {})["buildNode"] = canonical_node_name
-                    run["updatedAt"] = now
             task["status"] = "running"
             task["leasedAt"] = now
             task["updatedAt"] = now
@@ -2104,7 +1889,7 @@ def _agent_task_lease_payload(state: Dict[str, Any], task: Dict[str, Any]) -> Di
         registry_auth = registry_auth_for_image(registries, image)
         if registry_auth:
             payload["registryAuth"] = registry_auth
-    if task.get("action") in {"mirror-control-image", "mirror-system-image"} and not payload.get("registryAuth"):
+    if task.get("action") == "mirror-control-image" and not payload.get("registryAuth"):
         # Registry credentials are leased ephemerally to the agent. They must
         # never be persisted in agentTasks/control-image operation records.
         push_image = str(payload.get("pushImage") or "")
@@ -2112,52 +1897,11 @@ def _agent_task_lease_payload(state: Dict[str, Any], task: Dict[str, Any]) -> Di
         registry_auth = registry_auth_for_image(registries, push_image)
         if registry_auth:
             payload["registryAuth"] = registry_auth
-    if task.get("action") == "cache-runtime-image":
-        # Source and destination credentials are independently leased.  A
-        # private external image must be readable by the Builder without ever
-        # persisting its password in agentTasks, while an authenticated
-        # internal registry may require a different write credential.
-        registries = state.get("registries") if isinstance(state.get("registries"), dict) else {}
-        source_image = str(payload.get("sourceImage") or "")
-        push_image = str(payload.get("pushImage") or "")
-        source_auth = registry_auth_for_image(registries, source_image)
-        destination_auth = registry_auth_for_image(registries, push_image)
-        if source_auth:
-            payload["sourceRegistryAuth"] = source_auth
-        if destination_auth:
-            payload["destinationRegistryAuth"] = destination_auth
     if task.get("action") == "join-nomad" and not payload.get("tailscaleAuthKey"):
         secrets_state = state.get("secrets") if isinstance(state.get("secrets"), dict) else {}
         tailscale_authkey = str(secrets_state.get("TAILSCALE_AUTHKEY") or "") or os.environ.get("TAILSCALE_AUTHKEY") or ""
         if tailscale_authkey:
             payload["tailscaleAuthKey"] = tailscale_authkey
-    if task.get("action") == "build-image":
-        # Inject credentials at lease time so they are never persisted in
-        # agentTasks state (see also resolve-docker-image / join-nomad above).
-        if not payload.get("gitToken"):
-            git_token = ""
-            provider_id = str(payload.get("gitProviderId") or "").strip()
-            if provider_id:
-                git_providers = state.get("gitProviders") if isinstance(state.get("gitProviders"), dict) else {}
-                provider = git_providers.get(provider_id)
-                if isinstance(provider, dict):
-                    git_token = str(provider.get("token") or "")
-                    git_username = str(provider.get("username") or "").strip()
-                    if git_username and not payload.get("gitUsername"):
-                        payload["gitUsername"] = git_username
-            elif not git_token:
-                secrets_state = state.get("secrets") if isinstance(state.get("secrets"), dict) else {}
-                git_token = str(secrets_state.get("GITHUB_TOKEN") or "") or os.environ.get("GITHUB_TOKEN") or ""
-            if git_token:
-                payload["gitToken"] = git_token
-        if not payload.get("registryAuth"):
-            push_host = str(payload.get("pushHost") or "")
-            repo = str(payload.get("repo") or "")
-            if push_host and repo:
-                registries = state.get("registries") if isinstance(state.get("registries"), dict) else {}
-                registry_auth = registry_auth_for_image(registries, f"{push_host}/{repo}:latest")
-                if registry_auth:
-                    payload["registryAuth"] = registry_auth
     return payload
 
 
@@ -2303,136 +2047,16 @@ def _run_node_agent_task(
     progress: Callable[[dict[str, str]], None] | None = None,
     build_run_id: str = "",
     progress_batch: Callable[[list[dict[str, str]]], None] | None = None,
-    pool: list[str] | None = None,
-    payload_by_node: Dict[str, Dict[str, Any]] | None = None,
-    affinity_seconds: int = 0,
 ) -> Dict[str, Any]:
-    """Run one agent task; with several ``pool`` candidates, any may lease it.
-
-    A pooled result carries ``agentNode``: the builder that actually ran it.
-    """
-    names = [str(name) for name in (pool or []) if str(name or "").strip()]
-    if len(names) > 1:
-        task_id = _queue_pooled_agent_task(
-            state, names, action, payload, payload_by_node=payload_by_node or {},
-            required_capability=required_capability, build_run_id=build_run_id,
-            affinity_seconds=affinity_seconds,
-        )
-        step = _agent_task_progress_step_name(action)
-
-        def leased(node: str) -> None:
-            _emit_progress(progress, {"name": step, "status": "progress", "message": f"Leased by builder {node}"})
-
-        result = _wait_node_agent_task(task_id, "builder pool " + ",".join(names), action, timeout=timeout,
-                                       progress=progress, progress_batch=progress_batch, on_leased=leased)
-        from .state import load_entity
-        task = load_entity("agentTasks", task_id)
-        return {**result, "agentNode": str((task or {}).get("nodeName") or "")}
-    node = names[0] if names else node_name
-    if payload_by_node and node in payload_by_node:
-        payload = {**payload, **payload_by_node[node]}
     task_id = _queue_node_agent_task(
         state,
-        node,
+        node_name,
         action,
         payload,
         required_capability=required_capability,
         build_run_id=build_run_id,
     )
-    return _wait_node_agent_task(task_id, node, action, timeout=timeout, progress=progress, progress_batch=progress_batch)
-
-
-def _queue_pooled_agent_task(
-    state: Dict[str, Any],
-    candidates: list[str],
-    action: str,
-    payload: Dict[str, Any],
-    *,
-    payload_by_node: Dict[str, Dict[str, Any]],
-    required_capability: str | None,
-    build_run_id: str = "",
-    affinity_seconds: int = 0,
-) -> str:
-    """Queue work for the first compatible candidate agent that leases it.
-
-    The task names no node until a lease binds it. Node-specific payload
-    fields (egress proxy, registry host) are resolved per candidate here and
-    merged at lease time; credentials are still injected only at lease.
-    """
-    if action == "build-image":
-        payload = {**payload, "requireBuildCapabilities": sorted(set(
-            normalize_build_capabilities(payload.get("requireBuildCapabilities")) + [NATIVE_ARM_BUILD_CAPABILITY]
-        ))}
-    task_id = f"task-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
-
-    def mutate(current: Dict[str, Any]) -> None:
-        nodes = current.get("nodes") if isinstance(current.get("nodes"), dict) else {}
-        ready = [name for name in candidates
-                 if isinstance(record := _node_record_for_name(nodes, name), dict)
-                 and _node_agent_is_ready(record, required_capability=required_capability)]
-        if not ready:
-            raise LumaError(f"no node agent is ready in builder pool: {', '.join(candidates)}")
-        now = int(time.time())
-        task = {
-            "id": task_id,
-            "nodeName": "",
-            "poolCandidates": list(candidates),
-            "poolAffinitySeconds": max(int(affinity_seconds), 0),
-            "payloadByNode": {name: dict(payload_by_node.get(name) or {}) for name in candidates},
-            "action": action,
-            "payload": dict(payload),
-            "progress": [],
-            "progressOffset": 0,
-            "status": "queued",
-            "createdAt": now,
-            "updatedAt": now,
-        }
-        if required_capability:
-            task["requiredCapability"] = required_capability
-        if build_run_id:
-            run = _build_runs(current).get(build_run_id)
-            if not isinstance(run, dict):
-                raise LumaError(f"build run not found: {build_run_id}")
-            if run.get("cancelRequestedAt") or str(run.get("status") or "") in {"canceling", "canceled", "failed"}:
-                raise LumaError("build canceled")
-            task["buildRunId"] = build_run_id
-            run["agentTaskId"] = task_id
-            run["buildCandidates"] = list(candidates)
-            run["updatedAt"] = now
-        _agent_tasks(current)[task_id] = task
-
-    _mutate_control_state(mutate)
-    _notify_node_agent_lease(*candidates)
-    return task_id
-
-
-def _pool_lease_eligible(
-    state: Dict[str, Any], task: Dict[str, Any], node: str, running_nodes: set[str], now: int,
-    owners: Dict[str, str] | None = None,
-) -> bool:
-    """Let a better-ranked idle candidate take pooled work first.
-
-    A builder that queue admission promised to other work never takes pooled
-    work. Rank order encodes cache affinity: a lower-ranked agent may lease
-    once every better candidate is offline or busy, or after the affinity
-    window, which also bounds the wait on a ready agent that does not poll.
-    """
-    pool = [str(name) for name in task.get("poolCandidates") or []]
-    if node not in pool:
-        return False
-    owner = (owners or {}).get(node)
-    if owner and owner not in {str(task.get("buildRunId") or ""), str(task.get("id") or "")}:
-        return False
-    rank = pool.index(node)
-    if rank == 0 or now - int(task.get("createdAt") or now) >= int(task.get("poolAffinitySeconds") or 0):
-        return True
-    nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-    capability = str(task.get("requiredCapability") or "") or None
-    for better in pool[:rank]:
-        record = _node_record_for_name(nodes, better)
-        if isinstance(record, dict) and _node_agent_is_ready(record, required_capability=capability) and better not in running_nodes:
-            return False
-    return True
+    return _wait_node_agent_task(task_id, node_name, action, timeout=timeout, progress=progress, progress_batch=progress_batch)
 
 
 def _queue_node_agent_task(
@@ -2444,10 +2068,6 @@ def _queue_node_agent_task(
     required_capability: str | None = None,
     build_run_id: str = "",
 ) -> str:
-    if action == "build-image":
-        payload = {**payload, "requireBuildCapabilities": sorted(set(
-            normalize_build_capabilities(payload.get("requireBuildCapabilities")) + [NATIVE_ARM_BUILD_CAPABILITY]
-        ))}
     task_id = f"task-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
 
     def mutate(current: Dict[str, Any]) -> None:
@@ -2462,9 +2082,6 @@ def _queue_node_agent_task(
                 f"status={_node_agent_status(record)}, os={agent.get('os') or 'unknown'}, "
                 f"capabilities={','.join(str(value) for value in agent.get('capabilities') or []) or '-'}"
             )
-        if action == "build-image":
-            required = normalize_build_capabilities(payload.get("requireBuildCapabilities"))
-            _require_builder_capabilities(record, node_name, required)
         now = int(time.time())
         task = {
             "id": task_id,
@@ -2586,12 +2203,8 @@ def _agent_task_wait_deadline(
 
 
 def _agent_task_progress_step_name(action: str) -> str:
-    if action == "build-image":
-        return "Build image"
     if action == "diagnose-docker-pull":
         return "Docker pull"
-    if action == "cache-runtime-image":
-        return "Cache image on Builder"
     return "Agent task"
 
 
@@ -2755,8 +2368,6 @@ def handle_dashboard(token: str, *, scope: str = "full", app: str = "", query: D
     storage = _dashboard_storage(services) if scope in {"full", "storage", "deploy", "application"} else {}
     public_services = [_public_dashboard_service(item) for item in services]
     issues = _dashboard_issues(nodes, public_services) if scope in {"full", "overview"} else []
-    if scope in {"full", "overview"}:
-        issues.extend(_registry_dashboard_issues(state))
     issues.sort(key=lambda item: (0 if item.get("severity") == "critical" else 1, str(item.get("target") or "")))
 
     # Keep first-install guidance explicit and secret-free.  These checks only
@@ -2766,7 +2377,8 @@ def handle_dashboard(token: str, *, scope: str = "full", app: str = "", query: D
     tailscale_key = os.environ.get("TAILSCALE_AUTHKEY") or secrets.get("TAILSCALE_AUTHKEY")
     egress_url = os.environ.get("EGRESS_SUBSCRIPTION_URL") or secrets.get("EGRESS_SUBSCRIPTION_URL")
     build_config = _build_config(state)
-    registry_configured = bool(str(build_config.get("registryHost") or "").strip() and str(build_config.get("pushHost") or "").strip())
+    registries_cfg = state.get("registries") if isinstance(state.get("registries"), dict) else {}
+    registry_configured = bool(registries_cfg or str(build_config.get("localRegistryHost") or "").strip())
     readiness = {
         "dns": {
             "ready": not dns_missing,
@@ -2993,15 +2605,13 @@ def handle_dashboard_setup_check(token: str, body: Dict[str, Any] | None = None)
             return f"Egress subscription is reachable ({proxy_count} usable proxy(s))"
         check("egress", False, verify_egress)
 
-    def verify_registry() -> str:
-        spec = _managed_registry_spec(state)
-        _managed_registry_client(state, spec).request("GET", "/v2/")
-        return f"Registry reachable at {spec['host']}"
-    try:
-        verify_registry()
-        checks["registry"] = {"status": "ready", "required": False, "detail": "Managed registry is reachable"}
-    except Exception as exc:
-        checks["registry"] = {"status": "skipped", "required": False, "detail": str(exc)[:500]}
+    registries_cfg = state.get("registries") if isinstance(state.get("registries"), dict) else {}
+    local_registry = str(_build_config(state).get("localRegistryHost") or "").strip()
+    if registries_cfg or local_registry:
+        hosts = sorted({str(k) for k in registries_cfg} | ({local_registry} if local_registry else set()))
+        checks["registry"] = {"status": "ready", "required": False, "detail": f"External registries configured: {', '.join(hosts)}"}
+    else:
+        checks["registry"] = {"status": "skipped", "required": False, "detail": "No external private registry configured"}
 
     result = {"checkedAt": now, "checks": checks}
     def persist(current: Dict[str, Any]) -> None:
@@ -3126,42 +2736,6 @@ def handle_build_run_get(token: str, build_id: str, query: Dict[str, Any] | None
     return redact_document(result)
 
 
-def _build_run_agent_task(
-    state: Dict[str, Any], run: Dict[str, Any]
-) -> tuple[str, Dict[str, Any] | None]:
-    tasks = _agent_tasks(state)
-    linked_id = str(run.get("agentTaskId") or "")
-    linked = tasks.get(linked_id)
-    if linked_id and isinstance(linked, dict):
-        return linked_id, linked
-
-    # Build runs created by older Control versions were not linked to their
-    # node-agent task. Match only the same source/node and a very small creation
-    # window so an upgraded manager can still cancel an in-flight legacy build
-    # without ever touching a different repository import.
-    source = str(run.get("source") or "")
-    node_name = str(run.get("buildNode") or "")
-    created_at = int(run.get("createdAt") or 0)
-    candidates: list[tuple[int, int, str, Dict[str, Any]]] = []
-    for task_id, task in tasks.items():
-        if not isinstance(task, dict) or str(task.get("action") or "") != "build-image":
-            continue
-        payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
-        if node_name and str(task.get("nodeName") or "") != node_name:
-            continue
-        if source and str(payload.get("repoUrl") or "") != source:
-            continue
-        task_created_at = int(task.get("createdAt") or 0)
-        distance = abs(task_created_at - created_at)
-        if created_at and task_created_at and distance > 30:
-            continue
-        candidates.append((distance, -task_created_at, str(task_id), task))
-    if not candidates:
-        return "", None
-    _distance, _created, task_id, task = min(candidates, key=lambda item: item[:3])
-    return task_id, task
-
-
 def _build_run_cancel_requested(build_id: str) -> bool:
     run = load_entity("buildRuns", build_id)
     return isinstance(run, dict) and (bool(run.get("cancelRequestedAt")) or str(run.get("status") or "") in {"canceling", "canceled", "failed"})
@@ -3192,15 +2766,6 @@ def handle_deployment_history_get(token: str, event_id: str, query: Dict[str, An
     _require_history_token(token)
     from ..secret_redaction import redact_document
     return redact_document(control_history.get_deployment(event_id, query))
-
-
-def _build_run_retry_overrides(body: Dict[str, Any] | None) -> Dict[str, Any]:
-    if not isinstance(body, dict):
-        return {}
-    overrides: Dict[str, Any] = {}
-    if body.get("envSecrets") is not None:
-        overrides["envSecrets"] = _request_env_secrets(body)
-    return overrides
 
 
 def handle_build_run_retry(
@@ -3679,7 +3244,7 @@ def handle_node_register(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
         "region": record["name"],
         "egress": record.get("egress") or "",
         "egressProxy": egress_proxy,
-        "insecureRegistries": join_insecure_registries(state),
+        "insecureRegistries": [],
         "nomadRpcAddr": nomad_rpc_addr,
         "nomadServerAddr": nomad_rpc_addr,
         "nomadSecurity": security,
@@ -3932,15 +3497,6 @@ def handle_node_nomad_join(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
     }
     if egress_proxy:
         payload["egressProxy"] = egress_proxy
-    registries = join_insecure_registries(state)
-    if registries:
-        payload["insecureRegistries"] = registries
-        _guard_manager_docker_daemon_change(state, node_name)
-        for capability in ("nomad-join-registry-v1", "managed-registry-access-v2"):
-            if not _node_agent_is_ready(record, required_capability=capability):
-                raise LumaError(f"node {node_name} requires an upgraded agent with {capability} before Nomad join")
-        # Fresh nodes may not have Docker or Tailscale yet. The join task owns
-        # installing them before the shared registry check and Nomad startup.
 
     result = _run_node_agent_task(
         state,
@@ -4123,10 +3679,6 @@ def handle_node_public_ingress(token: str, body: Dict[str, Any]) -> Dict[str, An
     from ..bootstrap import _acme_email, _traefik_image
 
     image = _traefik_image(config)
-    build = _build_config(state)
-    if str(build.get("registryHost") or "").strip() and str(build.get("pushHost") or "").strip():
-        # Same rule as every workload: target nodes pull only from Builder Registry.
-        image = str(_cache_runtime_image_on_builder(config, state, image, platform=platform)["deployed"])
     job = render_node_traefik_job(
         node=node_name,
         image=image,
@@ -4135,7 +3687,6 @@ def handle_node_public_ingress(token: str, body: Dict[str, Any]) -> Dict[str, An
         nomad_addr="http://127.0.0.1:4646",
         registry_auth=_registry_auth_for_image(state, image),
     )
-    _ensure_job_managed_registry_access(config, state, str(job))
     job_json = _prepare_nomad_workload_security(config, state, str(job))
     stack_target = _node_traefik_stack_target(config, config_path, job_id)
     stack_target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -4884,35 +4435,6 @@ def handle_local_build_fail(token: str, build_id: str, body: Dict[str, Any]) -> 
     return {**handle_build_run_get(token, build_id), "replayed": False}
 
 
-def _build_run_progress(
-    build_run_id: str, progress: Callable[[dict[str, str]], None] | None
-) -> tuple[Callable[[dict[str, str]], None], Callable[[list[dict[str, str]]], None]]:
-    def run_progress(event: dict[str, str]) -> None:
-        if event.get("status") == "start" and _build_run_cancel_requested(build_run_id):
-            raise LumaError("build canceled")
-        _append_build_run_event(build_run_id, event)
-        _emit_progress(progress, event)
-
-    def run_progress_batch(events: list[dict[str, str]]) -> None:
-        append_build_run_events(build_run_id, events, message_limit=BUILD_RUN_MESSAGE_LIMIT)
-        for event in events:
-            _emit_progress(progress, event)
-
-    return run_progress, run_progress_batch
-
-
-def _ready_build_candidates(state: Dict[str, Any], names: list[str], required: list[str]) -> list[str]:
-    """Keep declared, ready builders that support ``required``, in rank order."""
-    allowed = {str(record.get("name") or "") for record in _build_node_records(state, require_ready=True)}
-    ready = []
-    for name in names:
-        record = _node_record_for_name(state.get("nodes") or {}, name)
-        if name in allowed and isinstance(record, dict) and all(
-                _node_agent_is_ready(record, required_capability=cap) for cap in required):
-            ready.append(name)
-    return ready
-
-
 def handle_build_deploy(
     token: str,
     body: Dict[str, Any],
@@ -5076,119 +4598,6 @@ def _reconcile_allocations_after_docker_restart(
 
 
 
-def _ensure_nodes_managed_registry_access(
-    state: Dict[str, Any],
-    node_registries: Dict[str, set[str]],
-    *,
-    progress: Callable[[dict[str, str]], None] | None = None,
-) -> Dict[str, Any]:
-    """One daemon owner for explicit managed HTTP registries, never a fleet sweep."""
-    # Image preparation may outlive the heartbeat window. Keep the operation's
-    # registry policy, but validate targets against their current agent records.
-    state = {**state, "nodes": load_runtime_state().get("nodes") or {}}
-    allowed = set(join_insecure_registries(state))
-    nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-    plan: list[tuple[str, list[str], bool]] = []
-    # Validate the entire target set before any node may change configuration.
-    # Otherwise one upgraded node could be changed before discovering an older
-    # agent on the other eligible scheduling target.
-    for name, requested in sorted(node_registries.items()):
-        registries = sorted({normalize_registry_host(host) for host in requested})
-        if not registries:
-            continue
-        if set(registries) - allowed:
-            raise LumaError("registry access preflight accepts only Luma-managed HTTP registries")
-        record = _node_record_for_name(nodes, name)
-        if not isinstance(record, dict):
-            raise LumaError(f"managed registry target is not a registered Luma node: {name}")
-        if not _node_agent_is_ready(record, required_capability="managed-registry-access-v2"):
-            raise LumaError(
-                f"node {name} does not have a ready agent with managed-registry-access-v2; "
-                "upgrade the target node agent before deploying images from the managed HTTP registry"
-            )
-        plan.append((name, registries, _node_record_is_manager(record)))
-
-    completed: list[Dict[str, Any]] = []
-    for name, registries, check_only in plan:
-        event = {"name": f"Verify managed registry access on {name}", "status": "start", "message": ", ".join(registries)}
-        _emit_progress(progress, event)
-        try:
-            result = _run_node_agent_task(
-                state, name, "managed-registry-access",
-                {"registries": registries, "checkOnly": check_only},
-                timeout=360, required_capability="managed-registry-access-v2",
-            )
-            acknowledged = result.get("registries")
-            if (result.get("verified") is not True or not isinstance(acknowledged, list)
-                    or any(not isinstance(host, str) for host in acknowledged)
-                    or sorted(set(acknowledged)) != registries
-                    or not isinstance(result.get("changed"), bool)
-                    or not isinstance(result.get("dockerRestarted"), bool)):
-                raise LumaError("node agent did not confirm managed registry access; update the target node agent")
-            if check_only and (result.get("changed") or result.get("dockerRestarted")):
-                raise LumaError("manager registry access check must not change or restart Docker; use host-owned maintenance")
-            if result.get("affectedAllocationIds"):
-                raise LumaError("managed registry access unexpectedly affected running allocations; inspect the node before continuing")
-            receipt = {"node": name, **result}
-            completed.append(receipt)
-            _emit_progress(progress, {**event, "status": "ok", "message": str(result.get("message") or "Managed HTTP registry access verified")})
-        except LumaError as exc:
-            verified = ", ".join(str(item["node"]) for item in completed) or "none"
-            message = f"Managed registry access failed on {name}; already verified: {verified}. {exc}"
-            _emit_progress(progress, {**event, "status": "fail", "message": message})
-            raise LumaError(message) from exc
-    return {"nodes": completed, "message": "Managed HTTP registry access verified on: " + (", ".join(item[0] for item in plan) or "none required")}
-
-
-def _ensure_job_managed_registry_access(
-    config: Any, state: Dict[str, Any], job_json: str,
-    *, progress: Callable[[dict[str, str]], None] | None = None,
-) -> Dict[str, Any]:
-    """Inspect the final Docker images and real Nomad scheduling candidates."""
-    from .registry_targets import registry_task_groups, registry_candidate_nodes
-
-    groups = registry_task_groups(job_json, join_insecure_registries(state))
-    if not groups:
-        return {"nodes": [], "message": "No managed HTTP registry images require node configuration"}
-    state = {**state, "nodes": load_runtime_state().get("nodes") or {}}
-    api = NomadApi(nomad_addr(config, state), token=nomad_token(state))
-    inventory = api.request("GET", "/v1/nodes")
-    if not isinstance(inventory, list):
-        raise LumaError("cannot verify managed registry access: Nomad node inventory is unavailable")
-    detailed: list[Dict[str, Any]] = []
-    for node in inventory:
-        if not isinstance(node, dict) or str(node.get("Status") or "") != "ready":
-            continue
-        node_id = str(node.get("ID") or "").strip()
-        if not node_id:
-            raise LumaError("cannot verify managed registry access: a ready Nomad node has no ID")
-        detail = api.request("GET", f"/v1/node/{urllib.parse.quote(node_id, safe='')}")
-        if not isinstance(detail, dict) or str(detail.get("ID") or "") != node_id:
-            raise LumaError(f"cannot verify managed registry access: Nomad node details are invalid for {node_id}")
-        detailed.append(detail)
-    node_registries: Dict[str, set[str]] = {}
-    registered = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-    for group in groups:
-        candidates = registry_candidate_nodes(group, detailed)
-        if not candidates:
-            raise LumaError(
-                f"cannot verify managed registry access for group {group['name']}: "
-                "no ready Docker target matches the job placement; restore the target runtime before deploying"
-            )
-        for node in candidates:
-            meta = node.get("Meta") if isinstance(node.get("Meta"), dict) else {}
-            entry = _node_record_entry_for_name_or_id(registered, str(meta.get("luma_node_name") or ""), str(node["ID"]))
-            if entry is None:
-                raise LumaError(f"managed HTTP registry job can schedule on unregistered Nomad node {node['ID']}; join that node to Luma before deploying")
-            if _node_record_nomad_node_id(entry[1]) != str(node["ID"]):
-                raise LumaError(
-                    f"managed registry target identity mismatch for {entry[0]}: candidate {node['ID']} is not its current Nomad client; "
-                    "reconcile stale node registration before deploying"
-                )
-            node_registries.setdefault(entry[0], set()).update(group["registries"])
-    return _ensure_nodes_managed_registry_access(state, node_registries, progress=progress)
-
-
 def _protect_nomad_secrets(config: Any, state: Dict[str, Any], job_json: str) -> str:
     from ..secret_storage import enabled as encrypted_storage
     if not encrypted_storage():
@@ -5272,1717 +4681,6 @@ def _prepare_nomad_workload_security(config: Any, state: Dict[str, Any], job_jso
                 raise LumaError("storage owner did not verify the application mount permissions")
     authorize_application(job)
     return json.dumps(document, indent=2)
-
-
-def _require_registry_node(state: Dict[str, Any], node_name: str) -> Dict[str, Any]:
-    nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-    record = _node_record_for_name(nodes, node_name)
-    if not isinstance(record, dict):
-        raise LumaError(f"unknown Luma node: {node_name}")
-    agent = record.get("agent") if isinstance(record.get("agent"), dict) else {}
-    if str(agent.get("os") or "") != "linux" or not _node_agent_is_ready(
-        record, required_capability="docker-image"
-    ):
-        raise LumaError(
-            f"registry node must be a ready Linux node with docker-image capability: {node_name}"
-        )
-    return record
-
-
-def _mirror_registry_runtime_image(
-    state: Dict[str, Any],
-    config: LumaConfig,
-    source_image: str,
-    *,
-    progress: Callable[[dict[str, str]], None] | None = None,
-) -> str:
-    build = _build_config(state)
-    build_node = _require_build_node(
-        state,
-        str(build.get("defaultNode") or DEFAULT_BUILD_NODE_NAME),
-        purpose="registry system image mirror",
-    )
-    push_host = normalize_registry_host(str(build.get("pushHost") or ""))
-    pull_host = normalize_registry_host(str(build.get("registryHost") or ""))
-    tag = hashlib.sha256(source_image.encode("utf-8")).hexdigest()[:20]
-    push_image = f"{push_host}/luma-system/registry-runtime:{tag}"
-    destination_image = f"{pull_host}/luma-system/registry-runtime:{tag}"
-    insecure = registry_host_allows_http(state, push_host)
-    step = {
-        "name": "Mirror registry runtime image",
-        "status": "start",
-        "message": f"{source_image} via {build_node}",
-    }
-    _emit_progress(progress, step)
-    result = _run_node_agent_task(
-        state,
-        build_node,
-        "mirror-system-image",
-        {
-            "sourceImage": source_image,
-            "pushImage": push_image,
-            "destinationImage": destination_image,
-            "platform": "linux/amd64",
-            "proxy": _egress_proxy_for_node(config, state, build_node),
-            "insecure": insecure,
-            "timeout": 900,
-        },
-        timeout=960,
-        required_capability="system-image-mirror-v1",
-    )
-    digest = str(result.get("digest") or "").strip()
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-        raise LumaError("registry system image mirror returned no verified digest")
-    _emit_progress(
-        progress,
-        {
-            "name": "Mirror registry runtime image",
-            "status": "ok",
-            "message": digest,
-        },
-    )
-    return f"{destination_image}@{digest}"
-
-
-def _registry_basic_auth_labels(
-    service_name: str, username: str, password: str
-) -> list[str]:
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", username):
-        raise LumaError("registry username is invalid")
-    if len(password) < 32 or len(password) > 512:
-        raise LumaError("registry password must contain between 32 and 512 characters")
-    middleware = f"{slugify(service_name)}-auth"
-    verifier = base64.b64encode(
-        hashlib.sha1(password.encode("utf-8")).digest()
-    ).decode("ascii")
-    return [
-        f"traefik.http.middlewares.{middleware}.basicauth.users={username}:{{SHA}}{verifier}",
-        f"traefik.http.routers.{slugify(service_name)}.middlewares={middleware}",
-    ]
-
-
-def _verify_authenticated_registry(
-    domain: str, username: str, password: str, *, timeout: int = 300
-) -> Dict[str, Any]:
-    deadline = time.monotonic() + max(10, int(timeout))
-    authorization = base64.b64encode(
-        f"{username}:{password}".encode("utf-8")
-    ).decode("ascii")
-    last_error = ""
-    while time.monotonic() < deadline:
-        request = urllib.request.Request(
-            f"https://{domain}/v2/",
-            headers={"Authorization": f"Basic {authorization}"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                if int(response.status) == 200:
-                    return {"status": 200, "authenticated": True}
-                last_error = f"HTTP {response.status}"
-        except urllib.error.HTTPError as exc:
-            last_error = f"HTTP {exc.code}"
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            last_error = str(exc)
-        time.sleep(2)
-    raise LumaError(
-        f"authenticated registry endpoint did not become ready: {domain}: {last_error}"
-    )
-
-
-def _preload_registry_runtime_image(state: Dict[str, Any], service: ServiceSpec, registry_auth: Dict[str, str] | None) -> str:
-    if not service.node:
-        raise LumaError("Registry runtime image must be loaded on its pinned node before deployment")
-    payload: Dict[str, Any] = {"image": service.image, "forcePull": False, "platform": str(service.node_platform or "")}
-    if registry_auth:
-        payload["registryAuth"] = registry_auth
-    # The Registry may serve its own resolved image. Load that exact reference
-    # while its old allocation is still running; failure must precede job write
-    # and submission. This fixed task never reconfigures the Docker daemon.
-    result = _run_node_agent_task(state, service.node, "resolve-docker-image", payload, timeout=600, required_capability="docker-image")
-    if result.get("image") != service.image:
-        raise LumaError("Registry node did not confirm the requested runtime image")
-    return f"Registry runtime image is available on {service.node}"
-
-
-def handle_registry_serve(token: str, body: Dict[str, Any], *, progress: Callable[[dict[str, str]], None] | None = None) -> Dict[str, Any]:
-    state = load_state()
-    require_token(state, token, token_type="deploy")
-    if str(body.get("storageClass") or "").strip():
-        raise LumaError("storageClasses are not supported; registry serve uses a node-local volume")
-    _apply_state_secrets(state)
-    build_node = str(body.get("node") or body.get("buildNode") or "").strip()
-    if not build_node:
-        raise LumaError("node is required (the Linux node that hosts the registry)")
-    record = _require_registry_node(state, build_node)
-    port = int(body.get("port") or 5000)
-    image = str(body.get("image") or "registry:2").strip()
-    name = str(body.get("name") or "luma-registry").strip()
-    domain = str(body.get("domain") or "").strip().lower().rstrip(".")
-    username = str(body.get("username") or "").strip()
-    password = str(body.get("password") or "")
-    secure_public = bool(domain)
-    if secure_public and (
-        not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain)
-        or not username
-        or not password
-    ):
-        raise LumaError(
-            "public registry requires a valid domain, username, and password"
-        )
-    region = str(record.get("region") or (record.get("labels") or {}).get("region") or "cn").strip() or "cn"
-    if secure_public and region not in {"cn", "global"}:
-        raise LumaError(
-            "public TLS registry must run on a cn or global edge node"
-        )
-    registry_host = domain if secure_public else f"{_nomad_route_host_for_node(state, build_node)}:{port}"
-
-    steps: list[dict[str, str]] = []
-    config = load_config(Path(os.environ.get("LUMA_CONTROL_CONFIG") or "luma.yaml"))
-    runtime_image = image
-    if secure_public:
-        current_registry = str(_build_config(state).get("registryHost") or "")
-        if not current_registry or normalize_registry_host(
-            registry_host_from_image(image)
-        ) != normalize_registry_host(current_registry):
-            runtime_image = _mirror_registry_runtime_image(
-                state, config, image, progress=progress
-            )
-
-    manifest = {
-        "name": name,
-        "image": runtime_image,
-        "region": region,
-        "exposure": (
-            "cn-edge"
-            if secure_public and region == "cn"
-            else "external-edge"
-            if secure_public
-            else "none"
-        ),
-        "node": build_node,
-        "port": port,
-        "volumes": [f"{name}-data:/var/lib/registry"],
-    }
-    if secure_public:
-        manifest["domain"] = domain
-        manifest["labels"] = _registry_basic_auth_labels(
-            name, username, password
-        )
-    else:
-        manifest["publishPort"] = port
-    manifest_text = yaml.safe_dump(manifest, sort_keys=False, allow_unicode=False)
-
-    # Registry creation deploys only this registry service. Its own resolved
-    # image follows the ordinary per-target registry preflight below. Consumers
-    # configure this new endpoint when they join or deploy; never restart every
-    # ready node merely because a registry was created.
-    configured: list[str] = []
-    skipped: list[str] = []
-    docker_recoveries: list[Dict[str, Any]] = []
-    registry_transport_step = {
-        "name": "Configure authenticated TLS registry" if secure_public else "Register managed HTTP registry",
-        "status": "ok",
-        "message": (
-            f"https://{domain} uses Traefik Basic Auth; Docker daemon restarts are not required"
-            if secure_public
-            else f"{registry_host}: consumer access is verified on each target at node join or deployment"
-        ),
-    }
-    steps.append(registry_transport_step)
-    _emit_progress(progress, registry_transport_step)
-
-    deploy_body = {"manifest": manifest_text, "sourceName": f"{name} (luma registry serve)"}
-    deploy_result = handle_deployment(token, deploy_body, progress=progress, registry_runtime=True)
-    if isinstance(deploy_result, dict):
-        steps.extend(s for s in (deploy_result.get("steps") or []) if isinstance(s, dict))
-
-    # Persist transport policy so nodes joining later receive the same setup.
-    def remember_registry_transport(current: Dict[str, Any]) -> None:
-        current.setdefault("managedRegistryTransports", {})[registry_host] = "https" if secure_public else "http"
-
-    mutate_state(remember_registry_transport)
-
-    verification: Dict[str, Any] = {}
-    activated = False
-    if secure_public:
-        verification = _verify_authenticated_registry(
-            domain, username, password
-        )
-        handle_registry_set(
-            token,
-            {"host": domain, "username": username, "password": password},
-        )
-        if bool(body.get("activate", True)):
-            handle_build_config_set(
-                token,
-                {"registryHost": domain, "pushHost": domain},
-            )
-            activated = True
-
-    return {
-        "service": name,
-        "registryHost": registry_host,
-        "pushHost": domain if secure_public else f"localhost:{port}",
-        "secure": secure_public,
-        "authenticated": bool(verification.get("authenticated")),
-        "activated": activated,
-        "configuredNodes": configured,
-        "skippedNodes": skipped,
-        "dockerRestartRecoveries": docker_recoveries,
-        "steps": steps,
-    }
-
-
-def _registry_management_state(state: Dict[str, Any]) -> Dict[str, Any]:
-    management = state.setdefault("registryManagement", {})
-    if not isinstance(management, dict):
-        management = {}
-        state["registryManagement"] = management
-    raw_policy = management.get("policy") if isinstance(management.get("policy"), dict) else {}
-    if raw_policy.get("retentionVersion") != 2:
-        # Migrate the old age/count policy to observed inactivity. Upgrades
-        # recommend cleanup only; they must not enable destructive automation.
-        raw_policy = {**raw_policy, "maxAgeDays": 7, "mode": "recommend"}
-    management["policy"] = normalize_policy(raw_policy)
-    for key in ("deletions", "audit"):
-        if not isinstance(management.get(key), list):
-            management[key] = []
-    return management
-
-
-def _registry_dashboard_issues(state: Dict[str, Any]) -> list[Dict[str, Any]]:
-    raw = state.get("registryManagement")
-    if not isinstance(raw, dict):
-        return []
-    last_scan = raw.get("lastScan") if isinstance(raw.get("lastScan"), dict) else {}
-    policy = normalize_policy(raw.get("policy") if isinstance(raw.get("policy"), dict) else {})
-    usage = last_scan.get("usage") if isinstance(last_scan.get("usage"), dict) else {}
-    percent = float(usage.get("filesystemUsePercent") or 0)
-    if not percent:
-        return []
-    severity = ""
-    if percent >= int(policy["criticalPercent"]):
-        severity = "critical"
-    elif percent >= int(policy["warningPercent"]):
-        severity = "warning"
-    if not severity:
-        return []
-    available = int(usage.get("filesystemAvailableBytes") or 0)
-    return [
-        {
-            "severity": severity,
-            "kind": "registry-storage",
-            "target": "Luma Registry",
-            "message": (
-                f"Registry filesystem is {percent:.1f}% used"
-                + (f" with {available} bytes available" if available else "")
-            ),
-        }
-    ]
-
-
-def _persist_registry_scan(spec: Dict[str, Any], result: Dict[str, Any]) -> None:
-    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
-    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
-    snapshot = {
-        "host": str(spec.get("host") or ""),
-        "node": str(spec.get("node") or ""),
-        "summary": copy.deepcopy(summary),
-        "usage": copy.deepcopy(usage),
-        "protectionComplete": bool(result.get("protectionComplete")),
-        "referenceError": str(result.get("referenceError") or ""),
-        "updatedAt": int(time.time()),
-    }
-
-    def mutate(state: Dict[str, Any]) -> None:
-        _registry_management_state(state)["lastScan"] = snapshot
-
-    _mutate_control_state(mutate)
-    durable_result = copy.deepcopy(result)
-    durable_result.pop("audit", None)
-    durable_result.pop("deletions", None)
-    durable_result["scanPending"] = False
-    save_state(
-        {
-            "schemaVersion": "luma.registry-inventory-snapshot/v1",
-            "host": str(spec.get("host") or ""),
-            "result": durable_result,
-        },
-        state_dir() / "registry-inventory.json",
-    )
-
-
-def _load_registry_scan_snapshot(spec: Dict[str, Any]) -> Dict[str, Any] | None:
-    try:
-        snapshot = load_state(state_dir() / "registry-inventory.json")
-    except LumaError:
-        return None
-    if str(snapshot.get("host") or "") != str(spec.get("host") or ""):
-        return None
-    result = snapshot.get("result")
-    if not isinstance(result, dict) or (result.get("policy") or {}).get("retentionVersion") != 2:
-        return None
-    return _compact_registry_inventory_result(copy.deepcopy(result))
-
-
-def _compact_registry_inventory_result(result: Dict[str, Any]) -> Dict[str, Any]:
-    for entry in result.get("entries") or []:
-        if isinstance(entry, dict):
-            entry.pop("blobDigests", None)
-    return result
-
-
-def _registry_inventory_page(
-    result: Dict[str, Any],
-    *,
-    offset: int = 0,
-    limit: int = 0,
-    query: str = "",
-    status: str = "",
-) -> Dict[str, Any]:
-    if offset < 0 or limit < 0 or limit > 200:
-        raise LumaError("registry inventory pagination requires offset >= 0 and limit between 0 and 200")
-    needle = str(query or "").strip().lower()
-    status_filter = str(status or "").strip().lower()
-    entries = [item for item in result.get("entries") or [] if isinstance(item, dict)]
-    if needle:
-        entries = [
-            item for item in entries
-            if needle in " ".join(
-                [
-                    str(item.get("repository") or ""),
-                    str(item.get("digest") or ""),
-                    *[str(tag) for tag in item.get("tags") or []],
-                ]
-            ).lower()
-        ]
-    if status_filter and status_filter != "all":
-        entries = [
-            item for item in entries
-            if str(item.get("protectionStatus") or "unknown").lower() == status_filter
-        ]
-    total = len(entries)
-    page_entries = entries if limit == 0 else entries[offset:offset + limit]
-    page = copy.deepcopy({key: value for key, value in result.items() if key != "entries"})
-    page["entries"] = copy.deepcopy(page_entries)
-    page["page"] = {
-        "offset": offset,
-        "limit": limit,
-        "total": total,
-        "hasMore": bool(limit and offset + len(page_entries) < total),
-    }
-    return page
-
-
-def _invalidate_registry_scan(host: str) -> None:
-    with _REGISTRY_CACHE_LOCK:
-        _REGISTRY_SCAN_CACHE.pop(str(host), None)
-        _bump_registry_scan_epoch(str(host))
-        try:
-            (state_dir() / "registry-inventory.json").unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _managed_registry_spec(state: Dict[str, Any]) -> Dict[str, Any]:
-    build = _build_config(state)
-    host = normalize_registry_host(str(build.get("registryHost") or ""))
-    deployments = _deployments_state(state)
-    selected: tuple[str, Dict[str, Any], Dict[str, Any]] | None = None
-    for slug, record in deployments["services"].items():
-        if not isinstance(record, dict):
-            continue
-        manifest = _safe_manifest_dict(record.get("manifest"))
-        image = str(manifest.get("image") or "")
-        volumes = manifest.get("volumes") if isinstance(manifest.get("volumes"), list) else []
-        if str(slug) == "luma-registry" or image == "registry:2" or any(
-            isinstance(value, str) and value.endswith(":/var/lib/registry")
-            for value in volumes
-        ):
-            selected = (str(slug), record, manifest)
-            if str(slug) == "luma-registry":
-                break
-    if selected is None:
-        raise LumaError("managed Registry deployment was not found")
-    slug, _record, manifest = selected
-    node = str(manifest.get("node") or "").strip()
-    image = str(manifest.get("image") or "registry:2").strip()
-    volume_name = ""
-    for value in manifest.get("volumes") or []:
-        if not isinstance(value, str) or not value.endswith(":/var/lib/registry"):
-            continue
-        volume_name = value.split(":", 1)[0].strip()
-        break
-    if not node or not volume_name:
-        raise LumaError("managed Registry node or data volume is unavailable")
-    domain = str(manifest.get("domain") or "").strip()
-    base_url = f"https://{host}" if domain or ":" not in host else f"http://{host}"
-    return {
-        "host": host,
-        "baseUrl": base_url,
-        "node": node,
-        "image": image,
-        "volumeName": volume_name,
-        "jobId": slug,
-    }
-
-
-def _managed_registry_client(state: Dict[str, Any], spec: Dict[str, Any] | None = None) -> RegistryHttpClient:
-    spec = spec or _managed_registry_spec(state)
-    registries = state.get("registries") if isinstance(state.get("registries"), dict) else {}
-    credential = registries.get(spec["host"]) if isinstance(registries.get(spec["host"]), dict) else {}
-    return RegistryHttpClient(
-        str(spec["baseUrl"]),
-        username=str(credential.get("username") or ""),
-        password=str(credential.get("password") or ""),
-        timeout=30,
-    )
-
-
-def _images_from_nomad_job(job: Any) -> list[str]:
-    if not isinstance(job, dict):
-        return []
-    images: list[str] = []
-    for group in job.get("TaskGroups") or []:
-        if not isinstance(group, dict):
-            continue
-        for task in group.get("Tasks") or []:
-            config = task.get("Config") if isinstance(task, dict) and isinstance(task.get("Config"), dict) else {}
-            image = str(config.get("image") or "").strip()
-            if image:
-                images.append(image)
-    return images
-
-
-def _registry_nomad_references(state: Dict[str, Any], spec: Dict[str, Any]) -> tuple[list[Dict[str, str]], bool, str]:
-    config = load_config(_control_config_path())
-    client = NomadApi(nomad_addr(config, state), token=nomad_token(state))
-    references: list[Dict[str, str]] = []
-    try:
-        jobs = client.request("GET", "/v1/jobs")
-        if not isinstance(jobs, list):
-            raise LumaError("Nomad job list is unavailable")
-        for summary in jobs:
-            if not isinstance(summary, dict):
-                raise LumaError("Nomad job list contains an invalid entry")
-            job_id = str(summary.get("ID") or summary.get("Name") or "").strip()
-            if not job_id:
-                raise LumaError("Nomad job ID is unavailable")
-            job_path = f"/v1/job/{urllib.parse.quote(job_id, safe='')}"
-            job = client.request("GET", job_path)
-            if not isinstance(job, dict) or not isinstance(job.get("TaskGroups"), list):
-                raise LumaError(f"Nomad job is unavailable: {job_id}")
-            current_jobs = [(job, f"nomad:{job_id}:current")] if not job.get("Stop") else []
-            allocations = client.request("GET", job_path + "/allocations")
-            if not isinstance(allocations, list):
-                raise LumaError(f"Nomad allocations are unavailable: {job_id}")
-            for allocation in allocations:
-                if not isinstance(allocation, dict):
-                    raise LumaError(f"Nomad allocation is unavailable: {job_id}")
-                if allocation.get("ClientStatus") not in {"running", "pending", "unknown"}:
-                    continue
-                allocation_id = str(allocation.get("ID") or "")
-                detail = client.request("GET", f"/v1/allocation/{urllib.parse.quote(allocation_id, safe='')}")
-                allocated_job = detail.get("Job") if isinstance(detail, dict) else None
-                if not isinstance(allocated_job, dict) or not isinstance(allocated_job.get("TaskGroups"), list):
-                    raise LumaError(f"Nomad allocation job is unavailable: {allocation_id}")
-                current_jobs.append((allocated_job, f"nomad:{job_id}:allocation:{allocation_id}"))
-            for current_job, source in current_jobs:
-                for image in _images_from_nomad_job(current_job):
-                    parsed = managed_image_reference(image, str(spec["host"]))
-                    if parsed:
-                        references.append({**parsed, "kind": "nomad-current", "source": source})
-        return references, True, ""
-    except LumaError as exc:
-        return references, False, str(exc)
-
-
-def _refresh_registry_inventory(state: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
-    client = _managed_registry_client(state, spec)
-    inventory = scan_registry(client)
-    try:
-        usage = _run_node_agent_task(
-            state,
-            str(spec["node"]),
-            "inspect-registry-storage",
-            {"volumeName": str(spec["volumeName"])},
-            timeout=600,
-            required_capability="registry-management-v1",
-        )
-    except LumaError as exc:
-        usage = {"error": str(exc)}
-    inventory["usage"] = usage
-    inventory["registry"] = {
-        "host": spec["host"],
-        "node": spec["node"],
-        "volumeName": spec["volumeName"],
-        "jobId": spec["jobId"],
-    }
-    return inventory
-
-
-def _registry_usage_history(host: str) -> Dict[str, Any]:
-    try:
-        saved = load_state(state_dir() / "registry-usage.json")
-    except LumaError:
-        return {}
-    if saved.get("host") != host or not isinstance(saved.get("entries"), dict):
-        return {}
-    return saved["entries"]
-
-
-def _persist_registry_usage(host: str, entries: list[Dict[str, Any]]) -> None:
-    save_state({
-        "host": host,
-        "entries": {
-            str(item["repository"]) + "@" + str(item["digest"]): {
-                "unusedSince": int(item.get("unusedSince") or 0),
-                "lastUsedAt": int(item.get("lastUsedAt") or 0),
-            }
-            for item in entries
-        },
-    }, state_dir() / "registry-usage.json")
-
-
-def _registry_inventory_for_state(state: Dict[str, Any], *, refresh: bool = False) -> Dict[str, Any]:
-    _apply_state_secrets(state)
-    spec = _managed_registry_spec(state)
-    cache_key = str(spec["host"])
-    management = _registry_management_state(state)
-    if not refresh:
-        with _REGISTRY_CACHE_LOCK:
-            cached = _REGISTRY_SCAN_CACHE.get(cache_key)
-            if cached is not None:
-                _REGISTRY_SCAN_CACHE.move_to_end(cache_key)
-            result = (
-                copy.deepcopy(cached.get("result"))
-                if isinstance(cached, dict) and isinstance(cached.get("result"), dict)
-                else None
-            )
-            if result is None:
-                result = _load_registry_scan_snapshot(spec)
-                if result is not None:
-                    _set_registry_scan_cache(
-                        cache_key,
-                        {
-                            "cachedAt": int(time.time()),
-                            "result": copy.deepcopy(result),
-                        },
-                    )
-        if result is None:
-            _start_registry_background_scan(cache_key)
-            result = {
-                "registry": {
-                    "host": spec["host"],
-                    "node": spec["node"],
-                    "volumeName": spec["volumeName"],
-                    "jobId": spec["jobId"],
-                },
-                "summary": {},
-                "usage": {},
-                "entries": [],
-                "errors": [],
-                "protectionComplete": False,
-                "referenceError": "Initial Registry inventory scan is running in the background.",
-                "scanPending": True,
-            }
-        result["policy"] = dict(management["policy"])
-        result["deletions"] = _registry_deletion_public_list(management["deletions"])
-        result["audit"] = [dict(item) for item in management["audit"][-100:] if isinstance(item, dict)]
-        return result
-
-    with _REGISTRY_SCAN_LOCK:
-        with _REGISTRY_CACHE_LOCK:
-            scan_epoch = _REGISTRY_SCAN_EPOCHS.get(cache_key, 0)
-        history = _registry_usage_history(cache_key)
-        try:
-            inventory = _refresh_registry_inventory(state, spec)
-        except Exception:
-            _persist_registry_usage(cache_key, [])
-            raise
-        references = collect_state_image_references(state, str(spec["host"]))
-        nomad_references, complete, nomad_error = _registry_nomad_references(state, spec)
-        references.extend(nomad_references)
-        result = apply_protection(
-            inventory,
-            references,
-            complete=complete,
-            policy=management["policy"],
-            previous_usage=history,
-        )
-        _compact_registry_inventory_result(result)
-        result["referenceError"] = nomad_error
-        result["scanPending"] = False
-        with _REGISTRY_CACHE_LOCK:
-            if scan_epoch != _REGISTRY_SCAN_EPOCHS.get(cache_key, 0):
-                raise LumaError("Registry changed during inventory scan; retry the scan")
-            _set_registry_scan_cache(
-                cache_key,
-                {
-                    "cachedAt": int(time.time()),
-                    "result": copy.deepcopy(result),
-                },
-            )
-            _persist_registry_usage(cache_key, result["entries"])
-            _persist_registry_scan(spec, result)
-    result["deletions"] = _registry_deletion_public_list(management["deletions"])
-    result["audit"] = [dict(item) for item in management["audit"][-100:] if isinstance(item, dict)]
-    return result
-
-
-def _start_registry_background_scan(cache_key: str) -> None:
-    with _REGISTRY_CACHE_LOCK:
-        current = _REGISTRY_BACKGROUND_SCAN_THREADS.get(cache_key)
-        if current is not None and current.is_alive():
-            return
-
-        def run() -> None:
-            try:
-                _registry_inventory_for_state(load_state(), refresh=True)
-            except Exception as exc:
-                print(f"background Registry inventory scan failed: {exc}", file=sys.stderr, flush=True)
-            finally:
-                with _REGISTRY_CACHE_LOCK:
-                    _REGISTRY_BACKGROUND_SCAN_THREADS.pop(cache_key, None)
-
-        thread = threading.Thread(
-            target=run,
-            name=f"luma-registry-scan-{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()[:8]}",
-            daemon=True,
-        )
-        _REGISTRY_BACKGROUND_SCAN_THREADS[cache_key] = thread
-        thread.start()
-
-
-def handle_registry_inventory(token: str, *, refresh: bool = False) -> Dict[str, Any]:
-    state = load_state() if refresh else load_auth_state()
-    require_token(state, token, token_type="deploy")
-    return _registry_inventory_for_state(state, refresh=refresh)
-
-
-def handle_registry_policy_get(token: str) -> Dict[str, Any]:
-    state = load_auth_state()
-    require_token(state, token, token_type="deploy")
-    management = _registry_management_state(state)
-    return {"policy": dict(management["policy"])}
-
-
-def handle_registry_policy_set(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    policy = normalize_policy(body)
-    if int(policy["warningPercent"]) >= int(policy["criticalPercent"]):
-        raise LumaError("registry warningPercent must be lower than criticalPercent")
-    if int(policy["criticalPercent"]) >= int(policy["emergencyPercent"]):
-        raise LumaError("registry criticalPercent must be lower than emergencyPercent")
-
-    now = int(time.time())
-
-    def mutate(state: Dict[str, Any]) -> None:
-        require_token(state, token, token_type="deploy")
-        management = _registry_management_state(state)
-        management["policy"] = dict(policy)
-        # A shorter grace period also applies to deletions that are already
-        # queued. Increasing the policy never extends an existing deadline.
-        not_before = now + int(policy["queueGraceHours"]) * 3600
-        rescheduled = 0
-        for deletion in management["deletions"]:
-            if not isinstance(deletion, dict) or str(deletion.get("status") or "") != "queued":
-                continue
-            if int(deletion.get("notBefore") or 0) <= not_before:
-                continue
-            deletion["notBefore"] = not_before
-            deletion["updatedAt"] = now
-            rescheduled += 1
-        management["audit"].append(
-            {
-                "id": f"registry-audit-{secrets.token_hex(8)}",
-                "action": "policy-updated",
-                "createdAt": now,
-                "policy": dict(policy),
-                "rescheduledDeletions": rescheduled,
-            }
-        )
-        management["audit"] = management["audit"][-500:]
-
-    _mutate_control_state(mutate)
-    _REGISTRY_AUTOMATION_WAKE.set()
-    return {"policy": policy, "saved": True}
-
-
-def _registry_requested_manifests(body: Dict[str, Any]) -> list[Dict[str, str]]:
-    raw_items = body.get("manifests") if isinstance(body.get("manifests"), list) else []
-    if not raw_items or len(raw_items) > 50:
-        raise LumaError("registry deletion requires between 1 and 50 manifests")
-    items: list[Dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for raw in raw_items:
-        if not isinstance(raw, dict):
-            raise LumaError("registry deletion manifests must be objects")
-        item = {
-            "repository": validate_repository(raw.get("repository")),
-            "digest": validate_digest(raw.get("digest")),
-        }
-        key = (item["repository"], item["digest"])
-        if key not in seen:
-            seen.add(key)
-            items.append(item)
-    return items
-
-
-def _registry_deletion_preview_from_inventory(
-    inventory: Dict[str, Any],
-    requested: list[Dict[str, str]],
-    *,
-    manual_override: bool = False,
-) -> Dict[str, Any]:
-    entries = {
-        (str(item.get("repository") or ""), str(item.get("digest") or "")): item
-        for item in inventory.get("entries") or []
-        if isinstance(item, dict)
-    }
-    selected: list[Dict[str, Any]] = []
-    blocked: list[Dict[str, Any]] = []
-    risks: list[Dict[str, Any]] = []
-    for item in requested:
-        entry = entries.get((item["repository"], item["digest"]))
-        if entry is None:
-            blocked.append({**item, "reason": "manifest is no longer present"})
-            continue
-        public = {
-            "repository": item["repository"],
-            "digest": item["digest"],
-            "role": "root",
-            "tags": list(entry.get("tags") or []),
-            "logicalBytes": int(entry.get("logicalBytes") or 0),
-            "childManifestDigests": list(entry.get("childManifestDigests") or []),
-            "protectionStatus": str(entry.get("protectionStatus") or "unknown"),
-            "protectionReasons": list(entry.get("protectionReasons") or []),
-        }
-        if not inventory.get("protectionComplete"):
-            target = risks if manual_override else blocked
-            target.append({**public, "reason": "reference scan is incomplete"})
-        if public["protectionReasons"]:
-            target = risks if manual_override else blocked
-            target.append({**public, "reason": "manifest is referenced by a live or rollback workload"})
-        if not manual_override and public["protectionStatus"] != "candidate":
-            blocked.append({**public, "reason": "image has not completed its unused retention window"})
-        if manual_override or (
-            inventory.get("protectionComplete") and not public["protectionReasons"]
-            and public["protectionStatus"] == "candidate"
-        ):
-            selected.append(public)
-    selected_keys = {(item["repository"], item["digest"]) for item in selected}
-    child_parents: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    for parent_key, entry in entries.items():
-        for child_digest in entry.get("childManifestDigests") or []:
-            child_parents.setdefault((parent_key[0], str(child_digest)), set()).add(parent_key)
-    dependencies: list[Dict[str, Any]] = []
-    for child_key, parents in sorted(child_parents.items()):
-        if not parents or not parents.issubset(selected_keys) or child_key in selected_keys:
-            continue
-        tagged_child = entries.get(child_key)
-        if tagged_child is not None:
-            # A separately tagged child remains reachable even if its parent
-            # index is removed, so it is not part of this deletion unit.
-            continue
-        dependencies.append(
-            {
-                "repository": child_key[0],
-                "digest": child_key[1],
-                "role": "dependency",
-                "tags": [],
-                "logicalBytes": 0,
-                "protectionStatus": "candidate",
-                "protectionReasons": [],
-            }
-        )
-    if len(selected) + len(dependencies) > 100:
-        blocked.append(
-            {
-                "reason": "selection expands to more than 100 root and platform manifests; choose a smaller batch",
-            }
-        )
-    return {
-        "allowed": bool(selected) and not blocked,
-        "selected": selected,
-        "dependentManifests": dependencies,
-        "blocked": blocked,
-        "risks": risks,
-        "manualOverride": bool(manual_override),
-        "logicalBytes": sum(int(item.get("logicalBytes") or 0) for item in selected),
-        "warning": "Deleting a manifest removes every tag pointing to that digest. Disk space is reclaimed only after GC.",
-    }
-
-
-def handle_registry_deletion_preview(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    state = load_state()
-    require_token(state, token, token_type="deploy")
-    requested = _registry_requested_manifests(body)
-    manual_override = bool(body.get("manualOverride"))
-    inventory = _registry_inventory_for_state(state, refresh=not manual_override)
-    return _registry_deletion_preview_from_inventory(
-        inventory,
-        requested,
-        manual_override=manual_override,
-    )
-
-
-def _registry_deletion_backup_root(deletion_id: str) -> Path:
-    safe_id = re.sub(r"[^a-zA-Z0-9._-]", "", deletion_id)
-    if safe_id != deletion_id or not safe_id:
-        raise LumaError("invalid registry deletion id")
-    return state_dir() / "registry-deletions" / safe_id
-
-
-def _registry_write_manifest_backup(
-    deletion_id: str,
-    item: Dict[str, Any],
-    *,
-    body: bytes,
-    media_type: str,
-) -> str:
-    if len(body) > 2 * 1024 * 1024:
-        raise LumaError("registry manifest is too large to back up safely")
-    root = _registry_deletion_backup_root(deletion_id)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    filename = hashlib.sha256(f"{item['repository']}@{item['digest']}".encode("utf-8")).hexdigest() + ".json"
-    target = root / filename
-    temporary = root / (filename + f".{os.getpid()}.tmp")
-    payload = {
-        "repository": item["repository"],
-        "digest": item["digest"],
-        "role": str(item.get("role") or "root"),
-        "tags": list(item.get("tags") or []),
-        "mediaType": media_type,
-        "manifest": base64.b64encode(body).decode("ascii"),
-    }
-    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, target)
-    return filename
-
-
-def _registry_read_manifest_backup(deletion_id: str, filename: str) -> Dict[str, Any]:
-    if not re.fullmatch(r"[0-9a-f]{64}\.json", str(filename or "")):
-        raise LumaError("invalid registry manifest backup")
-    path = _registry_deletion_backup_root(deletion_id) / filename
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise LumaError("registry manifest backup is unavailable") from exc
-    if not isinstance(payload, dict):
-        raise LumaError("registry manifest backup is invalid")
-    return payload
-
-
-def handle_registry_deletion_create(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    if str(body.get("confirm") or "").strip().lower() != "delete":
-        raise LumaError("registry deletion requires confirm=delete")
-    state = load_state()
-    require_token(state, token, token_type="deploy")
-    _apply_state_secrets(state)
-    requested = _registry_requested_manifests(body)
-    manual_override = bool(body.get("manualOverride"))
-    inventory = _registry_inventory_for_state(state, refresh=not manual_override)
-    preview = _registry_deletion_preview_from_inventory(
-        inventory,
-        requested,
-        manual_override=manual_override,
-    )
-    if not preview["allowed"]:
-        raise LumaError("registry deletion is blocked by current references")
-    deletion_id = f"registry-delete-{secrets.token_hex(8)}"
-    client = _managed_registry_client(state)
-    backups: list[Dict[str, Any]] = []
-    try:
-        backup_targets = list(preview["selected"]) + list(preview.get("dependentManifests") or [])
-        for item in backup_targets:
-            manifest, response = client.manifest(item["repository"], item["digest"])
-            raw = response.body
-            actual_digest = validate_digest(
-                next(
-                    (str(value) for key, value in response.headers.items() if str(key).lower() == "docker-content-digest"),
-                    item["digest"],
-                )
-            )
-            if actual_digest != item["digest"]:
-                raise LumaError("registry manifest changed while deletion was being queued")
-            media_type = str(manifest.get("mediaType") or response.headers.get("Content-Type") or "application/vnd.oci.image.manifest.v1+json").split(";", 1)[0]
-            backups.append(
-                {
-                    **item,
-                    "backup": _registry_write_manifest_backup(
-                        deletion_id, item, body=raw, media_type=media_type
-                    ),
-                    "mediaType": media_type,
-                }
-            )
-    except Exception:
-        shutil.rmtree(_registry_deletion_backup_root(deletion_id), ignore_errors=True)
-        raise
-    now = int(time.time())
-    policy = normalize_policy(inventory.get("policy") if isinstance(inventory.get("policy"), dict) else {})
-    record = {
-        "id": deletion_id,
-        "status": "queued",
-        "manifests": backups,
-        "logicalBytes": int(preview.get("logicalBytes") or 0),
-        "createdAt": now,
-        "updatedAt": now,
-        "notBefore": now + int(policy["queueGraceHours"]) * 3600,
-        "gcAfter": 0,
-        "message": "Deletion queued",
-        "manualOverride": manual_override,
-    }
-
-    def mutate(current: Dict[str, Any]) -> None:
-        require_token(current, token, token_type="deploy")
-        management = _registry_management_state(current)
-        management["deletions"].append(copy.deepcopy(record))
-        management["deletions"] = management["deletions"][-500:]
-        management["audit"].append({"id": f"registry-audit-{secrets.token_hex(8)}", "action": "deletion-queued", "deletionId": deletion_id, "createdAt": now, "manifestCount": len(backups)})
-        management["audit"] = management["audit"][-500:]
-
-    _mutate_control_state(mutate)
-    return {"deletion": _registry_deletion_public(record), "preview": preview}
-
-
-def _registry_deletion_public(record: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        key: copy.deepcopy(value)
-        for key, value in record.items()
-        if key not in {"errorDetails"}
-    }
-
-
-def _registry_deletion_public_list(records: list[Any]) -> list[Dict[str, Any]]:
-    items = [_registry_deletion_public(item) for item in records if isinstance(item, dict)]
-    items.sort(key=lambda item: int(item.get("updatedAt") or item.get("createdAt") or 0), reverse=True)
-    return items
-
-
-def _registry_deletion_record(state: Dict[str, Any], deletion_id: str) -> Dict[str, Any]:
-    management = _registry_management_state(state)
-    for record in management["deletions"]:
-        if isinstance(record, dict) and str(record.get("id") or "") == deletion_id:
-            return record
-    raise LumaError(f"registry deletion not found: {deletion_id}")
-
-
-def handle_registry_deletion_cancel(token: str, deletion_id: str) -> Dict[str, Any]:
-    now = int(time.time())
-
-    def mutate(state: Dict[str, Any]) -> Dict[str, Any]:
-        require_token(state, token, token_type="deploy")
-        record = _registry_deletion_record(state, deletion_id)
-        if str(record.get("status") or "") != "queued":
-            raise LumaError("only a queued registry deletion can be canceled")
-        record.update({"status": "canceled", "updatedAt": now, "message": "Deletion canceled"})
-        _registry_management_state(state)["audit"].append({"id": f"registry-audit-{secrets.token_hex(8)}", "action": "deletion-canceled", "deletionId": deletion_id, "createdAt": now})
-        return _registry_deletion_public(record)
-
-    result = _mutate_control_state(mutate)
-    shutil.rmtree(_registry_deletion_backup_root(deletion_id), ignore_errors=True)
-    return {"deletion": result}
-
-
-def _wait_registry_job_stopped(client: NomadApi, job_id: str, *, timeout: int = 180) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            allocations = client.request("GET", f"/v1/job/{urllib.parse.quote(job_id, safe='')}/allocations")
-        except LumaError as exc:
-            if "Nomad API error 404" in str(exc):
-                return
-            raise
-        active = [
-            item
-            for item in allocations if isinstance(item, dict)
-            and str(item.get("ClientStatus") or "").lower() in {"pending", "running"}
-        ] if isinstance(allocations, list) else []
-        if not active:
-            return
-        time.sleep(1)
-    raise LumaError("Registry Nomad allocation did not stop for maintenance")
-
-
-def _registry_restorable_nomad_job(job: Dict[str, Any]) -> Dict[str, Any]:
-    restored = copy.deepcopy(job)
-    for key in (
-        "Status",
-        "StatusDescription",
-        "Stable",
-        "Version",
-        "SubmitTime",
-        "CreateIndex",
-        "ModifyIndex",
-        "JobModifyIndex",
-    ):
-        restored.pop(key, None)
-    restored["Stop"] = False
-    return restored
-
-
-def _wait_registry_healthy(client: RegistryHttpClient, *, timeout: int = 180) -> None:
-    deadline = time.monotonic() + timeout
-    last_error = ""
-    while time.monotonic() < deadline:
-        try:
-            client.request("GET", "/v2/")
-            return
-        except LumaError as exc:
-            last_error = str(exc)
-            time.sleep(1)
-    raise LumaError(f"Registry did not recover after maintenance: {last_error}")
-
-
-def _registry_mark_maintenance_open(*, job_id: str, job: Dict[str, Any], host: str) -> None:
-    """Record that the Registry was deliberately stopped for maintenance.
-
-    The stored job definition is what makes recovery possible after a Control
-    crash: the running job is gone from Nomad, so it cannot be read back.
-    """
-    snapshot = copy.deepcopy(job)
-
-    def mutate(state: Dict[str, Any]) -> None:
-        management = _registry_management_state(state)
-        management["maintenance"] = {
-            "jobId": job_id,
-            "job": snapshot,
-            "host": host,
-            "openedAt": int(time.time()),
-        }
-
-    _mutate_control_state(mutate)
-
-
-def _registry_clear_maintenance_open(job_id: str) -> None:
-    def mutate(state: Dict[str, Any]) -> None:
-        management = _registry_management_state(state)
-        current = management.get("maintenance")
-        if isinstance(current, dict) and str(current.get("jobId") or "") == job_id:
-            management.pop("maintenance", None)
-
-    _mutate_control_state(mutate)
-
-
-def _registry_recover_pending_maintenance() -> Dict[str, Any] | None:
-    """Restart a Registry left stopped by a Control crash mid-maintenance.
-
-    Safe to call at any time: it is a no-op unless a maintenance marker exists,
-    and the maintenance lock keeps it from racing an in-flight purge or GC. The
-    marker is only cleared once the Registry answers a health check.
-    """
-    state = load_state()
-    management = _registry_management_state(state)
-    marker = management.get("maintenance")
-    if not isinstance(marker, dict) or not marker.get("job"):
-        return None
-    job_id = str(marker.get("jobId") or "")
-    if not job_id:
-        _registry_clear_maintenance_open(job_id)
-        return None
-    if not _REGISTRY_MAINTENANCE_LOCK.acquire(blocking=False):
-        # A maintenance window is active in this process; it owns the restart.
-        return None
-    try:
-        config = load_config(_control_config_path())
-        nomad = NomadApi(nomad_addr(config, state), token=nomad_token(state))
-        spec = _managed_registry_spec(state)
-        restored_job = _registry_restorable_nomad_job(marker["job"])
-        nomad.request("POST", "/v1/jobs", {"Job": restored_job})
-        _wait_registry_healthy(_managed_registry_client(state, spec), timeout=300)
-        _registry_clear_maintenance_open(job_id)
-        _invalidate_registry_scan(str(marker.get("host") or spec["host"]))
-        print(
-            f"recovered Registry job {job_id} left stopped by an interrupted maintenance window",
-            file=sys.stderr,
-            flush=True,
-        )
-        return {"recovered": True, "jobId": job_id, "openedAt": int(marker.get("openedAt") or 0)}
-    except Exception as exc:
-        # Keep the marker: the next tick retries. Never propagate, so recovery
-        # cannot block Control startup or the automation loop.
-        print(f"Registry maintenance recovery failed for {job_id}: {exc}", file=sys.stderr, flush=True)
-        return {"recovered": False, "jobId": job_id, "error": str(exc)}
-    finally:
-        _REGISTRY_MAINTENANCE_LOCK.release()
-
-
-def _run_registry_offline_task(
-    state: Dict[str, Any],
-    spec: Dict[str, Any],
-    *,
-    operation: str | None = None,
-    manifests: list[Dict[str, str]] | None = None,
-    operations: list[Dict[str, Any]] | None = None,
-) -> Dict[str, Any]:
-    """Stop the Registry, run one or more maintenance steps, then restart it.
-
-    ``operations`` runs several steps inside a single downtime window, which is
-    what lets a purge delete manifests and garbage-collect their blobs without
-    stopping the Registry twice. Each step is a ``{"operation", "manifests"}``
-    mapping and uses the same agent action as a single-step call, so no new node
-    agent capability is required. The returned mapping is the last step's result
-    with a ``steps`` list carrying every individual result.
-    """
-    steps = (
-        [dict(item) for item in operations]
-        if operations
-        else [{"operation": str(operation or ""), "manifests": list(manifests or [])}]
-    )
-    if not steps:
-        raise LumaError("registry maintenance requires at least one operation")
-    config = load_config(_control_config_path())
-    nomad = NomadApi(nomad_addr(config, state), token=nomad_token(state))
-    job_id = str(spec["jobId"])
-    job = nomad.request("GET", f"/v1/job/{urllib.parse.quote(job_id, safe='')}")
-    if not isinstance(job, dict):
-        raise LumaError("Registry Nomad job is unavailable")
-    # Persist everything needed to restart the Registry *before* stopping it. If
-    # this process dies inside the maintenance window, the in-memory `job` is
-    # lost and the Registry would stay down until someone noticed; with this
-    # record, _registry_recover_pending_maintenance() brings it back on the next
-    # Control start or automation tick.
-    _registry_mark_maintenance_open(job_id=job_id, job=job, host=str(spec["host"]))
-    nomad.request("DELETE", f"/v1/job/{urllib.parse.quote(job_id, safe='')}?purge=false")
-    primary_error: Exception | None = None
-    result: Dict[str, Any] = {}
-    step_results: list[Dict[str, Any]] = []
-    try:
-        _wait_registry_job_stopped(nomad, job_id)
-        for step in steps:
-            result = _run_node_agent_task(
-                state,
-                str(spec["node"]),
-                "registry-maintenance",
-                {
-                    "volumeName": str(spec["volumeName"]),
-                    "image": str(spec["image"]),
-                    "operation": str(step.get("operation") or ""),
-                    "manifests": list(step.get("manifests") or []),
-                },
-                timeout=3900,
-                required_capability="registry-management-v1",
-            )
-            step_results.append(result if isinstance(result, dict) else {})
-        if len(step_results) > 1:
-            result = {**(step_results[-1] or {}), "steps": step_results}
-    except Exception as exc:
-        primary_error = exc
-    restart_error: Exception | None = None
-    try:
-        restored_job = _registry_restorable_nomad_job(job)
-        nomad.request("POST", "/v1/jobs", {"Job": restored_job})
-        _wait_registry_healthy(_managed_registry_client(state, spec), timeout=300)
-        # Only clear the marker once the Registry answers: if it never came back,
-        # the marker must survive so the recovery path keeps retrying.
-        _registry_clear_maintenance_open(job_id)
-    except Exception as exc:
-        restart_error = exc
-    if restart_error is not None:
-        if primary_error is not None:
-            raise LumaError(f"Registry maintenance failed ({primary_error}) and Registry restart failed ({restart_error})") from restart_error
-        raise LumaError(f"Registry restart failed after maintenance: {restart_error}") from restart_error
-    if primary_error is not None:
-        raise primary_error
-    _invalidate_registry_scan(str(spec["host"]))
-    return result
-
-
-def handle_registry_deletion_execute(token: str, deletion_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    body = body if isinstance(body, dict) else {}
-    with _REGISTRY_MAINTENANCE_LOCK:
-        state = load_state()
-        require_token(state, token, token_type="deploy")
-        record = _registry_deletion_record(state, deletion_id)
-        if str(record.get("status") or "") != "queued":
-            raise LumaError("registry deletion is not queued")
-        if int(record.get("notBefore") or 0) > int(time.time()) and not bool(body.get("force")):
-            raise LumaError("registry deletion grace period has not elapsed")
-        inventory = _registry_inventory_for_state(state, refresh=True)
-        requested = [
-            {"repository": str(item.get("repository") or ""), "digest": str(item.get("digest") or "")}
-            for item in record.get("manifests") or [] if isinstance(item, dict)
-        ]
-        root_requested = [
-            {"repository": str(item.get("repository") or ""), "digest": str(item.get("digest") or "")}
-            for item in record.get("manifests") or []
-            if isinstance(item, dict) and str(item.get("role") or "root") != "dependency"
-        ]
-        preview = _registry_deletion_preview_from_inventory(
-            inventory,
-            root_requested,
-            manual_override=bool(record.get("manualOverride")),
-        )
-        if not preview["allowed"]:
-            raise LumaError("registry deletion became protected or changed; execution was blocked")
-        expected = {
-            (str(item.get("repository") or ""), str(item.get("digest") or ""))
-            for item in list(preview["selected"]) + list(preview.get("dependentManifests") or [])
-            if isinstance(item, dict)
-        }
-        actual = {(item["repository"], item["digest"]) for item in requested}
-        if expected != actual:
-            raise LumaError("registry manifest relationships changed; execution was blocked")
-        now = int(time.time())
-
-        def mark_deleting(current: Dict[str, Any]) -> None:
-            current_record = _registry_deletion_record(current, deletion_id)
-            current_record.update({"status": "deleting", "updatedAt": now, "message": "Registry maintenance in progress"})
-
-        _mutate_control_state(mark_deleting)
-        spec = _managed_registry_spec(state)
-        try:
-            result = _run_registry_offline_task(state, spec, operation="delete", manifests=requested)
-        except Exception as exc:
-            error_message = str(exc)[:900]
-
-            def mark_failed(current: Dict[str, Any]) -> None:
-                current_record = _registry_deletion_record(current, deletion_id)
-                current_record.update(
-                    {
-                        "status": "failed_recoverable",
-                        "updatedAt": int(time.time()),
-                        "message": f"Maintenance failed; manifest backups are available for restore: {error_message}",
-                    }
-                )
-            _mutate_control_state(mark_failed)
-            raise
-        with _REGISTRY_CACHE_LOCK:
-            _persist_registry_usage(str(spec["host"]), [
-                item for item in inventory.get("entries") or []
-                if (item["repository"], item["digest"]) not in actual
-            ])
-        completed = int(time.time())
-        policy = normalize_policy(inventory.get("policy") if isinstance(inventory.get("policy"), dict) else {})
-
-        def mark_deleted(current: Dict[str, Any]) -> Dict[str, Any]:
-            current_record = _registry_deletion_record(current, deletion_id)
-            current_record.update(
-                {
-                    "status": "deleted_pending_gc",
-                    "updatedAt": completed,
-                    "deletedAt": completed,
-                    "gcAfter": completed + int(policy["gcGraceDays"]) * 86400,
-                    "message": str(result.get("message") or "Manifests deleted; blobs retained until GC"),
-                }
-            )
-            management = _registry_management_state(current)
-            management["audit"].append({"id": f"registry-audit-{secrets.token_hex(8)}", "action": "manifests-deleted", "deletionId": deletion_id, "createdAt": completed, "manifestCount": len(requested)})
-            management["audit"] = management["audit"][-500:]
-            return _registry_deletion_public(current_record)
-
-        return {"deletion": _mutate_control_state(mark_deleted), "result": result}
-
-
-def handle_registry_deletion_restore(token: str, deletion_id: str) -> Dict[str, Any]:
-    with _REGISTRY_MAINTENANCE_LOCK:
-        state = load_state()
-        require_token(state, token, token_type="deploy")
-        _apply_state_secrets(state)
-        record = _registry_deletion_record(state, deletion_id)
-        if str(record.get("status") or "") not in {"deleted_pending_gc", "failed_recoverable"}:
-            raise LumaError("only a deletion pending GC or a recoverable failed deletion can be restored")
-        backups = []
-        for item in record.get("manifests") or []:
-            if not isinstance(item, dict):
-                continue
-            backup = _registry_read_manifest_backup(deletion_id, str(item.get("backup") or ""))
-            backup["role"] = str(item.get("role") or backup.get("role") or "root")
-            backups.append(backup)
-        backups.sort(key=lambda item: str(item.get("mediaType") or "") in INDEX_MEDIA_TYPES)
-        client = _managed_registry_client(state)
-        restored_tags = 0
-        for backup in backups:
-            try:
-                manifest_body = base64.b64decode(str(backup.get("manifest") or ""), validate=True)
-            except (ValueError, TypeError) as exc:
-                raise LumaError("registry manifest backup is invalid") from exc
-            tags = [str(tag) for tag in backup.get("tags") or [] if tag]
-            if not tags:
-                tags = [str(backup.get("digest") or "")] if backup.get("role") == "dependency" else [f"luma-restore-{str(backup.get('digest') or '').split(':')[-1][:12]}"]
-            for tag in tags:
-                restored_digest = client.put_manifest(
-                    str(backup["repository"]), tag, manifest_body, str(backup["mediaType"])
-                )
-                if restored_digest != str(backup["digest"]):
-                    raise LumaError("restored Registry manifest digest does not match its backup")
-                restored_tags += 1
-        now = int(time.time())
-
-        def mark_restored(current: Dict[str, Any]) -> Dict[str, Any]:
-            current_record = _registry_deletion_record(current, deletion_id)
-            current_record.update({"status": "restored", "updatedAt": now, "restoredAt": now, "message": f"Restored {restored_tags} tag(s)"})
-            management = _registry_management_state(current)
-            management["audit"].append({"id": f"registry-audit-{secrets.token_hex(8)}", "action": "manifests-restored", "deletionId": deletion_id, "createdAt": now, "tagCount": restored_tags})
-            management["audit"] = management["audit"][-500:]
-            return _registry_deletion_public(current_record)
-
-        result = _mutate_control_state(mark_restored)
-        _invalidate_registry_scan(str(_managed_registry_spec(state)["host"]))
-        return {"deletion": result}
-
-
-def handle_registry_gc(token: str, *, execute: bool, force: bool = False) -> Dict[str, Any]:
-    with _REGISTRY_MAINTENANCE_LOCK:
-        state = load_state()
-        require_token(state, token, token_type="deploy")
-        inventory = _registry_inventory_for_state(state, refresh=True)
-        if not inventory.get("protectionComplete"):
-            raise LumaError("Registry GC is blocked because the reference scan is incomplete")
-        management = _registry_management_state(state)
-        pending = [
-            record for record in management["deletions"]
-            if isinstance(record, dict) and str(record.get("status") or "") == "deleted_pending_gc"
-        ]
-        if execute and not pending:
-            raise LumaError("no Registry deletions are pending GC")
-        now = int(time.time())
-        if execute and not force and any(int(record.get("gcAfter") or 0) > now for record in pending):
-            raise LumaError("Registry GC recovery window has not elapsed")
-        spec = _managed_registry_spec(state)
-        result = _run_registry_offline_task(state, spec, operation="gc" if execute else "gc-preview")
-        if not execute:
-            return {"preview": result, "pendingDeletions": _registry_deletion_public_list(pending)}
-
-        def mark_gc(current: Dict[str, Any]) -> list[str]:
-            current_management = _registry_management_state(current)
-            completed_ids: list[str] = []
-            for record in current_management["deletions"]:
-                if not isinstance(record, dict) or str(record.get("status") or "") != "deleted_pending_gc":
-                    continue
-                record.update({"status": "gc_completed", "updatedAt": now, "gcCompletedAt": now, "message": "Garbage collection completed"})
-                completed_ids.append(str(record.get("id") or ""))
-            current_management["audit"].append({"id": f"registry-audit-{secrets.token_hex(8)}", "action": "gc-completed", "createdAt": now, "deletionIds": completed_ids, "reclaimedBytes": int(result.get("reclaimedBytes") or 0)})
-            current_management["audit"] = current_management["audit"][-500:]
-            return completed_ids
-
-        completed_ids = _mutate_control_state(mark_gc)
-        for completed_id in completed_ids:
-            shutil.rmtree(_registry_deletion_backup_root(completed_id), ignore_errors=True)
-        return {"result": result, "completedDeletionIds": completed_ids}
-
-
-def _registry_snapshot_after_purge(
-    spec: Dict[str, Any], inventory: Dict[str, Any], targets: list[Dict[str, str]], storage: Dict[str, Any],
-) -> None:
-    """Apply the verified deletion result without another registry-wide scan."""
-    removed = {(item["repository"], item["digest"]) for item in targets}
-    result = copy.deepcopy(inventory)
-    entries = [
-        item for item in result.get("entries") or []
-        if (str(item.get("repository") or ""), str(item.get("digest") or "")) not in removed
-    ]
-    result["entries"] = entries
-    summary = result.setdefault("summary", {})
-    summary["manifestCount"] = len(entries)
-    summary["tagCount"] = sum(len(item.get("tags") or []) for item in entries)
-    for status in ("protected", "retained", "candidate", "unknown"):
-        summary[f"{status}Count"] = sum(item.get("protectionStatus") == status for item in entries)
-    if storage:
-        result["usage"] = copy.deepcopy(storage)
-    result["scanPending"] = False
-    cache_key = str(spec["host"])
-    with _REGISTRY_CACHE_LOCK:
-        # A scan that started before this result must not resurrect removed rows.
-        _bump_registry_scan_epoch(cache_key)
-        _set_registry_scan_cache(cache_key, {"cachedAt": int(time.time()), "result": result})
-        try:
-            _persist_registry_usage(cache_key, entries)
-            _persist_registry_scan(spec, result)
-        except (OSError, LumaError) as exc:
-            # The deletion and disk verification already succeeded. A failure
-            # to save the inventory must not invite another destructive retry.
-            print(f"Registry inventory snapshot save failed after purge: {exc}", file=sys.stderr, flush=True)
-
-
-def handle_registry_purge(token: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Delete manifests and reclaim their blobs in one operation.
-
-    This is the direct path behind the dashboard's "delete and reclaim" action.
-    Unlike ``handle_registry_deletion_create`` it keeps no queue record, honours
-    no grace period, writes no manifest backup, and is therefore not
-    recoverable. Reference protection is reported back to the caller but never
-    blocks: the operator has already confirmed in the UI.
-
-    Both steps run inside a single Registry downtime window, and platform child
-    manifests of a selected index are included so that deleting a multi-arch
-    image actually frees its layers instead of orphaning them untagged.
-    """
-    if str(body.get("confirm") or "").strip().lower() != "delete":
-        raise LumaError("registry purge requires confirm=delete")
-    with _REGISTRY_MAINTENANCE_LOCK:
-        state = load_state()
-        require_token(state, token, token_type="deploy")
-        _apply_state_secrets(state)
-        requested = _registry_requested_manifests(body)
-        # The cached snapshot is enough: it only supplies tag/child topology, and
-        # the agent deletes by digest. A refresh here would add a full scan to
-        # every purge for no safety gain, since protection never blocks.
-        inventory = _registry_inventory_for_state(state, refresh=False)
-        preview = _registry_deletion_preview_from_inventory(
-            inventory,
-            requested,
-            manual_override=True,
-        )
-        targets = [
-            {"repository": str(item.get("repository") or ""), "digest": str(item.get("digest") or "")}
-            for item in list(preview["selected"]) + list(preview.get("dependentManifests") or [])
-            if isinstance(item, dict)
-        ]
-        if not targets:
-            raise LumaError("no Registry manifests matched the purge request")
-        blocking = [
-            item for item in preview.get("blocked") or []
-            if isinstance(item, dict) and "more than 100" in str(item.get("reason") or "")
-        ]
-        if blocking:
-            raise LumaError(str(blocking[0].get("reason") or "registry purge batch is too large"))
-        spec = _managed_registry_spec(state)
-        result = _run_registry_offline_task(
-            state,
-            spec,
-            operations=[
-                {"operation": "delete", "manifests": targets},
-                {"operation": "gc"},
-            ],
-        )
-        now = int(time.time())
-        steps = [item for item in result.get("steps") or [] if isinstance(item, dict)]
-        delete_step = next((item for item in steps if str(item.get("operation") or "") == "delete"), {})
-        gc_step = next((item for item in steps if str(item.get("operation") or "") == "gc"), result)
-        # Measure across the whole window: the delete step's "before" is the true
-        # starting size, the gc step's "after" is what the operator ends up with.
-        before_bytes = int(delete_step.get("beforeBytes") or gc_step.get("beforeBytes") or 0)
-        after_bytes = int(gc_step.get("afterBytes") or 0)
-        reclaimed = max(before_bytes - after_bytes, 0)
-        eligible = int(gc_step.get("eligibleBlobs") or 0)
-        deleted_count = len(gc_step.get("deleted") or delete_step.get("deleted") or targets)
-        if deleted_count and eligible <= 0:
-            # Deleting a manifest always orphans at least its own manifest blob,
-            # so a collector that found nothing collectable did not observe the
-            # deletion. Returning success here would leave the operator guessing.
-            raise LumaError(
-                f"deleted {deleted_count} manifest(s) but garbage collection found no "
-                "collectable blobs; disk space was not reclaimed and the Registry "
-                "storage backend may not permit blob deletion"
-            )
-
-        def mutate(current: Dict[str, Any]) -> None:
-            management = _registry_management_state(current)
-            management["audit"].append(
-                {
-                    "id": f"registry-audit-{secrets.token_hex(8)}",
-                    "action": "manifests-purged",
-                    "createdAt": now,
-                    "manifestCount": len(targets),
-                    "reclaimedBytes": reclaimed,
-                }
-            )
-            management["audit"] = management["audit"][-500:]
-
-        _mutate_control_state(mutate)
-        _registry_snapshot_after_purge(
-            spec, inventory, targets,
-            gc_step.get("storage") if isinstance(gc_step.get("storage"), dict) else {},
-        )
-        return {
-            "purged": targets,
-            "manifestCount": len(targets),
-            "reclaimedBytes": reclaimed,
-            "collectedBlobs": eligible,
-            # A small or zero byte delta with blobs collected is legitimate: the
-            # deleted image may have shared every layer with an image that stays.
-            "sharedLayersOnly": bool(eligible > 0 and reclaimed == 0),
-            "risks": preview.get("risks") or [],
-            "result": result,
-        }
-
-
-def _record_registry_automation(*, status: str, message: str = "") -> None:
-    now = int(time.time())
-
-    def mutate(state: Dict[str, Any]) -> None:
-        management = _registry_management_state(state)
-        previous = management.get("automation") if isinstance(management.get("automation"), dict) else {}
-        management["automation"] = {
-            "status": status,
-            "lastRunAt": now,
-            "lastSuccessAt": now if status == "ready" else int(previous.get("lastSuccessAt") or 0),
-            "message": str(message or "")[:1000],
-        }
-
-    _mutate_control_state(mutate)
-
-
-def _registry_automation_tick() -> None:
-    # A Registry stranded by an interrupted maintenance window is an outage, not
-    # a retention concern: recover it first, whatever the policy mode, and before
-    # anything that could raise below.
-    _registry_recover_pending_maintenance()
-    state = load_state()
-    management = _registry_management_state(state)
-    policy = normalize_policy(management.get("policy") if isinstance(management.get("policy"), dict) else {})
-    token = str(state.get("deployToken") or "")
-    if not token:
-        raise LumaError("Registry automation requires the management token")
-
-    inventory = _registry_inventory_for_state(state, refresh=True)
-    if policy["mode"] != "enforce":
-        _record_registry_automation(status="ready", message="Registry inventory refreshed; automatic deletion is disabled")
-        return
-    if not inventory.get("protectionComplete"):
-        raise LumaError("Registry automation is blocked because the reference scan is incomplete")
-
-    now = int(time.time())
-    current_records = [
-        item for item in inventory.get("deletions") or [] if isinstance(item, dict)
-    ]
-    due = next(
-        (
-            item
-            for item in current_records
-            if str(item.get("status") or "") == "queued"
-            and int(item.get("notBefore") or 0) <= now
-        ),
-        None,
-    )
-    if due is not None:
-        handle_registry_deletion_execute(token, str(due.get("id") or ""))
-        state = load_state()
-        inventory = _registry_inventory_for_state(state, refresh=True)
-        current_records = [
-            item for item in inventory.get("deletions") or [] if isinstance(item, dict)
-        ]
-
-    active_statuses = {"queued", "deleting", "deleted_pending_gc", "failed_recoverable"}
-    active = {
-        (str(manifest.get("repository") or ""), str(manifest.get("digest") or ""))
-        for record in current_records
-        if str(record.get("status") or "") in active_statuses
-        for manifest in record.get("manifests") or []
-        if isinstance(manifest, dict)
-    }
-    candidates = [
-        {"repository": str(item.get("repository") or ""), "digest": str(item.get("digest") or "")}
-        for item in inventory.get("entries") or []
-        if isinstance(item, dict)
-        and str(item.get("protectionStatus") or "") == "candidate"
-        and (str(item.get("repository") or ""), str(item.get("digest") or "")) not in active
-    ][:20]
-    queued_count = 0
-    if candidates:
-        handle_registry_deletion_create(
-            token,
-            {"confirm": "delete", "manifests": candidates},
-        )
-        queued_count = len(candidates)
-
-    latest_state = load_state()
-    latest_management = _registry_management_state(latest_state)
-    latest_records = [
-        item for item in latest_management["deletions"] if isinstance(item, dict)
-    ]
-    pending = [
-        item for item in latest_records if str(item.get("status") or "") == "deleted_pending_gc"
-    ]
-    blocked_gc = any(
-        str(item.get("status") or "") in {"queued", "deleting", "failed_recoverable"}
-        for item in latest_records
-    )
-    if pending and not blocked_gc and all(int(item.get("gcAfter") or 0) <= now for item in pending):
-        handle_registry_gc(token, execute=True)
-
-    _record_registry_automation(
-        status="ready",
-        message=(
-            f"Registry policy enforced; queued {queued_count} manifest(s)"
-            if queued_count
-            else "Registry policy enforced; no new cleanup candidates"
-        ),
-    )
-
-
-def _registry_recovery_only_once(stop_event: threading.Event | None = None) -> None:
-    """Run maintenance recovery once, for when retention automation is disabled."""
-    delay = max(int(os.environ.get("LUMA_REGISTRY_AUTOMATION_INITIAL_DELAY_SECONDS", "30")), 1)
-    if stop_event is not None:
-        if stop_event.wait(delay):
-            return
-    else:
-        time.sleep(delay)
-    try:
-        _registry_recover_pending_maintenance()
-    except Exception as exc:
-        print(f"Registry maintenance recovery thread failed: {exc}", file=sys.stderr, flush=True)
-
-
-def _start_registry_automation(stop_event: threading.Event | None = None) -> threading.Thread | None:
-    global _REGISTRY_AUTOMATION_THREAD
-    stop = stop_event if stop_event is not None else _REGISTRY_AUTOMATION_STOP
-    stop.clear()
-    if str(os.environ.get("LUMA_REGISTRY_AUTOMATION_DISABLED") or "").lower() in {"1", "true", "yes"}:
-        # Retention automation is off, but a Registry stranded mid-maintenance
-        # still has to come back: recovery is an availability guarantee, not a
-        # retention feature, so it runs on its own one-shot thread.
-        thread = threading.Thread(
-            target=_registry_recovery_only_once,
-            args=(stop,),
-            name="luma-registry-recovery",
-            daemon=True,
-        )
-        thread.start()
-        return thread
-    with _REGISTRY_AUTOMATION_LOCK:
-        if _REGISTRY_AUTOMATION_THREAD is not None and _REGISTRY_AUTOMATION_THREAD.is_alive():
-            return _REGISTRY_AUTOMATION_THREAD
-        _REGISTRY_AUTOMATION_WAKE.clear()
-
-        def run() -> None:
-            initial_delay = max(int(os.environ.get("LUMA_REGISTRY_AUTOMATION_INITIAL_DELAY_SECONDS", "30")), 1)
-            interval = max(int(os.environ.get("LUMA_REGISTRY_AUTOMATION_INTERVAL_SECONDS", "900")), 60)
-            _REGISTRY_AUTOMATION_WAKE.wait(initial_delay)
-            while not stop.is_set():
-                _REGISTRY_AUTOMATION_WAKE.clear()
-                if stop.is_set():
-                    break
-                try:
-                    _registry_automation_tick()
-                except Exception as exc:
-                    try:
-                        _record_registry_automation(status="error", message=str(exc))
-                    except Exception:
-                        pass
-                if stop.is_set():
-                    break
-                _REGISTRY_AUTOMATION_WAKE.wait(interval)
-
-        _REGISTRY_AUTOMATION_THREAD = threading.Thread(
-            target=run,
-            name="luma-registry-automation",
-            daemon=True,
-        )
-        _REGISTRY_AUTOMATION_THREAD.start()
-        return _REGISTRY_AUTOMATION_THREAD
-
-
-def _stop_registry_automation(
-    stop_event: threading.Event | None = None,
-    thread: threading.Thread | None = None,
-) -> None:
-    global _REGISTRY_AUTOMATION_THREAD
-    stop = stop_event if stop_event is not None else _REGISTRY_AUTOMATION_STOP
-    stop.set()
-    _REGISTRY_AUTOMATION_WAKE.set()
-    target = thread
-    with _REGISTRY_AUTOMATION_LOCK:
-        if target is None:
-            target = _REGISTRY_AUTOMATION_THREAD
-    if target is not None and target.is_alive():
-        target.join(timeout=2)
-    with _REGISTRY_AUTOMATION_LOCK:
-        if _REGISTRY_AUTOMATION_THREAD is target:
-            _REGISTRY_AUTOMATION_THREAD = None
 
 
 def _deployments_state(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -7544,7 +5242,7 @@ def _forget_compose_deployment(state: Dict[str, Any], deployment: ComposeDeploym
 
 
 @_serialize_deploy
-def handle_deployment(token: str, body: Dict[str, Any], *, progress: Callable[[dict[str, str]], None] | None = None, registry_runtime: bool = False) -> Dict[str, Any]:
+def handle_deployment(token: str, body: Dict[str, Any], *, progress: Callable[[dict[str, str]], None] | None = None) -> Dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
     _reject_control_maintenance(state)
@@ -7677,18 +5375,6 @@ def handle_deployment(token: str, body: Dict[str, Any], *, progress: Callable[[d
             lambda: render_nomad_job(runtime_config, service, registry_auth=registry_auth, secrets=secrets, egress_proxy_url=_egress_proxy_for_region(config, state, service.region), observe_otlp=_observe_otlp_settings(state, service.slug)),
             progress=progress,
         )
-        if not _skip_orchestrator(body):
-            _deploy_step(
-                steps, "Verify managed registry access",
-                lambda: _ensure_job_managed_registry_access(config, state, stack_text, progress=progress),
-                progress=progress,
-            )
-            if registry_runtime:
-                _deploy_step(
-                    steps, "Load Registry runtime image on target",
-                    lambda: _preload_registry_runtime_image(state, service, registry_auth),
-                    progress=progress,
-                )
         if not _skip_orchestrator(body):
             stack_text = _prepare_nomad_workload_security(config, state, stack_text)
             if _service_local_bind_paths(service) and service.node:
@@ -9214,7 +6900,8 @@ def handle_fleet_update_operation_start(token: str, body: Dict[str, Any]) -> Dic
             with _FLEET_UPDATE_LOCK:
                 _FLEET_UPDATE_THREADS.pop(operation_id, None)
 
-    thread = threading.Thread(target=run, name=f"luma-{operation_id}", daemon=True)
+    request_ctx = contextvars.copy_context()
+    thread = threading.Thread(target=request_ctx.run, args=(run,), name=f"luma-{operation_id}", daemon=True)
     with _FLEET_UPDATE_LOCK:
         _FLEET_UPDATE_THREADS[operation_id] = thread
     thread.start()
@@ -9467,7 +7154,8 @@ def handle_control_image_prepare_start(token: str, body: Dict[str, Any]) -> Dict
             with _CONTROL_IMAGE_PREPARE_LOCK:
                 _CONTROL_IMAGE_PREPARE_THREADS.pop(operation_id, None)
 
-    thread = threading.Thread(target=run, name=f"luma-{operation_id}", daemon=True)
+    request_ctx = contextvars.copy_context()
+    thread = threading.Thread(target=request_ctx.run, args=(run,), name=f"luma-{operation_id}", daemon=True)
     with _CONTROL_IMAGE_PREPARE_LOCK:
         _CONTROL_IMAGE_PREPARE_THREADS[operation_id] = thread
     thread.start()
@@ -10053,17 +7741,10 @@ def handle_compose_deployment(token: str, body: Dict[str, Any], *, progress: Cal
         target = _resolve_control_path(compose_stack_path(config, deployment), config_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))
-        deployment, image_cache = _deploy_step(
-            steps,
-            "Cache compose images on Builder",
-            lambda: _cache_compose_images_on_builder(
-                config,
-                state,
-                deployment,
-                progress=progress,
-            ),
-            progress=progress,
-        )
+        image_cache: Dict[str, Any] = {
+            "message": "Compose images use their declared pull references",
+            "images": {},
+        }
         stack_text = _deploy_step(
             steps,
             "Render compose Nomad job",
@@ -10082,12 +7763,6 @@ def handle_compose_deployment(token: str, body: Dict[str, Any], *, progress: Cal
             _deploy_step(
                 steps, "Check Observe access credentials",
                 lambda: guard_access_credentials(target, stack_text, state),
-                progress=progress,
-            )
-        if not _skip_orchestrator(body):
-            _deploy_step(
-                steps, "Verify managed registry access",
-                lambda: _ensure_job_managed_registry_access(config, state, stack_text, progress=progress),
                 progress=progress,
             )
         _emit_compose_storage_mount_warnings(steps, progress, target, stack_text, deployment)
@@ -12881,7 +10556,7 @@ def _build_summary(state: Dict[str, Any]) -> Dict[str, Any]:
                 "agentOs": str(agent.get("os") or ""),
                 "nativePlatform": _container_platform_for_node(record),
                 "storageCapabilities": [str(value) for value in agent.get("capabilities") or []],
-                "ready": _node_agent_is_ready(record, required_capability="docker-build"),
+                "ready": _node_agent_is_ready(record, required_capability="control-image-mirror-v1"),
             }
         )
     return {
@@ -14304,48 +11979,9 @@ def _resolve_service_image_for_deployment(
     registry_auth: Dict[str, str] | None = None,
     progress: Callable[[dict[str, str]], None] | None = None,
 ) -> tuple[ServiceSpec, Dict[str, Any]]:
-    build = _build_config(state)
-    if not str(build.get("registryHost") or "").strip() and not str(
-        build.get("pushHost") or ""
-    ).strip():
-        # Existing clusters may upgrade Control before adopting a Builder. Keep
-        # their historical pull path available, but any cluster with Builder
-        # registry settings takes the centralized cache path exclusively.
-        return _resolve_service_image_without_builder(
-            config, service, state, registry_auth=registry_auth
-        )
-    images = [service.image, *_fallback_images(config, service.image)]
-    errors: list[str] = []
-    platform = str(service.node_platform or "").strip()
-    for image in images:
-        image_registry_auth = registry_auth if registry_auth_matches_image(registry_auth, image) else None
-        try:
-            cached = _cache_runtime_image_on_builder(
-                config,
-                state,
-                image,
-                platform=platform,
-                progress=progress,
-            )
-            deploy_image = str(cached["deployed"])
-            image_result = {
-                "requested": service.image,
-                "selected": image,
-                "deployed": deploy_image,
-                "fallback": image != service.image,
-                "registryAuth": bool(image_registry_auth),
-                "forcePull": False,
-                "platform": platform,
-                "node": service.node or "",
-                "builderNode": cached["builderNode"],
-                "cached": cached["cached"],
-                "cacheImage": cached["cacheImage"],
-                "resolvedBy": "builder-cache",
-            }
-            return replace(service, image=deploy_image), image_result
-        except LumaError as exc:
-            errors.append(f"{image}: {exc}")
-    raise LumaError("Builder could not cache the service image; tried " + "; ".join(errors))
+    return _resolve_service_image_without_builder(
+        config, service, state, registry_auth=registry_auth
+    )
 
 
 def _resolve_service_image_without_builder(
@@ -14420,203 +12056,6 @@ def _resolve_service_image_without_builder(
         f"unable to pull service image on target node {service.node}; tried "
         + "; ".join(errors)
     )
-
-
-def _runtime_image_cache_repository(image: str) -> str:
-    host = normalize_registry_host(registry_host_from_image(image))
-    repository = _image_repository(image)
-    parts = repository.split("/")
-    if parts and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
-        parts = parts[1:]
-    if host in DOCKER_HUB_HOSTS and len(parts) == 1:
-        parts.insert(0, "library")
-    safe_host = re.sub(r"[^a-z0-9._-]+", "-", host.lower()).strip("-.")
-    safe_parts = [
-        re.sub(r"[^a-z0-9._-]+", "-", part.lower()).strip("-.")
-        for part in parts
-    ]
-    safe_parts = [part for part in safe_parts if part]
-    if not safe_host or not safe_parts:
-        raise LumaError(f"cannot derive Builder cache repository for image: {image}")
-    return "/".join(["luma-cache", safe_host, *safe_parts])
-
-
-def _rewrite_internal_push_ref(image: str, push_host: str, pull_host: str) -> str:
-    source_host = normalize_registry_host(registry_host_from_image(image))
-    if source_host != push_host or push_host == pull_host:
-        return image
-    prefix, separator, remainder = image.partition("/")
-    if not separator or normalize_registry_host(prefix) != push_host:
-        return image
-    return f"{pull_host}/{remainder}"
-
-
-def _cache_runtime_image_on_builder(
-    config: Any,
-    state: Dict[str, Any],
-    image: str,
-    *,
-    platform: str = "",
-    progress: Callable[[dict[str, str]], None] | None = None,
-) -> Dict[str, Any]:
-    build = _build_config(state)
-    pull_host_raw = str(build.get("registryHost") or "").strip()
-    push_host_raw = str(build.get("pushHost") or "").strip()
-    if not pull_host_raw or not push_host_raw:
-        raise LumaError(
-            "Builder registry is not configured; set both build.registryHost and build.pushHost"
-        )
-    pull_host = normalize_registry_host(pull_host_raw)
-    push_host = normalize_registry_host(push_host_raw)
-    source_host = normalize_registry_host(registry_host_from_image(image))
-    if source_host in {pull_host, push_host}:
-        internal_image = _rewrite_internal_push_ref(image, push_host, pull_host)
-        return {
-            "deployed": internal_image,
-            "cacheImage": internal_image,
-            "builderNode": str(build.get("defaultNode") or DEFAULT_BUILD_NODE_NAME),
-            "cached": False,
-        }
-    if source_host not in _egress_pull_registries() and _registry_auth_for_image(state, image):
-        # Authenticated private/cloud registries (e.g. Aliyun ACR, Harbor) are
-        # configured for direct pull on target nodes; never bounce them through
-        # the Builder registry or require a legacy Builder node to be online.
-        return {
-            "deployed": image,
-            "cacheImage": image,
-            "builderNode": "",
-            "cached": False,
-        }
-    # A deployment can cache several large images. Its original node snapshot
-    # may outlive the heartbeat window while earlier copies are still running.
-    # Keep the deployment's build configuration, but validate current readiness.
-    state = {**state, "nodes": load_runtime_state().get("nodes") or {}}
-    build_node = _require_build_node(
-        state,
-        str(build.get("defaultNode") or DEFAULT_BUILD_NODE_NAME),
-        purpose="runtime image cache",
-    )
-
-    selected_platform = str(platform or "").strip()
-    if selected_platform.startswith("darwin/"):
-        selected_platform = "linux/" + selected_platform.split("/", 1)[1]
-    if selected_platform and selected_platform not in {"linux/amd64", "linux/arm64"}:
-        raise LumaError(f"unsupported runtime image platform: {selected_platform}")
-    repository = _runtime_image_cache_repository(image)
-    cache_key = hashlib.sha256(
-        f"{image}\n{selected_platform or 'multi-platform'}".encode("utf-8")
-    ).hexdigest()[:20]
-    push_image = f"{push_host}/{repository}:{cache_key}"
-    destination_image = f"{pull_host}/{repository}:{cache_key}"
-    insecure = registry_host_allows_http(state, push_host)
-    result = _run_node_agent_task(
-        state,
-        build_node,
-        "cache-runtime-image",
-        {
-            "sourceImage": image,
-            "pushImage": push_image,
-            "destinationImage": destination_image,
-            "platform": selected_platform,
-            "proxy": _egress_proxy_for_node(config, state, build_node),
-            "insecure": insecure,
-            "timeout": 1800,
-        },
-        timeout=1860,
-        required_capability="runtime-image-cache-v1",
-        progress=progress,
-    )
-    digest = str(result.get("digest") or "").strip()
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-        raise LumaError("Builder image cache returned no verified digest")
-    return {
-        "deployed": f"{_image_repository(destination_image)}@{digest}",
-        "cacheImage": destination_image,
-        "builderNode": build_node,
-        "cached": True,
-    }
-
-
-def _cache_compose_images_on_builder(
-    config: Any,
-    state: Dict[str, Any],
-    deployment: ComposeDeploymentSpec,
-    *,
-    progress: Callable[[dict[str, str]], None] | None = None,
-) -> tuple[ComposeDeploymentSpec, Dict[str, Any]]:
-    build = _build_config(state)
-    if not str(build.get("registryHost") or "").strip() and not str(
-        build.get("pushHost") or ""
-    ).strip():
-        return deployment, {
-            "message": "Builder Registry is not configured; Compose images keep their existing pull references",
-            "images": {},
-            "legacy": True,
-        }
-    compose = copy.deepcopy(deployment.compose)
-    services = compose.get("services") if isinstance(compose.get("services"), dict) else {}
-    mac_network = uses_macos_compose_network(deployment, _state_nodes(state))
-    cached_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
-    results: Dict[str, Dict[str, Any]] = {}
-    for service_name, raw_service in services.items():
-        if not isinstance(raw_service, dict):
-            continue
-        image = str(raw_service.get("image") or "").strip()
-        if not image:
-            continue
-        override = deployment.services.get(str(service_name))
-        platform = ""
-        if override and override.node:
-            nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-            record = _node_record_for_name(nodes, override.node)
-            if isinstance(record, dict):
-                platform = _nomad_node_platform_from_record(record)
-        key = (image, platform)
-        cached = cached_by_key.get(key)
-        if cached is None:
-            candidates = [image, *_fallback_images(config, image)]
-            errors: list[str] = []
-            for candidate in candidates:
-                try:
-                    cached = _cache_runtime_image_on_builder(
-                        config,
-                        state,
-                        candidate,
-                        platform=platform,
-                        progress=progress,
-                    )
-                    cached = {
-                        **cached,
-                        "requested": image,
-                        "selected": candidate,
-                        "fallback": candidate != image,
-                    }
-                    break
-                except LumaError as exc:
-                    errors.append(f"{candidate}: {exc}")
-            if cached is None:
-                raise LumaError(
-                    f"Builder could not cache Compose image for {service_name}; tried "
-                    + "; ".join(errors)
-                )
-            cached_by_key[key] = cached
-        raw_service["image"] = str(cached["deployed"])
-        results[str(service_name)] = dict(cached)
-    network_image = None
-    network_cache = None
-    if mac_network:
-        # Cache the multi-platform helper separately; never overwrite a user's
-        # Compose service to inject an infrastructure image.
-        network_cache = _cache_runtime_image_on_builder(
-            config, state, compose_network_image(config), progress=progress,
-        )
-        network_image = str(network_cache["deployed"])
-    cached_count = sum(1 for item in results.values() if item.get("cached"))
-    return replace(deployment, compose=compose, network_image=network_image), {
-        "message": f"{len(results)} Compose image(s) ready in Builder Registry ({cached_count} cached)",
-        "images": results,
-        **({"networkImage": network_cache} if network_cache else {}),
-    }
 
 
 def _resolve_mutable_service_image_from_registry(
@@ -15646,7 +13085,6 @@ async def _asgi_health(_: Request) -> JSONResponse:
                 "system-update-v1",
                 "control-image-preparation-v1",
                 "route-sentinel-v1",
-                "registry-management-v1",
                 "dashboard-sessions-v1",
                 "addons-v1",
                 "addon-sso-v1",
@@ -15885,26 +13323,22 @@ async def _asgi_auth(request: Request) -> Response:
             from . import addons as control_addons
             return _auth_json(await run_in_threadpool(control_addons.addon_login_info, addon_info_match.group(1)))
         addon_auth_match = re.fullmatch(r"/v1/auth/addon/([a-z][a-z0-9-]{0,31})/(authorize|exchange|verify|logout)", path)
-        if method == "POST" and addon_auth_match:
+        legacy_builder_match = re.fullmatch(r"/v1/auth/builder/(authorize|exchange|verify|logout)", path)
+        if method == "POST" and (addon_auth_match or legacy_builder_match):
             from . import addon_auth
-            addon_id, action = addon_auth_match.group(1), addon_auth_match.group(2)
+            if addon_auth_match:
+                addon_id, action = addon_auth_match.group(1), addon_auth_match.group(2)
+                token_prefix = "las_"
+            else:
+                addon_id, action = "builder", legacy_builder_match.group(1)
+                token_prefix = "lbs_"
             if action == "authorize":
                 return _auth_json(await run_in_threadpool(addon_auth.authorize, addon_id, session_id, request.headers, body))
             if action == "exchange":
-                return _auth_json(await run_in_threadpool(addon_auth.exchange, addon_id, body))
+                return _auth_json(await run_in_threadpool(functools.partial(addon_auth.exchange, addon_id, body, token_prefix=token_prefix)))
             if action == "verify":
                 return _auth_json(await run_in_threadpool(addon_auth.verify, addon_id, bearer_token(request.headers)))
             return _auth_json(await run_in_threadpool(addon_auth.logout, addon_id, bearer_token(request.headers)))
-        if method == "POST" and path.startswith("/v1/auth/builder/"):
-            from . import builder_auth
-            if path == "/v1/auth/builder/authorize":
-                return _auth_json(await run_in_threadpool(builder_auth.authorize, session_id, request.headers, body))
-            if path == "/v1/auth/builder/exchange":
-                return _auth_json(await run_in_threadpool(builder_auth.exchange, body))
-            if path == "/v1/auth/builder/verify":
-                return _auth_json(await run_in_threadpool(builder_auth.verify, bearer_token(request.headers)))
-            if path == "/v1/auth/builder/logout":
-                return _auth_json(await run_in_threadpool(builder_auth.logout, bearer_token(request.headers)))
         if method == "GET" and path == "/v1/auth/config":
             return _auth_json(await run_in_threadpool(dashboard_auth.public_config))
         if method == "GET" and path == "/v1/auth/session":
@@ -15984,26 +13418,6 @@ async def _asgi_authenticated_get(request: Request) -> Response:
         if operations_api.handles(parsed_path):
             result = await run_in_threadpool(functools.partial(operations_api.dispatch, token, "GET", parsed_path, query=dict(request.query_params)))
             return _json_response(200, result)
-        if parsed_path == "/v1/registry/inventory":
-            refresh = str(request.query_params.get("refresh") or "").lower() in {"1", "true", "yes"}
-            payload = await run_in_threadpool(
-                functools.partial(handle_registry_inventory, token, refresh=refresh)
-            )
-            try:
-                offset = int(str(request.query_params.get("offset") or "0"))
-                limit = int(str(request.query_params.get("limit") or "0"))
-            except ValueError as exc:
-                raise LumaError("registry inventory offset and limit must be integers") from exc
-            page = _registry_inventory_page(
-                payload,
-                offset=offset,
-                limit=limit,
-                query=str(request.query_params.get("q") or ""),
-                status=str(request.query_params.get("status") or ""),
-            )
-            return _compact_json_response(request, page)
-        if parsed_path == "/v1/registry/policy":
-            return _json_response(200, await run_in_threadpool(handle_registry_policy_get, token))
 
         if parsed_path == "/v1/history":
             return _json_response(200, await run_in_threadpool(handle_history_list, token, _history_query(request.url.query)))
@@ -16205,36 +13619,6 @@ async def _asgi_authenticated_post(request: Request) -> Response:
         if operations_api.handles(path):
             result = await run_in_threadpool(functools.partial(operations_api.dispatch, token, "POST", path, body=body, query=dict(request.query_params)))
             return _json_response(200, result)
-        if path == "/v1/registry/deletions/preview":
-            return _json_response(200, await run_in_threadpool(handle_registry_deletion_preview, token, body))
-        if path == "/v1/registry/deletions":
-            return _json_response(201, await run_in_threadpool(handle_registry_deletion_create, token, body))
-        registry_deletion_action = re.fullmatch(
-            r"/v1/registry/deletions/([^/]+)/(cancel|execute|restore)", path
-        )
-        if registry_deletion_action:
-            deletion_id = urllib.parse.unquote(registry_deletion_action.group(1))
-            action = str(registry_deletion_action.group(2))
-            if action == "cancel":
-                result = await run_in_threadpool(handle_registry_deletion_cancel, token, deletion_id)
-            elif action == "execute":
-                result = await run_in_threadpool(handle_registry_deletion_execute, token, deletion_id, body)
-            else:
-                result = await run_in_threadpool(handle_registry_deletion_restore, token, deletion_id)
-            return _json_response(200, result)
-        if path == "/v1/registry/purge":
-            return _json_response(200, await run_in_threadpool(handle_registry_purge, token, body))
-        if path == "/v1/registry/gc/preview":
-            return _json_response(200, await run_in_threadpool(functools.partial(handle_registry_gc, token, execute=False)))
-        if path == "/v1/registry/gc":
-            return _json_response(
-                200,
-                await run_in_threadpool(
-                    functools.partial(handle_registry_gc, token, execute=True, force=bool(body.get("force")))
-                ),
-            )
-        if path == "/v1/registry/policy":
-            return _json_response(200, await run_in_threadpool(handle_registry_policy_set, token, body))
         routes: dict[str, Callable[..., Dict[str, Any]]] = {
             "/v1/auth/login/verify": handle_login_verify,
             "/v1/nodes/register": handle_node_register,
@@ -16255,7 +13639,6 @@ async def _asgi_authenticated_post(request: Request) -> Response:
             "/v1/compose-deployments": handle_compose_deployment,
             "/v1/compose-deployments/preview": handle_compose_deployment_preview,
             "/v1/builds": handle_build_deploy,
-            "/v1/registry/serve": handle_registry_serve,
             "/v1/services/remove": handle_service_remove,
             "/v1/services/rollback": handle_service_rollback,
             "/v1/services/history": handle_service_history,
@@ -16292,8 +13675,6 @@ async def _asgi_authenticated_post(request: Request) -> Response:
             return _asgi_stream_build_deploy(token, body)
         if path == "/v1/applications/update/stream":
             return _asgi_stream_application_update(token, body)
-        if path == "/v1/registry/serve/stream":
-            return _asgi_stream_registry_serve(token, body)
         if path == "/v1/dashboard/pull-diagnostics/stream":
             return _asgi_stream_pull_diagnostics(token, body)
         if path == "/v1/auth/login/verify":
@@ -16386,7 +13767,43 @@ async def _next_stream_event(queue: "asyncio.Queue[Any]") -> Any:
         return _STREAM_HEARTBEAT
 
 
-def _asgi_stream_deployment(token: str, body: Dict[str, Any], *, compose: bool) -> StreamingResponse:
+_STREAM_EXECUTOR_MAX_WORKERS = max(int(os.environ.get("LUMA_STREAM_MAX_WORKERS", "16")), 2)
+_STREAM_EXECUTOR_LOCK = threading.Lock()
+_STREAM_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _stream_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _STREAM_EXECUTOR
+    with _STREAM_EXECUTOR_LOCK:
+        if _STREAM_EXECUTOR is None or getattr(_STREAM_EXECUTOR, "_shutdown", False):
+            _STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_STREAM_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="luma-stream",
+            )
+        return _STREAM_EXECUTOR
+
+
+def _shutdown_stream_executor() -> None:
+    global _STREAM_EXECUTOR
+    with _STREAM_EXECUTOR_LOCK:
+        executor = _STREAM_EXECUTOR
+        _STREAM_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=False)
+
+
+atexit.register(_shutdown_stream_executor)
+
+
+def _asgi_stream_operation(
+    label: str,
+    work: Callable[[Callable[[Dict[str, Any]], None]], Dict[str, Any]],
+    *,
+    log_luma_error: bool = False,
+) -> StreamingResponse:
+    """Stream NDJSON progress from a bounded worker preserving request contextvars."""
+    request_ctx = contextvars.copy_context()
+
     async def generate() -> AsyncIterator[bytes]:
         queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_STREAM_QUEUE_SIZE)
         loop = asyncio.get_running_loop()
@@ -16396,23 +13813,23 @@ def _asgi_stream_deployment(token: str, body: Dict[str, Any], *, compose: bool) 
 
         def run() -> None:
             try:
-                handler = handle_compose_deployment if compose else handle_deployment
-                result = handler(token, body, progress=emit)
+                result = work(emit)
                 emit({"status": "done", "result": result})
             except LumaError as exc:
                 request_id = _request_id()
-                # Log server-side too: a client-only failure event leaves no
-                # trace in the manager logs to correlate a failed deploy with.
-                print(f"requestId={request_id} stream deployment failed: {exc}", file=sys.stderr, flush=True)
+                if log_luma_error:
+                    # Log server-side too: a client-only failure event leaves no
+                    # trace in the manager logs to correlate a failed deploy with.
+                    print(f"requestId={request_id} stream {label} failed: {exc}", file=sys.stderr, flush=True)
                 emit({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=request_id, include_error=False)})
             except Exception as exc:
                 request_id = _request_id()
-                print(f"requestId={request_id} stream deployment internal error: {exc}", file=sys.stderr, flush=True)
+                print(f"requestId={request_id} stream {label} internal error: {exc}", file=sys.stderr, flush=True)
                 emit({"status": "fail", "message": str(exc), **_error_payload("internal_error", str(exc), request_id=request_id, include_error=False)})
             finally:
                 _stream_enqueue(loop, queue, None)
 
-        threading.Thread(target=run, daemon=True).start()
+        _stream_executor().submit(request_ctx.run, run)
         while True:
             event = await _next_stream_event(queue)
             if event is _STREAM_HEARTBEAT:
@@ -16425,150 +13842,36 @@ def _asgi_stream_deployment(token: str, body: Dict[str, Any], *, compose: bool) 
             yield json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _asgi_stream_deployment(token: str, body: Dict[str, Any], *, compose: bool) -> StreamingResponse:
+    handler = handle_compose_deployment if compose else handle_deployment
+    return _asgi_stream_operation(
+        "deployment",
+        lambda emit: handler(token, body, progress=emit),
+        log_luma_error=True,
+    )
 
 
 def _asgi_stream_build_deploy(token: str, body: Dict[str, Any]) -> StreamingResponse:
-    async def generate() -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_STREAM_QUEUE_SIZE)
-        loop = asyncio.get_running_loop()
-
-        def emit(event: Dict[str, Any]) -> None:
-            _stream_enqueue(loop, queue, dict(event))
-
-        def run() -> None:
-            try:
-                result = handle_build_deploy(token, body, progress=emit)
-                emit({"status": "done", "result": result})
-            except LumaError as exc:
-                emit({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=_request_id(), include_error=False)})
-            except Exception as exc:
-                request_id = _request_id()
-                print(f"requestId={request_id} stream build deploy internal error: {exc}", file=sys.stderr, flush=True)
-                emit({"status": "fail", "message": str(exc), **_error_payload("internal_error", str(exc), request_id=request_id, include_error=False)})
-            finally:
-                _stream_enqueue(loop, queue, None)
-
-        threading.Thread(target=run, daemon=True).start()
-        while True:
-            event = await _next_stream_event(queue)
-            if event is _STREAM_HEARTBEAT:
-                # Long silent steps (ESA certificate, image copies) must not let
-                # proxies drop the stream as idle; clients skip blank lines.
-                yield b"\n"
-                continue
-            if event is None:
-                break
-            yield json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
-
-    return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _asgi_stream_operation(
+        "build deploy",
+        lambda emit: handle_build_deploy(token, body, progress=emit),
+    )
 
 
 def _asgi_stream_build_run_retry(token: str, build_id: str, body: Dict[str, Any] | None = None) -> StreamingResponse:
-    async def generate() -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_STREAM_QUEUE_SIZE)
-        loop = asyncio.get_running_loop()
-
-        def emit(event: Dict[str, Any]) -> None:
-            _stream_enqueue(loop, queue, dict(event))
-
-        def run() -> None:
-            try:
-                result = handle_build_run_retry(token, build_id, body, progress=emit)
-                emit({"status": "done", "result": result})
-            except LumaError as exc:
-                emit({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=_request_id(), include_error=False)})
-            except Exception as exc:
-                request_id = _request_id()
-                print(f"requestId={request_id} stream build retry internal error: {exc}", file=sys.stderr, flush=True)
-                emit({"status": "fail", "message": str(exc), **_error_payload("internal_error", str(exc), request_id=request_id, include_error=False)})
-            finally:
-                _stream_enqueue(loop, queue, None)
-
-        threading.Thread(target=run, daemon=True).start()
-        while True:
-            event = await _next_stream_event(queue)
-            if event is _STREAM_HEARTBEAT:
-                # Long silent steps (ESA certificate, image copies) must not let
-                # proxies drop the stream as idle; clients skip blank lines.
-                yield b"\n"
-                continue
-            if event is None:
-                break
-            yield json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
-
-    return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _asgi_stream_operation(
+        "build retry",
+        lambda emit: handle_build_run_retry(token, build_id, body, progress=emit),
+    )
 
 
 def _asgi_stream_application_update(token: str, body: Dict[str, Any]) -> StreamingResponse:
-    async def generate() -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_STREAM_QUEUE_SIZE)
-        loop = asyncio.get_running_loop()
-
-        def emit(event: Dict[str, Any]) -> None:
-            _stream_enqueue(loop, queue, dict(event))
-
-        def run() -> None:
-            try:
-                result = handle_application_update(token, body, progress=emit)
-                emit({"status": "done", "result": result})
-            except LumaError as exc:
-                emit({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=_request_id(), include_error=False)})
-            except Exception as exc:
-                request_id = _request_id()
-                print(f"requestId={request_id} stream application update internal error: {exc}", file=sys.stderr, flush=True)
-                emit({"status": "fail", "message": str(exc), **_error_payload("internal_error", str(exc), request_id=request_id, include_error=False)})
-            finally:
-                _stream_enqueue(loop, queue, None)
-
-        threading.Thread(target=run, daemon=True).start()
-        while True:
-            event = await _next_stream_event(queue)
-            if event is _STREAM_HEARTBEAT:
-                # Long silent steps (ESA certificate, image copies) must not let
-                # proxies drop the stream as idle; clients skip blank lines.
-                yield b"\n"
-                continue
-            if event is None:
-                break
-            yield json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
-
-    return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-
-def _asgi_stream_registry_serve(token: str, body: Dict[str, Any]) -> StreamingResponse:
-    async def generate() -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_STREAM_QUEUE_SIZE)
-        loop = asyncio.get_running_loop()
-
-        def emit(event: Dict[str, Any]) -> None:
-            _stream_enqueue(loop, queue, dict(event))
-
-        def run() -> None:
-            try:
-                result = handle_registry_serve(token, body, progress=emit)
-                emit({"status": "done", "result": result})
-            except LumaError as exc:
-                emit({"status": "fail", "message": str(exc), **_error_payload("luma_error", str(exc), request_id=_request_id(), include_error=False)})
-            except Exception as exc:
-                request_id = _request_id()
-                print(f"requestId={request_id} stream registry serve internal error: {exc}", file=sys.stderr, flush=True)
-                emit({"status": "fail", "message": str(exc), **_error_payload("internal_error", str(exc), request_id=request_id, include_error=False)})
-            finally:
-                _stream_enqueue(loop, queue, None)
-
-        threading.Thread(target=run, daemon=True).start()
-        while True:
-            event = await _next_stream_event(queue)
-            if event is _STREAM_HEARTBEAT:
-                # Long silent steps (ESA certificate, image copies) must not let
-                # proxies drop the stream as idle; clients skip blank lines.
-                yield b"\n"
-                continue
-            if event is None:
-                break
-            yield json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
-
-    return StreamingResponse(generate(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _asgi_stream_operation(
+        "application update",
+        lambda emit: handle_application_update(token, body, progress=emit),
+    )
 
 
 def _asgi_stream_pull_diagnostics(token: str, body: Dict[str, Any]) -> StreamingResponse:
@@ -16668,10 +13971,6 @@ async def _operations_lifespan(app: Starlette):
     worker = operations_api.OperationsWorker()
     app.state.operations_worker = worker
     worker.start()
-    registry_stop = threading.Event()
-    registry_thread = _start_registry_automation(registry_stop)
-    app.state.registry_automation_stop = registry_stop
-    app.state.registry_automation_thread = registry_thread
     try:
         from . import dashboard_bundle
 
@@ -16694,7 +13993,6 @@ async def _operations_lifespan(app: Starlette):
     try:
         yield
     finally:
-        await run_in_threadpool(_stop_registry_automation, registry_stop, registry_thread)
         await run_in_threadpool(worker.close)
 
 

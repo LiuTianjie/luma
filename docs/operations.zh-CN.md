@@ -310,7 +310,7 @@ Manager 和节点都运行一个小的 Tailscale 看门狗，连续探测对端�
 
 远程仓库构建运行在独立解耦的 **Luma Build** 插件（`luma-build`）和由 `luma runner` 管理的无状态 **Build Runner** 之上。Runner 通过专属令牌认证接入（`luma builder token create <name>` + `luma runner join`），**不需要**执行 `luma node join` 或安装 Nomad。Runner 以本机系统服务（`luma runner start|stop|restart|status|logs --follow`）或 Docker 容器方式运行，自带持久化本地 BuildKit 缓存与自动 LRU 回收，主机重启后自动重连。Runner 生命周期、镜像加速与移除见[构建 Runner](runners.zh-CN.md)。
 
-对于已加入集群的工作节点（例如业务运行节点或通过 `luma registry serve` 承载自托管镜像仓库的节点），`luma node join` 会安装节点 agent 服务。Linux 使用 `luma-node-agent.service`（开机启用、`Restart=always`），macOS 使用 `io.luma.node-agent` LaunchDaemon（`RunAtLoad`、`KeepAlive`）。Nomad 由自己的系统服务管理，容器与 BuildKit 生命周期由 Docker 管理。macOS 上的 Docker Desktop 或 OrbStack 仍须配置为随用户登录启动；agent 自启不等于 Docker 已经可用。
+对于已加入集群的工作节点，`luma node join` 会安装节点 agent 服务。Linux 使用 `luma-node-agent.service`（开机启用、`Restart=always`），macOS 使用 `io.luma.node-agent` LaunchDaemon（`RunAtLoad`、`KeepAlive`）。Nomad 由自己的系统服务管理，容器与 BuildKit 生命周期由 Docker 管理。macOS 上的 Docker Desktop 或 OrbStack 仍须配置为随用户登录启动；agent 自启不等于 Docker 已经可用。
 
 加入节点、agent 更新和独立安装脚本复用 `luma/agent.py` 中的服务定义及节点 Tailscale 看门狗安装逻辑。独立安装脚本只会刷新已有 `agent.json` 的节点，不会把普通 CLI 客户端变成集群节点或构建 Runner。不要在单台机器上另加无源码的启动补丁作为正常安装步骤。
 
@@ -384,29 +384,9 @@ luma manager ip-change --old 203.0.113.10 --new 203.0.113.20 --domain luma.examp
 
 它先通过 HTTPS 验证新地址，然后只更新 Manager 的 `publicIp`、`providers.dns.edgeTarget` 以及与旧地址完全匹配的 Cloudflare A 记录。它会备份 `luma.yaml`，复用正在运行的 Control 镜像，不会重新部署应用。部分失败后重跑即可补完剩余记录。
 
-## Registry 可清理镜像 {#registry-cleanup-candidates}
-
-Control 保护当前 Nomad Job、活跃 allocation（包括发布过程中仍在运行的旧版本）、排队/运行/收尾中的构建和活跃 Agent 任务所引用的镜像。历史成功构建、非活跃 Nomad 版本、残留部署记录、每仓库及系统版本保留数量，不再提供永久保护。
-
-镜像首次在完整扫描中确认无引用后，开始记录未使用时间。连续观察到未使用满 7 天后，标记为可清理；重新使用会重置计时，扫描不完整时保守重置并标记为 `unknown`。不会以镜像创建时间推断未使用时长，也不追踪外部客户端直接拉取 Registry 的次数。计时按仓库和 digest 保存在 Control 状态目录的 `registry-usage.json` 中，与可失效的镜像列表缓存分开，Control 重启后保留。
-
-升级时旧策略迁移为 7 天和 `recommend` 模式，只标记可清理，不自动删除。已有镜像不会按创建日期倒推未使用时长。`--max-age-days` 现在表示连续未使用天数；已弃用的 `--keep-last` 和 `--system-keep-last` 不再提供豁免。管理员之后仍可显式切换模式。此改动升级 Control 后生效，无需重新部署 Registry 或升级节点 Agent。
-
 ## 新节点上的私有镜像仓库 {#private-registries-on-new-nodes}
 
-`luma node join` 和 `luma node nomad-join` 在配置好 Docker 和 Tailscale 之后、启动 Nomad 之前，准备托管 HTTP 镜像仓库访问。地址来自控制面登记的 HTTP transport。保留一条窄的历史兼容规则：已配置的 Builder Registry 使用已注册节点的 Tailscale IP 和 `5000` 端口，且未登记明确 transport、未保存该仓库凭据时，也按 HTTP 处理。不会将其他私有地址、公共镜像仓库或已登记的 HTTPS 地址推断为 HTTP。
-
-单服务和 Compose 正式部署在提交最终 Nomad job 之前，根据最终 Docker 镜像中的托管 HTTP 地址、实际落点约束和健康的 task driver，检查全部符合条件的目标节点。修改任何目标的配置前，所有目标都必须声明 `managed-registry-access-v2`。按 region 部署也会检查新加入的合格节点；旧 agent、未知运行时或无法判断的落点约束都会阻止提交。Manager 若属于目标，只做只读验证；缺少配置时需在宿主机维护，预检不会修改 Manager 的 Docker 或代理配置。
-
-滚动升级时，修正后的 agent 同时声明 v1 和 v2，保持公开 action 和 payload 不变，统一使用同一实现。仍要求 v1 的旧 Control 可以调用修正后的 agent；新 Control 要求 v2，拒绝仅支持 v1 的旧 agent。应先升级所有合格的目标 agent，再升级 Control。
-
-Linux 使用本机 `/var/run/docker.sock`，读取 Docker 实际 JSON 字段 `HttpProxy`、`HttpsProxy` 和 `NoProxy`。只有 HTTP transport 或有效代理绕过需要配置时，才补充精确的托管地址；保留无关配置，并在修改 `daemon.json` 前备份。缺少代理事实会报错，不能当作直连。
-
-macOS 会识别实际 OrbStack socket 的所有者。HTTP transport 由该用户的 `~/.orbstack/config/docker.json` 管理，代理策略则读取 OrbStack 原生的 `network_proxy` 和 `network.proxy.exclude`；`auto` 模式还会检查 macOS 系统实际生效的代理配置。不能仅凭 Docker 中的 OrbStack 内置 broker 地址非空，就判断存在外部代理。确认有效上游代理需要绕过时，Luma 通过原生配置入口保留已有排除项，只追加缺失的托管地址。未知模式、不支持的 PAC/WPAD 配置、不完整的检查结果及其他 macOS Docker 运行时都会明确失败。配置后回读生效状态，并通过 HTTP 探测各仓库的 `/v2/`；仅文件写入成功不算验证通过。
-
-已有配置与引擎实际状态都满足要求时，即使有运行中容器也可以完成验证。任何需要的配置修改，包括无需重启 Docker 即可生效的原生代理排除项，都要求引擎空闲；否则需在维护窗口排空节点后重试。Luma 仅在 HTTP transport 配置需要时重启 Docker，并准确返回是否重启。单独升级 agent 不会配置或重启 Docker；后续正常 join 或 deploy 才执行所需验证，并在允许时配置。
-
-`luma registry serve` 记录托管镜像仓库使用 HTTP 还是 HTTPS，并部署 registry 服务，不再为集群全部节点配置 Docker。registry 服务自身最终使用的镜像也走同一目标预检；使用新仓库的节点在各自 join 或 deploy 时按需准备访问。
+请使用外部 HTTPS OCI 镜像仓库（如阿里云 ACR、GHCR 或 Gitea），并通过 `luma registry login <host>` 在 Control 上保存拉取凭据。Control 加密存储凭据，并在渲染 Nomad Job 时注入任务级镜像仓库认证。旧版自托管 HTTP 镜像仓库管理命令（`luma registry serve|images|delete|deletion|gc|policy`）已下线；历史存量工作负载引用的内网 RFC1918/CGNAT HTTP 地址在迁移期间仍可正常读取，新部署将直接从外部镜像仓库拉取，不再经内部缓存镜像转存。
 
 ## 所需网络端口 {#required-network-ports}
 

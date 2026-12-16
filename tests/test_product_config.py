@@ -1013,9 +1013,7 @@ class ProductConfigTests(unittest.TestCase):
         self.assertIn("container-terminal", node_agent_capabilities("darwin"))
         with patch("luma.agent._crane_binary", return_value="/usr/local/bin/crane"):
             self.assertIn("control-image-mirror-v1", node_agent_capabilities("linux"))
-            self.assertIn("system-image-mirror-v1", node_agent_capabilities("linux"))
             self.assertNotIn("control-image-mirror-v1", node_agent_capabilities("darwin"))
-            self.assertNotIn("system-image-mirror-v1", node_agent_capabilities("darwin"))
 
     def test_node_agent_diagnostics_reports_docker_mirrors_proxy_nomad_and_pull_errors(self):
         executor = Mock()

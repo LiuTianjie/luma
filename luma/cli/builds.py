@@ -7,12 +7,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict
-from ..build_capabilities import NATIVE_ARM_BUILD_CAPABILITY, repository_build_requirements, require_build_result_capabilities
+from ..build_capabilities import NATIVE_ARM_BUILD_CAPABILITY
 from ..control.client import ControlClient
 from ..errors import ControlRequestError, LumaError
 from ..service import slugify
 from . import common
-from .common import _control_context, _history_query, _import_env_secrets, _output_format, _print_deploy_step, _print_history_expiry, _print_history_page, _print_json, _print_success, _print_table, _quiet, _run_with_wait_heartbeat
+from .common import _control_context, _history_query, _import_env_secrets, _output_format, _print_deploy_step, _print_history_expiry, _print_history_page, _print_json, _print_success, _print_table, _quiet
 
 
 def _workflow_prepare(args: argparse.Namespace, client: ControlClient, *, name: str = "", repo_url: str = "") -> None:
@@ -288,119 +288,18 @@ def cmd_workflow(args: argparse.Namespace) -> int:
 
 
 def cmd_import(args: argparse.Namespace) -> int:
-    output_format = _output_format(args)
-    quiet = _quiet(args) or output_format != "text"
-    if args.timeout < 1:
-        raise LumaError("--timeout must be at least 1 second")
-    if not args.repo and not (args.provider_id and args.repository):
-        raise LumaError("repo is required unless --provider-id and --repository are provided")
-    if args.repo and (args.provider_id or args.repository):
-        raise LumaError("use either repo URL/owner-name or --provider-id + --repository, not both")
-    if args.compose_sidecar and args.manifest:
-        raise LumaError("--compose-sidecar cannot be combined with --manifest")
-
-    endpoint, token, insecure, resolve_ip = _control_context(args, require_token=True)
-    source_label = args.repo or f"{args.provider_id}:{args.repository}"
-    build_node_label = args.build_node or "control default"
-    if not quiet:
-        print(f"[ok] Control endpoint: {endpoint}", flush=True)
-        print(f"[start] Import: {source_label} (build on {build_node_label})", flush=True)
-    client = common.ControlClient(endpoint, token, insecure=insecure, resolve_ip=resolve_ip)
-    required = repository_build_requirements(args.require_build_capabilities, fallback_manifest=bool(args.manifest))
-    if required:
-        client.check_build_capabilities(required=required, build_node=args.build_node)
-    _workflow_prepare(args, client)
-    manifest_text = args.manifest.read_text(encoding="utf-8") if args.manifest else ""
-    env_secrets = _import_env_secrets(args.deploy_env_file)
-
-    build_kwargs: Dict[str, Any] = dict(
-        repo_url=args.repo,
-        provider_id=args.provider_id,
-        repository=args.repository,
-        build_node=args.build_node,
-        ref=args.ref,
-        region=args.region,
-        exposure=args.exposure,
-        domain=args.domain,
-        port=args.port,
-        manifest=manifest_text,
-        compose_sidecar=args.compose_sidecar,
-        env_secrets=env_secrets,
-        platform=args.platform,
-        context=args.build_context,
-        dockerfile=args.dockerfile,
-        registry_host=args.registry_host,
-        proxy_mode=args.proxy_mode,
-        timeout=args.timeout,
+    raise LumaError(
+        "'luma import' has been retired; use 'luma builder submit' instead "
+        "(see 'luma builder submit --help')."
     )
-
-    if required:
-        build_kwargs["require_build_capabilities"] = required
-
-    streamed = False
-    result: Dict[str, Any] | None = None
-    try:
-        for event in client.build_deploy_events(**build_kwargs):
-            status = str(event.get("status") or "")
-            if output_format == "ndjson":
-                accepted = status == "done" and isinstance(event.get("result"), dict) and event["result"].get("queued") is True
-                _print_json({"type": "event", **event, **({"status": "queued"} if accepted else {})})
-            if status in {"start", "ok", "fail"}:
-                if not quiet:
-                    _print_deploy_step(event)
-                if status == "fail":
-                    raise LumaError(str(event.get("message") or "import failed"))
-            elif status == "done":
-                payload = event.get("result")
-                if not isinstance(payload, dict):
-                    raise LumaError("control API stream ended without an import result")
-                result = payload
-            streamed = True
-    except LumaError as exc:
-        if "control API error 404" not in str(exc):
-            raise
-
-    if result is None:
-        if streamed:
-            raise LumaError("control API stream ended without an import result")
-        if not quiet:
-            print(f"[start] Waiting for control plane response (timeout {args.timeout}s)", flush=True)
-        result = _run_with_wait_heartbeat(
-            lambda: client.build_deploy(**build_kwargs),
-            timeout=args.timeout,
-            emit=not quiet,
-        )
-        for step in result.get("steps") or []:
-            if isinstance(step, dict):
-                if output_format == "ndjson":
-                    _print_json({"type": "event", **step})
-                elif not quiet:
-                    _print_deploy_step(step)
-
-    result = _wait_for_queued_build(args, client, result)
-    require_build_result_capabilities(result, required, owner="Control")
-    if args.compose_sidecar and result.get("composeSidecar") != args.compose_sidecar:
-        raise LumaError(
-            "Control did not confirm the selected Compose sidecar; refusing to report import success"
-        )
-
-    _workflow_finish(args, client, result)
-    if output_format != "text":
-        _print_success(args, result)
-        return 0
-    print(f"[ok] Import finished: {result.get('service') or result.get('deployment') or source_label}")
-    if result.get("image"):
-        image = result["image"]
-        if isinstance(image, str):
-            print(f"Image built: {image}")
-        elif isinstance(image, dict):
-            print(f"Image ready: {image.get('selected') or image.get('requested')}")
-    if result.get("dns"):
-        print(result["dns"])
-    return 0
 
 
 def cmd_build(args: argparse.Namespace) -> int:
+    if args.build_command in {"retry", "cancel"}:
+        raise LumaError(
+            f"'luma build {args.build_command}' has been retired; "
+            f"use 'luma builder {args.build_command}' instead."
+        )
     endpoint, token, insecure, resolve_ip = _control_context(args, require_token=True)
     client = common.ControlClient(endpoint, token, insecure=insecure, resolve_ip=resolve_ip)
     output_format = _output_format(args)
@@ -415,7 +314,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         if args.timeout < 1:
             raise LumaError("--timeout must be at least 1 second")
         metadata = local_source_metadata(args.path, repo_url=args.repo_url)
-        from ..agent import _find_luma_deployment_manifest, _select_luma_compose_manifest
+        from ..docker_build import _find_luma_deployment_manifest, _select_luma_compose_manifest
         from ..io import load_yaml
 
         selected = ("compose", _select_luma_compose_manifest(Path(metadata["path"]), args.compose_sidecar)) if args.compose_sidecar else _find_luma_deployment_manifest(Path(metadata["path"]))
@@ -534,37 +433,6 @@ def cmd_build(args: argparse.Namespace) -> int:
             if isinstance(event, dict):
                 _print_deploy_step(event)
         _print_history_page(result.get("eventsPage"))
-        return 0
-    if args.build_command == "retry":
-        args._workflow_retry_run = client.get_build(args.id).get("run")
-        prior_result = (args._workflow_retry_run or {}).get("result") or {}
-        request = (args._workflow_retry_run or {}).get("request") or {}
-        required = repository_build_requirements(request.get("requireBuildCapabilities"), fallback_manifest=bool(request.get("manifest")))
-        if required:
-            client.check_build_capabilities(required=required, build_node="" if request.get("buildNodeMode") == "auto" else str(request.get("buildNode") or ""))
-        _workflow_prepare(args, client, name=str(prior_result.get("service") or prior_result.get("deployment") or ""))
-        env_secrets = _import_env_secrets(args.deploy_env_file)
-        retry_kwargs = {"require_build_capabilities": required} if required else {}
-        result = client.retry_build(args.id, timeout=args.timeout, env_secrets=env_secrets, **retry_kwargs)
-        result = _wait_for_queued_build(args, client, result)
-        require_build_result_capabilities(result, required, owner="Control")
-        _workflow_finish(args, client, result)
-        if output_format != "text":
-            _print_success(args, result)
-            return 0
-        print(f"[ok] Build retry finished: {result.get('service') or result.get('deployment') or args.id}")
-        if result.get("buildRunId"):
-            print(f"Build run: {result.get('buildRunId')}")
-        if result.get("image"):
-            print(f"Image built: {result.get('image')}")
-        return 0
-    if args.build_command == "cancel":
-        result = client.cancel_build(args.id)
-        if output_format != "text":
-            _print_success(args, result)
-            return 0
-        run = result.get("run") if isinstance(result.get("run"), dict) else {}
-        print(f"Build {run.get('id') or args.id}: {run.get('status') or 'canceling'}")
         return 0
     if args.build_command == "config":
         nodes = [str(value).strip() for value in args.nodes if str(value).strip()]

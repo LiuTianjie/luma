@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict
 
 import yaml
 
-from .agent import (
+from .docker_build import (
     _auth_for_host,
     _build_compose_images,
     _buildx_environment,
@@ -250,8 +250,8 @@ def build_and_push_local_source(
         build_block = parsed.get("build") if isinstance(parsed, dict) and isinstance(parsed.get("build"), dict) else {}
         if "x-luma-git-contexts" in build_block:
             raise LumaError(
-                "build.x-luma-git-contexts requires a remote repository import; "
-                "use luma import with the saved Git provider instead of luma build local"
+                "build.x-luma-git-contexts requires a remote build; "
+                "use luma builder submit with the saved Git provider instead of luma build local"
             )
         target = build_target(build_block)
         context_rel = str(context or build_block.get("context") or ".").strip() or "."

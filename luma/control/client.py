@@ -1054,51 +1054,6 @@ class ControlClient:
             body["directEgressNodes"] = direct_egress_nodes
         return self.request("POST", "/v1/builds/config", body)
 
-    def registry_serve(
-        self,
-        *,
-        node: str,
-        port: int = 5000,
-        image: str = "",
-        name: str = "",
-        domain: str = "",
-        username: str = "",
-        password: str = "",
-        activate: bool = True,
-        timeout: int = 1800,
-    ) -> Dict[str, Any]:
-        return self.request("POST", "/v1/registry/serve", self._registry_serve_body(locals()), timeout=timeout)
-
-    def registry_serve_events(
-        self,
-        *,
-        node: str,
-        port: int = 5000,
-        image: str = "",
-        name: str = "",
-        domain: str = "",
-        username: str = "",
-        password: str = "",
-        activate: bool = True,
-        timeout: int = 1800,
-    ) -> Iterator[Dict[str, Any]]:
-        return self.stream("POST", "/v1/registry/serve/stream", self._registry_serve_body(locals()), timeout=timeout)
-
-    @staticmethod
-    def _registry_serve_body(values: Dict[str, Any]) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"node": values["node"], "port": int(values.get("port") or 5000)}
-        for src, dst in (
-            ("image", "image"),
-            ("name", "name"),
-            ("domain", "domain"),
-            ("username", "username"),
-            ("password", "password"),
-        ):
-            if values.get(src):
-                body[dst] = str(values[src])
-        body["activate"] = bool(values.get("activate", True))
-        return body
-
     def remove_service(
         self,
         *,
@@ -1156,47 +1111,6 @@ class ControlClient:
 
     def remove_registry(self, *, host: str) -> Dict[str, Any]:
         return self.request("POST", "/v1/registries/remove", {"host": host})
-
-    def registry_inventory(self, *, refresh: bool = False, timeout: int = 900) -> Dict[str, Any]:
-        suffix = "?refresh=true" if refresh else ""
-        return self.request(
-            "GET",
-            f"/v1/registry/inventory{suffix}",
-            timeout=timeout,
-            headers={"Accept-Encoding": "gzip"},
-        )
-
-    def registry_policy(self) -> Dict[str, Any]:
-        return self.request("GET", "/v1/registry/policy")
-
-    def set_registry_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
-        return self.request("POST", "/v1/registry/policy", policy)
-
-    def preview_registry_deletion(self, manifests: list[Dict[str, str]], *, manual_override: bool = False, timeout: int = 900) -> Dict[str, Any]:
-        return self.request(
-            "POST",
-            "/v1/registry/deletions/preview",
-            {"manifests": manifests, "manualOverride": bool(manual_override)},
-            timeout=timeout,
-        )
-
-    def create_registry_deletion(self, manifests: list[Dict[str, str]], *, manual_override: bool = False, timeout: int = 900) -> Dict[str, Any]:
-        return self.request(
-            "POST",
-            "/v1/registry/deletions",
-            {"manifests": manifests, "confirm": "delete", "manualOverride": bool(manual_override)},
-            timeout=timeout,
-        )
-
-    def registry_deletion_action(self, deletion_id: str, action: str, *, force: bool = False, timeout: int = 4200) -> Dict[str, Any]:
-        if action not in {"cancel", "execute", "restore"}:
-            raise LumaError("registry deletion action must be cancel, execute, or restore")
-        encoded = urllib.parse.quote(str(deletion_id), safe="")
-        return self.request("POST", f"/v1/registry/deletions/{encoded}/{action}", {"force": bool(force)}, timeout=timeout)
-
-    def registry_gc(self, *, preview: bool = True, force: bool = False, timeout: int = 4200) -> Dict[str, Any]:
-        path = "/v1/registry/gc/preview" if preview else "/v1/registry/gc"
-        return self.request("POST", path, {"force": bool(force)}, timeout=timeout)
 
     def create_passkey_enrollment(self, *, name: str = "") -> Dict[str, Any]:
         return self.request("POST", "/v1/auth/enrollments", {"name": name} if name else {})

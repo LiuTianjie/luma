@@ -26,8 +26,7 @@ Deploy:
   validate      Check a service manifest without contacting Control
   deploy        Deploy a service manifest
   compose       Deploy a Docker Compose application with a Luma sidecar
-  import        [retired; use 'luma builder submit|retry|cancel'] Build a Git repository on a builder node and deploy it
-  build         Build a local checkout, or inspect and retry build runs
+  build         Build a local checkout, or inspect build runs and configuration
   builder       Submit remote builds and manage decoupled luma-build runners
   workflow      Show or record how an application is built and deployed
 
@@ -37,7 +36,7 @@ Operate:
   runner        Join and manage this machine's persistent build runner
   observe       Read platform health, application telemetry and alert evidence
   eye           Query Luma Eye analytics, crashes and logs using your Luma login
-  addon         Install, configure and remove pluggable Luma addons (builder, eye, observe)
+  addon         Install, configure and remove pluggable Luma addons (builder, dashboard, eye, observe)
   secret        Manage application secrets
 
 Cluster administration:
@@ -47,7 +46,7 @@ Cluster administration:
   region        Manage scheduling regions
   dns           Manage DNS zones on Cloudflare, Alibaba Cloud DNS and DNSPod
   storage       Plan local storage migration
-  registry      Manage registry credentials and the managed registry
+  registry      Manage saved credentials for private container registries
   git-provider  Manage saved GitHub and Gitea credentials
   cdn           Check, refresh and clean up Alibaba Cloud ESA records
   passkey       Enroll dashboard passkeys and manage browser sign-in
@@ -226,7 +225,7 @@ Use 'luma deploy FILE --dry-run' to see the rendered Nomad job.
 usage: luma deploy [-h] [--dry-run] [--env DEPLOY_ENV_FILE] [--timeout TIMEOUT] [--skip-dns] [--skip-orchestrator] [--workflow-app WORKFLOW_APP] [--accept-workflow-change] [--workflow-note WORKFLOW_NOTE] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] FILE
 
 Deploy a service manifest through Luma Control. The image must already exist; use 'luma build local'
-or 'luma import' to build one.
+or 'luma builder submit' to build one.
 
 arguments:
   FILE                        Service manifest
@@ -305,7 +304,8 @@ arguments:
 
 arguments:
   -h, --help                  show this help message and exit
-  --import-mode               Allow services with build: as 'luma import' does
+  --import-mode               Allow services with build: as used by 'luma builder submit' and 'luma
+                              build local'
   --format {text,json,ndjson}
                               Output format (default: text)
   --quiet                     Only print the final result or error
@@ -356,74 +356,12 @@ arguments:
   --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
 ```
 
-## `luma import`
-
-```text
-usage: luma import [-h] [--ref REF] [--provider-id PROVIDER_ID] [--repository REPOSITORY] [--manifest MANIFEST] [--compose-sidecar COMPOSE_SIDECAR] [--region REGION] [--exposure EXPOSURE] [--domain DOMAIN] [--port PORT] [--env DEPLOY_ENV_FILE] [--build-node BUILD_NODE] [--platform PLATFORM] [--context BUILD_CONTEXT] [--dockerfile DOCKERFILE] [--registry-host REGISTRY_HOST] [--require-build-capability REQUIRE_BUILD_CAPABILITIES] [--proxy-mode {auto,direct}] [--timeout TIMEOUT] [--workflow-app WORKFLOW_APP] [--accept-workflow-change] [--workflow-note WORKFLOW_NOTE] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] [repo]
-
-[retired; use 'luma builder submit|retry|cancel'] Build and deploy a Git repository on a builder
-node. Luma looks for a .luma.yml service manifest or a luma.compose.yml sidecar; Compose services
-with build: are built, pushed to the internal registry and deployed.
-
-arguments:
-  repo                        Repository URL or owner/name (GitHub); omit with --provider-id and
-                              --repository
-
-arguments:
-  -h, --help                  show this help message and exit
-  --ref REF                   Branch or tag to build (default: the repository's default branch)
-  --provider-id PROVIDER_ID   Saved Git provider credential, for example github:personal
-  --repository REPOSITORY     Repository full name for --provider-id, for example owner/name
-  --manifest MANIFEST         Local manifest to use when the repository has none
-  --compose-sidecar COMPOSE_SIDECAR
-                              Repository-relative Compose sidecar to use instead of auto-discovery
-  --region REGION             Override the manifest's region
-  --exposure EXPOSURE         Override the manifest's exposure (single service)
-  --domain DOMAIN             Override the manifest's domain (single service)
-  --port PORT                 Override the manifest's container port (single service)
-  --env DEPLOY_ENV_FILE       Store variables from this .env file as application secrets
-  --build-node BUILD_NODE     Pin a compatible builder; ARM builds still require a native ARM engine
-  --platform PLATFORM         Build platform (default: linux/amd64 or the manifest's build.platform)
-  --context BUILD_CONTEXT     Docker build context inside the repository (default: .)
-  --dockerfile DOCKERFILE     Dockerfile inside the repository (default: Dockerfile)
-  --registry-host REGISTRY_HOST
-                              Registry host that nodes pull from (default: <build-node>:5000)
-  --require-build-capability REQUIRE_BUILD_CAPABILITIES
-                              Require a versioned Builder capability (repeatable); unsupported
-                              Control or Builder fails before deployment
-  --proxy-mode {auto,direct}  Builder network: auto follows the node's region policy, direct
-                              disables the proxy
-  --timeout TIMEOUT           Seconds to wait for build and deploy (default: 3600)
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --workflow-app WORKFLOW_APP
-                              Application whose workflow to check, when a repository has several
-  --accept-workflow-change    Proceed after reviewing the reported workflow differences
-  --workflow-note WORKFLOW_NOTE
-                              Record why this workflow is used; never include secrets
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-
-Examples:
-  luma builder submit acme/web
-  luma builder submit https://gitea.example.com/acme/web.git --ref v1.2.0
-```
-
 ## `luma build`
 
 ```text
 usage: luma build [-h] <command> ...
 
-Build a local checkout, or inspect and retry build runs
+Build a local checkout, or inspect build runs and configuration
 
 arguments:
   -h, --help  show this help message and exit
@@ -433,9 +371,7 @@ arguments:
     local     Build a local checkout with Docker Buildx, push it and deploy it
     list      List recent build runs
     logs      Show the step log of a build run
-    retry     [retired; use 'luma builder submit|retry|cancel'] Run a recorded build again
-    cancel    [retired; use 'luma builder submit|retry|cancel'] Cancel a running build
-    config    Show or set builder nodes and the internal registry
+    config    Show or set build defaults and local-build registry settings
 ```
 
 ## `luma build local`
@@ -547,71 +483,12 @@ arguments:
   --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
 ```
 
-## `luma build retry`
-
-```text
-usage: luma build retry [-h] [--env DEPLOY_ENV_FILE] [--timeout TIMEOUT] [--workflow-app WORKFLOW_APP] [--accept-workflow-change] [--workflow-note WORKFLOW_NOTE] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] id
-
-[retired; use 'luma builder submit|retry|cancel'] Run a recorded build again
-
-arguments:
-  id                          Build run ID from 'luma build list'
-
-arguments:
-  -h, --help                  show this help message and exit
-  --env DEPLOY_ENV_FILE       Store variables from this .env file as application secrets
-  --timeout TIMEOUT           Seconds to wait for build and deploy (default: 3600)
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --workflow-app WORKFLOW_APP
-                              Application whose workflow to check, when a repository has several
-  --accept-workflow-change    Proceed after reviewing the reported workflow differences
-  --workflow-note WORKFLOW_NOTE
-                              Record why this workflow is used; never include secrets
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma build cancel`
-
-```text
-usage: luma build cancel [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] id
-
-[retired; use 'luma builder submit|retry|cancel'] Cancel a running build
-
-arguments:
-  id                          Build run ID from 'luma build list'
-
-arguments:
-  -h, --help                  show this help message and exit
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
 ## `luma build config`
 
 ```text
 usage: luma build config [-h] [--node NODES] [--default-node DEFAULT_NODE] [--registry-host REGISTRY_HOST] [--push-host PUSH_HOST] [--clear-registry] [--local-registry-host LOCAL_REGISTRY_HOST] [--registry-namespace REGISTRY_NAMESPACE] [--clear-local-registry] [--direct-egress-node DIRECT_EGRESS_NODES] [--clear-direct-egress] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
 
-Show or set builder nodes and the internal registry
+Show or set build defaults and local-build registry settings
 
 arguments:
   -h, --help                  show this help message and exit
@@ -1220,7 +1097,7 @@ arguments:
 ```text
 usage: luma workflow [-h] <command> ...
 
-Show or record how an application is built and deployed. Deploy, import and build commands compare
+Show or record how an application is built and deployed. Deploy and build commands compare
 themselves with the recorded workflow and stop on changes.
 
 arguments:
@@ -3574,7 +3451,7 @@ arguments:
 ```text
 usage: luma registry [-h] <command> ...
 
-Manage registry credentials and the managed registry
+Manage saved credentials for private container registries
 
 arguments:
   -h, --help  show this help message and exit
@@ -3584,12 +3461,6 @@ arguments:
     list      List saved registry credentials
     login     Save credentials for pulling private images
     remove    Remove saved registry credentials
-    serve     Deploy the managed registry on a Linux node
-    images    List images in the managed registry and their protection state
-    delete    Queue a manifest for deletion after a protection check
-    deletion  Cancel, execute or restore a queued deletion
-    gc        Preview or run registry garbage collection (irreversible)
-    policy    Show or change the retention policy
 ```
 
 ## `luma registry list`
@@ -3650,178 +3521,6 @@ arguments:
 
 arguments:
   -h, --help                  show this help message and exit
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry serve`
-
-```text
-usage: luma registry serve [-h] --node NODE [--port PORT] [--domain DOMAIN] [--username USERNAME] [--password-stdin] [--image IMAGE] [--name NAME] [--no-activate] [--timeout TIMEOUT] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
-
-Deploy the managed registry on a Linux node
-
-arguments:
-  -h, --help                  show this help message and exit
-  --node NODE                 Ready Linux node that hosts the registry
-  --port PORT                 Host port (default: 5000)
-  --domain DOMAIN             TLS hostname; avoids reconfiguring Docker on every node
-  --username USERNAME         Basic Auth user for --domain
-  --password-stdin            Read the --domain password from stdin
-  --image IMAGE               Registry image (default: registry:2)
-  --name NAME                 Service name (default: luma-registry)
-  --no-activate               Do not make it the builders' push and pull registry
-  --timeout TIMEOUT           Seconds to wait (default: 1800)
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry images`
-
-```text
-usage: luma registry images [-h] [--refresh] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
-
-List images in the managed registry and their protection state
-
-arguments:
-  -h, --help                  show this help message and exit
-  --refresh                   Rescan the registry instead of using the cache
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry delete`
-
-```text
-usage: luma registry delete [-h] [--execute-now] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] repository digest
-
-Queue a manifest for deletion after a protection check
-
-arguments:
-  repository                  Repository, for example acme/web
-  digest                      Manifest digest (sha256:...)
-
-arguments:
-  -h, --help                  show this help message and exit
-  --execute-now               Skip the grace period after a fresh protection check
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry deletion`
-
-```text
-usage: luma registry deletion [-h] [--force] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] id {cancel,execute,restore}
-
-Cancel, execute or restore a queued deletion
-
-arguments:
-  id                          Deletion ID
-  {cancel,execute,restore}    What to do
-
-arguments:
-  -h, --help                  show this help message and exit
-  --force                     Proceed despite warnings
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry gc`
-
-```text
-usage: luma registry gc [-h] [--execute] [--force] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
-
-Preview or run registry garbage collection (irreversible)
-
-arguments:
-  -h, --help                  show this help message and exit
-  --execute                   Run it instead of previewing
-  --force                     Proceed despite warnings
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
-
-arguments:
-  --control-context CONTROL_CONTEXT
-                              Use this saved login without switching to it
-  --control-url CONTROL_URL   Control URL to use instead of the current login
-  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
-  --insecure                  Skip TLS verification for Control
-  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
-```
-
-## `luma registry policy`
-
-```text
-usage: luma registry policy [-h] [--mode {off,recommend,enforce}] [--keep-last KEEP_LAST] [--max-age-days MAX_AGE_DAYS] [--system-keep-last SYSTEM_KEEP_LAST] [--queue-grace-hours QUEUE_GRACE_HOURS] [--gc-grace-days GC_GRACE_DAYS] [--warning-percent WARNING_PERCENT] [--critical-percent CRITICAL_PERCENT] [--emergency-percent EMERGENCY_PERCENT] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
-
-Show or change the retention policy
-
-arguments:
-  -h, --help                  show this help message and exit
-  --mode {off,recommend,enforce}
-                              off, recommend deletions, or enforce them
-  --keep-last KEEP_LAST       Deprecated; count-based retention is no longer applied
-  --max-age-days MAX_AGE_DAYS
-                              Consecutive unused days before marking images as cleanup candidates
-                              (default: 7)
-  --system-keep-last SYSTEM_KEEP_LAST
-                              Deprecated; system images follow the same inactivity policy
-  --queue-grace-hours QUEUE_GRACE_HOURS
-                              Hours before queued deletions run
-  --gc-grace-days GC_GRACE_DAYS
-                              Days before garbage collection runs
-  --warning-percent WARNING_PERCENT
-                              Disk usage that raises a warning
-  --critical-percent CRITICAL_PERCENT
-                              Disk usage that raises a critical alert
-  --emergency-percent EMERGENCY_PERCENT
-                              Disk usage that triggers emergency cleanup
-  --format {text,json,ndjson}
-                              Output format (default: text)
-  --quiet                     Only print the final result or error
 
 arguments:
   --control-context CONTROL_CONTEXT

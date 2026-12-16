@@ -93,7 +93,7 @@ Builder 清理需要新鲜完整的 Manager 引用清单，且无活动构建任
 
 隔离只在同一文件系统移动字节，不释放空间，最终清除才释放。符号链接、未知路径、内容变化、引用过期或活动任务会阻止清理，不扩大删除范围。不清理临时工作区、BuildKit/Trivy 缓存、Registry blob、密钥或应用卷。
 
-Registry 有独立保留和保护删除/GC 流程。默认 `recommend` 模式，在连续 7 天观测未被引用后将镜像标为可清理候选，并提供 7 天恢复窗口（详见 [Registry 可清理镜像](operations.zh-CN.md#registry-cleanup-candidates)）。自动删除需显式 `enforce`；修改 Control 历史策略不会启用它。Manifest 删除和物理 blob GC 分开，保留镜像可能仍使用共享层。
+外部 OCI 镜像仓库（如 ACR、GHCR 或 Gitea）由各自平台管理镜像保留与 GC，Control 仅加密保存拉取凭据（`luma registry login`）。
 
 ## 已有安装：旧状态导入 {#existing-installations-legacy-state-import}
 

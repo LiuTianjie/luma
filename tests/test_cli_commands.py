@@ -430,53 +430,38 @@ class CliTests(unittest.TestCase):
             self.assertTrue(lines[-1]["ok"])
             self.assertEqual(lines[-1]["result"]["service"], "api")
 
-    def test_import_cli_supports_provider_repository_manifest_and_env(self):
+    def test_import_cli_is_hidden_and_points_to_builder_submit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
-            manifest_path = root / "service.luma.yml"
-            env_path = root / "service.env"
-            manifest_path.write_text(
-                "name: api\nregion: cn\nexposure: none\nenv:\n  DATABASE_URL: ${DATABASE_URL}\n",
-                encoding="utf-8",
-            )
-            env_path.write_text("DATABASE_URL=postgres://secret\nUNUSED=value\n", encoding="utf-8")
             old_home = _set_env("LUMA_CONFIG_HOME", str(home))
             try:
                 save_context(endpoint="https://luma.example.com", cluster_id="luma-test", token="deploy-token")
-                client = Mock()
-                client.check_workflow.return_value = {"status": "unrecorded", "differences": []}
-                client.record_workflow.return_value = {"workflow": {"name": "api"}}
-                client.build_deploy_events.side_effect = LumaError("control API error 404: not found")
-                client.build_deploy.return_value = {"service": "api", "image": "100.64.0.70:5000/acme/app:abc123", "steps": [], "buildCapabilities": ["repository-build-inputs-v1"]}
-                with patch("luma.cli.common.ControlClient", return_value=client), patch("builtins.print"):
-                    code = main(
-                        [
-                            "import",
-                            "--provider-id",
-                            "gitea:lin",
-                            "--repository",
-                            "acme/app",
-                            "--build-node",
-                            "builder",
-                            "--proxy-mode",
-                            "direct",
-                            "--manifest",
-                            str(manifest_path),
-                            "--env",
-                            str(env_path),
-                        ]
-                    )
+                # Legacy arguments remain parseable for deploy_workflow history compatibility.
+                parsed = build_parser().parse_args(
+                    [
+                        "import",
+                        "--provider-id",
+                        "gitea:lin",
+                        "--repository",
+                        "acme/app",
+                        "--build-node",
+                        "builder",
+                        "--proxy-mode",
+                        "direct",
+                    ]
+                )
+                self.assertEqual(parsed.provider_id, "gitea:lin")
+                self.assertEqual(parsed.repository, "acme/app")
 
-                self.assertEqual(code, 0)
-                kwargs = client.build_deploy.call_args.kwargs
-                self.assertEqual(kwargs["provider_id"], "gitea:lin")
-                self.assertEqual(kwargs["repository"], "acme/app")
-                self.assertEqual(kwargs["repo_url"], "")
-                self.assertEqual(kwargs["proxy_mode"], "direct")
-                self.assertEqual(kwargs["require_build_capabilities"], ["repository-build-inputs-v1"])
-                self.assertIn("DATABASE_URL", kwargs["manifest"])
-                self.assertEqual(kwargs["env_secrets"], {"DATABASE_URL": "postgres://secret", "UNUSED": "value"})
+                client = Mock()
+                stderr = io.StringIO()
+                with patch("luma.cli.common.ControlClient", return_value=client), patch("sys.stderr", stderr):
+                    code = main(["--no-env", "import", "acme/app"])
+                self.assertEqual(code, 1)
+                self.assertIn("luma builder submit", stderr.getvalue())
+                client.build_deploy.assert_not_called()
+                client.build_deploy_events.assert_not_called()
             finally:
                 _restore_env("LUMA_CONFIG_HOME", old_home)
 
@@ -2305,17 +2290,17 @@ class CliTests(unittest.TestCase):
         self.assertIn("control API error 400", str(raised.exception))
         self.assertIn("nodeName, profile, and region are required", str(raised.exception))
 
-    def test_control_client_decodes_gzip_registry_inventory(self):
+    def test_control_client_decodes_gzip_response(self):
         client = ControlClient("https://luma.example.com", "secret")
         response = MagicMock()
         response.headers = {"Content-Encoding": "gzip"}
-        response.read.return_value = gzip.compress(b'{"summary":{"repositoryCount":12}}')
+        response.read.return_value = gzip.compress(b'{"summary":{"nodeCount":12}}')
         response.read1.side_effect = [response.read.return_value, b""]
         response.__enter__.return_value = response
         with patch("urllib.request.OpenerDirector.open", return_value=response) as urlopen:
-            payload = client.registry_inventory()
+            payload = client.request("GET", "/v1/status", headers={"Accept-Encoding": "gzip"})
 
-        self.assertEqual(payload["summary"]["repositoryCount"], 12)
+        self.assertEqual(payload["summary"]["nodeCount"], 12)
         request = urlopen.call_args.args[0]
         self.assertEqual(request.headers["Accept-encoding"], "gzip")
 
@@ -2659,16 +2644,33 @@ class CliTests(unittest.TestCase):
                 _restore_env("LUMA_USER_CONFIG", old_config)
                 _restore_env("TAILSCALE_AUTHKEY", old_ts)
 
-    def test_retired_commands_marked_and_eye_examples_cleaned(self):
+    def test_retired_commands_hidden_and_eye_examples_cleaned(self):
         parser = build_parser()
         top_help = parser.format_help()
-        self.assertIn("[retired; use 'luma builder submit|retry|cancel']", top_help)
+        self.assertNotIn("\n  import ", top_help)
+        self.assertIn("dashboard", top_help)
 
         out = io.StringIO()
         with patch("sys.stdout", out), self.assertRaises(SystemExit) as raised:
             parser.parse_args(["build", "--help"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("[retired; use 'luma builder submit|retry|cancel']", out.getvalue())
+        build_help = out.getvalue()
+        self.assertIn("local", build_help)
+        self.assertIn("list", build_help)
+        self.assertIn("logs", build_help)
+        self.assertIn("config", build_help)
+        self.assertNotIn("  retry", build_help)
+        self.assertNotIn("  cancel", build_help)
+
+        reg_out = io.StringIO()
+        with patch("sys.stdout", reg_out), self.assertRaises(SystemExit) as reg_raised:
+            parser.parse_args(["registry", "--help"])
+        self.assertEqual(reg_raised.exception.code, 0)
+        reg_help = reg_out.getvalue()
+        for keep in ("list", "login", "remove"):
+            self.assertIn(keep, reg_help)
+        for retired in ("serve", "images", "delete", "deletion", "gc", "policy"):
+            self.assertNotIn(f"  {retired}", reg_help)
 
         eye_out = io.StringIO()
         with patch("sys.stdout", eye_out), self.assertRaises(SystemExit) as eye_raised:

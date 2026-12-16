@@ -18,7 +18,7 @@ from luma.control.server import (
 from luma.control.state import init_state, load_state, save_state
 from luma.errors import LumaError
 from luma.cli import build_parser
-from luma.agent import _deployment_target_build_platform
+from luma.docker_build import _deployment_target_build_platform
 from luma.local_build import (
     _expose_local_docker_runtime,
     build_and_push_local_source,
