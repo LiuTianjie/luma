@@ -109,6 +109,15 @@ class SourceGateTests(unittest.TestCase):
         )
         self.assertEqual(builder_push["with"]["platforms"], "linux/amd64,linux/arm64")
 
+        # workflow_dispatch on a builder-v* tag must not mutate :latest or re-run GitHub Release
+        self.assertIn("github.event_name == 'push'", builder["jobs"]["release"]["if"])
+        tag_step = next(
+            step for step in builder["jobs"]["images"]["steps"]
+            if step.get("id") == "version"
+        )
+        self.assertIn('"$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
+        self.assertIn('"$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
+
         # Every GHCR defaultImage in luma/assets/addons/*.yaml is published by exactly one workflow
         published = addon_images | builder_images | control_images
         for spec_path in sorted((ROOT / "luma/assets/addons").glob("*.yaml")):

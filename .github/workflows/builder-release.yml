@@ -3,7 +3,8 @@
 # Publishes multi-arch (linux/amd64,linux/arm64) images consistently across:
 # - `builder-v*` tag pushes -> immutable `:vX.Y.Z` + `:latest`, plus GitHub Release wheel/sdist
 # - `main` pushes touching builder/runner sources -> rolling `:latest` (used by addons/builder.yaml)
-# - `workflow_dispatch` -> commit-scoped `:sha-<7char>` candidate images without mutating `:latest`
+# - `workflow_dispatch` -> commit-scoped `:sha-<7char>` (plus `:vX.Y.Z` on a `builder-v*` tag)
+#   without mutating `:latest` or creating a GitHub Release
 name: Publish Builder
 
 on:
@@ -85,12 +86,16 @@ jobs:
         run: |
           {
             echo "tags<<EOF"
-            if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == builder-v* ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == builder-v* ]]; then
               ver="${GITHUB_REF_NAME#builder-}"
               echo "${IMAGE}:${ver}"
               echo "${IMAGE}:latest"
             elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "main" ]]; then
               echo "${IMAGE}:latest"
+            elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == builder-v* ]]; then
+              ver="${GITHUB_REF_NAME#builder-}"
+              echo "${IMAGE}:${ver}"
+              echo "${IMAGE}:sha-${GITHUB_SHA:0:7}"
             else
               echo "${IMAGE}:sha-${GITHUB_SHA:0:7}"
             fi
@@ -111,7 +116,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=builder-${{ matrix.component }}
 
   release:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'builder-v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'builder-v')
     needs: [checks, images]
     runs-on: ubuntu-latest
     permissions:
