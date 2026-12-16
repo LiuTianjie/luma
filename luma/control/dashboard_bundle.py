@@ -48,6 +48,7 @@ MAX_RETAINED_RELEASES = 5
 _RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HASHED_ASSET_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.")
+_VITE_ROOT_ASSET_PREFIXES = ("app-", "chunk-", "asset-")
 _VERSION_RE = re.compile(
     r"^v?(?P<core>\d+(?:\.\d+)*)(?P<pre>(?:[-.]?(?:a|b|rc|alpha|beta|dev)[0-9A-Za-z.-]*|-[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$",
     re.IGNORECASE,
@@ -172,12 +173,18 @@ def _clean_asset_rel_path(rel_path: str) -> Optional[Tuple[str, List[str]]]:
 
 
 def _is_hashed_asset_path(parts: List[str]) -> bool:
-    if len(parts) < 2 or parts[0] != "assets":
+    if not parts:
         return False
     filename = parts[-1]
     if filename.lower().endswith((".html", ".htm")):
         return False
-    return bool(_HASHED_ASSET_RE.search(filename))
+    if not _HASHED_ASSET_RE.search(filename):
+        return False
+    if len(parts) >= 2 and parts[0] == "assets":
+        return True
+    if len(parts) == 1 and filename.startswith(_VITE_ROOT_ASSET_PREFIXES):
+        return True
+    return False
 
 
 def _safe_file_under(root: Path, rel: str) -> Optional[Path]:
@@ -196,12 +203,13 @@ def resolve_asset_path(
     store: Optional[Path] = None,
     dashboard_root: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Resolve a dashboard asset path with 1-generation fallback for hashed ``assets/*``.
+    """Resolve a dashboard asset path with 1-generation fallback for hashed assets.
 
     Always checks the active release first. If missing and serving a hot-swapped bundle,
     falls back to the single previous release ONLY for content-hashed assets under
-    ``assets/`` so already-open browser tabs using ``React.lazy()`` do not hit 404
-    immediately after a hot-swap. ``index.html`` and all non-hashed/non-``assets/`` paths
+    ``assets/`` or root-level Vite hashed outputs (``app-*``, ``chunk-*``, ``asset-*``)
+    so already-open browser tabs using ``React.lazy()`` do not hit 404 immediately after
+    a hot-swap. ``index.html``, HTML files, unhashed assets, dotfiles, and other paths
     are strictly served from the active release only.
     """
     cleaned = _clean_asset_rel_path(rel_path)

@@ -291,16 +291,24 @@ class DashboardBundleUnitTests(unittest.TestCase):
             v1 = _make_bundle_bytes(
                 {
                     "index.html": b"<title>V1</title>",
+                    "app-B18ee_0q.js": b"v1-entry",
+                    "chunk-NodesPage-DP3z9E0B.js": b"v1-lazy-chunk",
+                    "asset-index-B18ee_0q.css": b"body{color:red}",
+                    "app-12345678.html": b"<p>v1-html</p>",
                     "assets/chunk-v1aaaa11.js": b"v1-chunk",
                     "assets/shared-12345678.js": b"v1-shared",
                     "assets/logo.svg": b"<svg>v1</svg>",
                     "assets/page-12345678.html": b"<p>v1</p>",
+                    "other/chunk-12345678.js": b"v1-other-dir",
                     "top-v1aaaa11.js": b"v1-top",
                 }
             )
             v2 = _make_bundle_bytes(
                 {
                     "index.html": b"<title>V2</title>",
+                    "app-C29ff_1r.js": b"v2-entry",
+                    "chunk-NodesPage-EQ4a0F1C.js": b"v2-lazy-chunk",
+                    "asset-index-C29ff_1r.css": b"body{color:blue}",
                     "assets/chunk-v2bbbb22.js": b"v2-chunk",
                     "assets/shared-12345678.js": b"v2-shared",
                     "assets/unhashed.js": b"v2-unhashed",
@@ -310,6 +318,7 @@ class DashboardBundleUnitTests(unittest.TestCase):
             v3 = _make_bundle_bytes(
                 {
                     "index.html": b"<title>V3</title>",
+                    "app-D30gg_2s.js": b"v3-entry",
                     "assets/chunk-v3cccc33.js": b"v3-chunk",
                 }
             )
@@ -325,14 +334,28 @@ class DashboardBundleUnitTests(unittest.TestCase):
             self.assertIsNotNone(shared)
             self.assertEqual(shared.read_bytes(), b"v2-shared")
 
-            # Hashed asset under assets/ from 1 prior generation (v1) resolves without 404
+            # Both root-level Vite hashed outputs (assetsDir=".") and assets/* fall back 1 generation (v1)
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("chunk-NodesPage-DP3z9E0B.js", store=store).read_bytes(),
+                b"v1-lazy-chunk",
+            )
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("app-B18ee_0q.js", store=store).read_bytes(),
+                b"v1-entry",
+            )
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("asset-index-B18ee_0q.css", store=store).read_bytes(),
+                b"body{color:red}",
+            )
             prev_chunk = dashboard_bundle.resolve_asset_path("assets/chunk-v1aaaa11.js", store=store)
             self.assertIsNotNone(prev_chunk)
             self.assertEqual(prev_chunk.read_bytes(), b"v1-chunk")
 
-            # Non-hashed assets/, HTML under assets/, top-level hashed files, dotfiles & traversal NEVER fall back
+            # Non-hashed files, HTML files, arbitrary root/subdir files, dotfiles & traversal NEVER fall back
             self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/logo.svg", store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/page-12345678.html", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("app-12345678.html", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("other/chunk-12345678.js", store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path("top-v1aaaa11.js", store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path(dashboard_bundle.RELEASE_META_FILE, store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path("../releases/v1/assets/chunk-v1aaaa11.js", store=store))
@@ -348,7 +371,12 @@ class DashboardBundleUnitTests(unittest.TestCase):
                 dashboard_bundle.resolve_asset_path("assets/chunk-v2bbbb22.js", store=store).read_bytes(),
                 b"v2-chunk",
             )
+            self.assertEqual(
+                dashboard_bundle.resolve_asset_path("chunk-NodesPage-EQ4a0F1C.js", store=store).read_bytes(),
+                b"v2-lazy-chunk",
+            )
             self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/chunk-v1aaaa11.js", store=store))
+            self.assertIsNone(dashboard_bundle.resolve_asset_path("chunk-NodesPage-DP3z9E0B.js", store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path("assets/unhashed.js", store=store))
             self.assertIsNone(dashboard_bundle.resolve_asset_path("top-v2bbbb22.js", store=store))
 
@@ -362,9 +390,9 @@ class DashboardBundleUnitTests(unittest.TestCase):
             prev_link = store / "previous"
             if prev_link.is_symlink():
                 prev_link.unlink()
-            fallback_legacy = dashboard_bundle.resolve_asset_path("assets/chunk-v2bbbb22.js", store=store)
+            fallback_legacy = dashboard_bundle.resolve_asset_path("chunk-NodesPage-EQ4a0F1C.js", store=store)
             self.assertIsNotNone(fallback_legacy)
-            self.assertEqual(fallback_legacy.read_bytes(), b"v2-chunk")
+            self.assertEqual(fallback_legacy.read_bytes(), b"v2-lazy-chunk")
 
 
 class DashboardAddonApiTests(unittest.TestCase):
