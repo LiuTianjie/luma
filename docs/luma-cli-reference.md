@@ -52,6 +52,8 @@ Cluster administration:
   git-provider  Manage saved GitHub and Gitea credentials
   cdn           Check, refresh and clean up Alibaba Cloud ESA records
   passkey       Enroll dashboard passkeys and manage browser sign-in
+  user          Manage RBAC users, roles, app scopes and passkey invites
+  token         Create, list and revoke scoped RBAC API tokens
   manager       Repair manager networking, DNS and IP changes
   security      Prepare and apply reviewed Nomad security migrations
 
@@ -4239,6 +4241,307 @@ End browser sessions (all of them unless --session is given)
 arguments:
   -h, --help                  show this help message and exit
   --session SESSION           Session ID from 'luma passkey sessions'
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user`
+
+```text
+usage: luma user [-h] <command> ...
+
+Manage RBAC users, built-in roles (owner, admin, deployer, viewer), app scopes, and passkey invites.
+
+arguments:
+  -h, --help    show this help message and exit
+
+arguments:
+  <command>
+    list        List RBAC users
+    create      Create a new RBAC user
+    invite      Generate a one-time passkey invite link for a user
+    set-role    Change a user's RBAC role
+    set-scopes  Set a user's allowed application glob patterns
+    disable     Disable a user and revoke their active sessions and tokens
+    enable      Re-enable a disabled user
+```
+
+## `luma user list`
+
+```text
+usage: luma user list [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
+
+List RBAC users
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user create`
+
+```text
+usage: luma user create [-h] --role {owner,admin,deployer,viewer} [--display-name DISPLAY_NAME] [--email EMAIL] [--scopes SCOPES] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] username
+
+Create a new RBAC user
+
+arguments:
+  username                    Unique lowercase username (e.g. alice)
+
+arguments:
+  -h, --help                  show this help message and exit
+  --role {owner,admin,deployer,viewer}
+                              Built-in RBAC role
+  --display-name DISPLAY_NAME
+                              Display name shown in the Dashboard
+  --email EMAIL               Optional contact email
+  --scopes SCOPES             Comma-separated app scope patterns (default: '*'; e.g. 'bidai-*')
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user invite`
+
+```text
+usage: luma user invite [-h] [--name NAME] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] user
+
+Generate a one-time passkey invite link for a user
+
+arguments:
+  user                        User ID (usr_...) or username
+
+arguments:
+  -h, --help                  show this help message and exit
+  --name NAME                 Suggested passkey label, for example 'Alice MacBook'
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user set-role`
+
+```text
+usage: luma user set-role [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] user {owner,admin,deployer,viewer}
+
+Change a user's RBAC role
+
+arguments:
+  user                        User ID (usr_...) or username
+  {owner,admin,deployer,viewer}
+                              New built-in RBAC role
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user set-scopes`
+
+```text
+usage: luma user set-scopes [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] user scopes
+
+Set a user's allowed application glob patterns
+
+arguments:
+  user                        User ID (usr_...) or username
+  scopes                      Comma-separated app scope patterns (e.g. 'bidai-*,tifenxia-*' or '*')
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user disable`
+
+```text
+usage: luma user disable [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] user
+
+Disable a user and revoke their active sessions and tokens
+
+arguments:
+  user                        User ID (usr_...) or username
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma user enable`
+
+```text
+usage: luma user enable [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] user
+
+Re-enable a disabled user
+
+arguments:
+  user                        User ID (usr_...) or username
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma token`
+
+```text
+usage: luma token [-h] <command> ...
+
+Create, list, and revoke scoped RBAC API tokens (ltk_...). Plaintext tokens are shown once on
+creation.
+
+arguments:
+  -h, --help  show this help message and exit
+
+arguments:
+  <command>
+    list      List API tokens visible to the signed-in principal
+    create    Create a new scoped API token
+    revoke    Revoke an API token immediately
+```
+
+## `luma token list`
+
+```text
+usage: luma token list [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet]
+
+List API tokens visible to the signed-in principal
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma token create`
+
+```text
+usage: luma token create [-h] [--role {owner,admin,deployer,viewer}] [--user USER] [--kind {user,service}] [--scopes SCOPES] [--permissions PERMISSIONS] [--expires-days EXPIRES_DAYS] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] name
+
+Create a new scoped API token
+
+arguments:
+  name                        Descriptive name for this token (e.g. ci-bidai-deploy)
+
+arguments:
+  -h, --help                  show this help message and exit
+  --role {owner,admin,deployer,viewer}
+                              Role for this token (default: caller's or target user's role)
+  --user USER                 Owner user ID or username (default: current user)
+  --kind {user,service}       Token kind: user (default) or service
+  --scopes SCOPES             Comma-separated app scope patterns (default: inherit from user)
+  --permissions PERMISSIONS   Optional comma-separated subset of atomic permissions
+  --expires-days EXPIRES_DAYS
+                              Optional expiry in days (omitted = never expires)
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma token revoke`
+
+```text
+usage: luma token revoke [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] id
+
+Revoke an API token immediately
+
+arguments:
+  id                          Token ID (tok_...) from 'luma token list'
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
 
 arguments:
   --control-context CONTROL_CONTEXT

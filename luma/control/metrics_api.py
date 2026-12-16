@@ -56,6 +56,9 @@ def handle_metrics_history_batch(token: str, body: dict[str, Any]) -> dict[str, 
                 raise LumaError("name is required")
             if len(name) > 512:
                 raise LumaError("name must be at most 512 characters")
+            if kind == "service":
+                from . import rbac
+                rbac.require_app_access(name)
             key = (kind, name)
             if key not in cache:
                 if snapshot is None:
@@ -69,6 +72,9 @@ def handle_metrics_history_batch(token: str, body: dict[str, Any]) -> dict[str, 
                 }
             item["payload"] = cache[key]
         except (LumaError, OSError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
+            from . import rbac
+            if isinstance(exc, rbac.ForbiddenError):
+                raise
             # A bad target must not discard other targets' successful histories.
             item["error"] = str(exc)
         results.append(item)

@@ -26,6 +26,7 @@ from .dns import cmd_dns
 from .nodes import cmd_node, cmd_region, cmd_storage
 from .parser import build_parser
 from .session import cmd_context, cmd_doctor, cmd_init, cmd_login, cmd_status, cmd_version
+from .rbac import cmd_token, cmd_user
 from .settings import cmd_cdn, cmd_git_provider, cmd_passkey, cmd_registry, cmd_secret
 from .skills import cmd_skills
 from .security import cmd_security
@@ -64,6 +65,8 @@ COMMANDS: Dict[str, Callable[[argparse.Namespace], int]] = {
     "cdn": cmd_cdn,
     "git-provider": cmd_git_provider,
     "passkey": cmd_passkey,
+    "user": cmd_user,
+    "token": cmd_token,
     "manager": cmd_manager,
     "security": cmd_security,
 }

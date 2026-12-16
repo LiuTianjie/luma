@@ -26,8 +26,9 @@ def _client(token: str):
     state = load_auth_state()
     require_token(state, token, token_type="deploy")
     # The endpoint is operator configuration, never a browser-supplied URL.
-    # Reuse SSO server-side; the browser keeps only its HttpOnly Control session.
-    return BuilderClient(service_url(state), token), state
+    # Reuse Control's server-to-server credential after Control RBAC succeeds.
+    bearer = str(state.get("deployToken") or "").strip() or str(token)
+    return BuilderClient(service_url(state), bearer), state
 
 
 def status(token: str) -> dict[str, Any]:
@@ -53,6 +54,29 @@ def submit(token: str, body: dict[str, Any]) -> dict[str, Any]:
         request["repoUrl"] = server.normalize_import_repo_url(str(body.get("repoUrl") or "").strip())
     if not request["repoUrl"]:
         raise LumaError("repoUrl or providerId + repository is required")
+    from . import rbac
+
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        app_candidates: list[str] = []
+        raw_manifest = body.get("manifest")
+        if isinstance(raw_manifest, str) and raw_manifest.strip():
+            try:
+                import yaml
+
+                parsed = yaml.safe_load(raw_manifest)
+                if isinstance(parsed, dict) and parsed.get("name"):
+                    app_candidates.append(str(parsed["name"]).strip())
+            except Exception:
+                pass
+        for field in ("name", "app"):
+            if body.get(field):
+                app_candidates.append(str(body[field]).strip())
+        if not app_candidates:
+            repo_tail = request["repoUrl"].rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            if repo_tail:
+                app_candidates.append(repo_tail)
+        principal.require_app(*app_candidates)
     # Control's saved accounts browse repositories. Builder resolves its own
     # scoped clone credential by the resulting URL, not a Control credential ID.
     request["deploy"] = True

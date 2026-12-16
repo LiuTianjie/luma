@@ -7,11 +7,13 @@ without adding a session store or writing on panel-query requests.
 from __future__ import annotations
 
 from collections import deque
+import base64
 import hashlib
 import hmac
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from typing import Any, Mapping
@@ -22,6 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from ..errors import LumaError
+from . import dashboard_auth, database
 from .dashboard_auth import AuthError, require_same_origin
 from .monitoring import peer_is_loopback
 from .state import load_auth_state
@@ -29,6 +32,8 @@ from .state import load_auth_state
 SESSION_COOKIE = "__Host-luma-grafana-share"
 SESSION_SECONDS = 8 * 3600
 PASSWORD_HASH_KEY = "grafanaPublicSharingPasswordHash"
+HMAC_SECRET_SETTING_KEY = "observe_sharing_hmac_secret"
+HMAC_HKDF_INFO = b"luma-observe-sharing-hmac-v1"
 PASSWORD_ITERATIONS = 600_000
 _HASH_PREFIX = f"pbkdf2-sha256${PASSWORD_ITERATIONS}$"
 _HASH_PATTERN = re.compile(re.escape(_HASH_PREFIX) + r"[a-f0-9]{32}\$[a-f0-9]{64}")
@@ -71,12 +76,83 @@ def _check_attempt(peer: str) -> None:
         _attempts.append((now, peer))
 
 
-def _signature(state: Mapping[str, Any], payload: str) -> str:
-    key = str(state.get("deployToken") or "")
+def _hkdf_sha256(ikm: bytes, info: bytes, length: int = 32) -> bytes:
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+        return HKDF(algorithm=hashes.SHA256(), length=length, salt=None, info=info).derive(ikm)
+    except ImportError:
+        prk = hmac.new(bytes(32), ikm, hashlib.sha256).digest()
+        okm = b""
+        previous = b""
+        counter = 1
+        while len(okm) < length:
+            previous = hmac.new(prk, previous + info + bytes([counter]), hashlib.sha256).digest()
+            okm += previous
+            counter += 1
+        return okm[:length]
+
+
+def _dedicated_secret(*, create: bool) -> bytes | None:
+    try:
+        with dashboard_auth._read() as conn:
+            encoded = dashboard_auth._setting(conn, HMAC_SECRET_SETTING_KEY)
+            if encoded:
+                return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except (LumaError, sqlite3.Error, ValueError):
+        if not create:
+            return None
+        raise AuthError("sharing is unavailable", status=503, code="sharing_unavailable") from None
+    if not create:
+        return None
+    try:
+        with database.transaction(owner="observe_sharing.hmac_secret") as conn:
+            dashboard_auth._schema(conn)
+            encoded = dashboard_auth._setting(conn, HMAC_SECRET_SETTING_KEY)
+            if not encoded:
+                raw = secrets.token_bytes(32)
+                encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+                dashboard_auth._set_setting(conn, HMAC_SECRET_SETTING_KEY, encoded)
+            return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except (LumaError, sqlite3.Error, ValueError) as exc:
+        raise AuthError("sharing is unavailable", status=503, code="sharing_unavailable") from exc
+
+
+def _hmac_key(state: Mapping[str, Any], *, create: bool) -> bytes | None:
+    """Derive a dedicated HMAC key decoupled from ``deployToken``.
+
+    Uses HKDF over the Control encrypted storage key when active, or HKDF over
+    a dedicated random secret persisted in SQLite when encrypted storage is not
+    configured.
+    """
+    from .. import secret_storage
+
+    try:
+        storage_keys = secret_storage._derived_keys()
+    except LumaError:
+        storage_keys = None
+    if storage_keys is not None:
+        return _hkdf_sha256(storage_keys[2], HMAC_HKDF_INFO)
+
+    explicit = state.get("observeSharingSecret")
+    if isinstance(explicit, str) and explicit.strip():
+        return _hkdf_sha256(explicit.strip().encode("utf-8"), HMAC_HKDF_INFO)
+
+    material = _dedicated_secret(create=create)
+    if material is None:
+        return None
+    return _hkdf_sha256(material, HMAC_HKDF_INFO)
+
+
+def _signature(state: Mapping[str, Any], payload: str, *, create: bool = False) -> str | None:
+    key = _hmac_key(state, create=create)
     if not key:
-        raise AuthError("sharing is unavailable", status=503, code="sharing_unavailable")
+        if create:
+            raise AuthError("sharing is unavailable", status=503, code="sharing_unavailable")
+        return None
     message = f"grafana-public\0{_password_hash(state)}\0{payload}"
-    return hmac.new(key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def create_session(body: Any, headers: Mapping[str, str], peer: str) -> str:
@@ -95,7 +171,9 @@ def create_session(body: Any, headers: Mapping[str, str], peer: str) -> str:
     if not hmac.compare_digest(digest.hex(), expected):
         raise AuthError("incorrect sharing password", code="sharing_password_incorrect")
     payload = f"{int(time.time()) + SESSION_SECONDS}.{secrets.token_hex(16)}"
-    return f"{payload}.{_signature(state, payload)}"
+    sig = _signature(state, payload, create=True)
+    assert sig is not None
+    return f"{payload}.{sig}"
 
 
 def valid_session(state: Mapping[str, Any], value: str) -> bool:
@@ -106,7 +184,10 @@ def valid_session(state: Mapping[str, Any], value: str) -> bool:
     now = time.time()
     if not now < expires <= now + SESSION_SECONDS:
         return False
-    return hmac.compare_digest(signature, _signature(state, payload))
+    expected = _signature(state, payload, create=False)
+    if not expected:
+        return False
+    return hmac.compare_digest(signature, expected)
 
 
 def _client_ip(request: Request) -> str:

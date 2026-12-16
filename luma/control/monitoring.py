@@ -30,8 +30,20 @@ def peer_is_loopback(host: str) -> bool:
 
 def require_metrics_token(state: dict[str, Any], token: str) -> None:
     """A dedicated token grants only the metrics endpoint, never management."""
+    from . import rbac
+
+    if isinstance(token, rbac.SessionCredential):
+        token.principal.require_permission("observe:read")
+        rbac.bind_principal(token.principal)
+        return
     management = str(state.get("deployToken") or "")
     if management and token.isascii() and secrets.compare_digest(management, token):
+        rbac.bind_principal(rbac.owner_principal(auth_kind="root-token"))
+        return
+    if isinstance(token, str) and token.startswith(rbac.TOKEN_PREFIX):
+        principal = rbac.resolve_api_token(token, touch=True)
+        principal.require_permission("observe:read")
+        rbac.bind_principal(principal)
         return
     configured = os.environ.get("LUMA_METRICS_TOKEN_FILE", "").strip() or str(state_dir() / "metrics-token")
     descriptor = -1

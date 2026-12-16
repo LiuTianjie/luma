@@ -15,12 +15,14 @@ this single IdP protocol:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 import secrets
+import threading
 from typing import Any
 
-from . import addons, dashboard_auth as auth, database
+from . import addons, dashboard_auth as auth, database, rbac
 from .state import load_auth_state
 
 PROOF = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -28,6 +30,40 @@ SESSION_GENERIC = re.compile(r"las_[A-Za-z0-9_-]{43}")
 SESSION_BUILDER_LEGACY = re.compile(r"lbs_[A-Za-z0-9_-]{43}")
 TICKET_SECONDS = 60
 MAX_SESSIONS_PER_PARENT = 8
+VERIFY_CACHE_TTL_SECONDS = 15.0
+_VERIFY_CACHE_MAX_ENTRIES = 512
+
+# Keyed by (db_path, addon_id, audience, token_hash) ->
+#   (cached_at, deadline, user_id, session_hash, public_id, passkey_id, payload)
+_verify_cache_lock = threading.Lock()
+_verify_cache: dict[
+    tuple[str, str, str, str],
+    tuple[float, float, str, str, str, str, dict[str, Any]],
+] = {}
+
+
+def invalidate_verify_cache(
+    *,
+    user_id: str = "",
+    session_hash: str = "",
+    addon_id: str = "",
+    token_hash: str = "",
+) -> None:
+    """Drop cached addon verify entries matching the given filter (or all entries)."""
+    with _verify_cache_lock:
+        if not any((user_id, session_hash, addon_id, token_hash)):
+            _verify_cache.clear()
+            return
+        to_delete = [
+            key
+            for key, entry in _verify_cache.items()
+            if (user_id and entry[2] == user_id)
+            or (session_hash and entry[3] == session_hash)
+            or (addon_id and key[1] == addon_id)
+            or (token_hash and key[3] == token_hash)
+        ]
+        for key in to_delete:
+            _verify_cache.pop(key, None)
 
 
 def _valid_session_token(addon_id: str, token: str) -> bool:
@@ -172,7 +208,12 @@ def exchange(addon_id: str, body: dict[str, Any], *, token_prefix: str = "las_")
 
 
 def verify(addon_id: str, token: str) -> dict[str, Any]:
-    """Verify an addon session against its live Control parent session (never cached)."""
+    """Verify an addon session against its live Control parent session with a short TTL cache.
+
+    The in-process 15s cache avoids hammering SQLite on bursts of addon API calls and is
+    explicitly invalidated on logout, session/passkey revocation, role/scope updates, and
+    user disable.
+    """
     target = _target(addon_id)
     clean_id = target["addonId"]
     audience = target["audience"]
@@ -180,6 +221,24 @@ def verify(addon_id: str, token: str) -> dict[str, Any]:
         raise auth.AuthError("invalid addon browser session")
     now = auth._clock()
     token_hash = auth._hash(token)
+    cache_key = (str(database.database_path()), clean_id, audience, token_hash)
+    with _verify_cache_lock:
+        cached = _verify_cache.get(cache_key)
+        if cached is not None:
+            cached_at, deadline, _uid, _shash, public_id, passkey_id, payload = cached
+            if cached_at <= now < deadline:
+                user_info = payload.get("user") or {}
+                from ..security_audit import session_actor
+                session_actor(
+                    public_id,
+                    passkey_id,
+                    user_id=str(user_info.get("id") or ""),
+                    username=str(user_info.get("username") or ""),
+                    role=str(user_info.get("role") or ""),
+                )
+                return copy.deepcopy(payload)
+            _verify_cache.pop(cache_key, None)
+
     with auth._read() as conn:
         session = None
         if _has_table(conn, "dashboard_addon_sessions"):
@@ -199,19 +258,59 @@ def verify(addon_id: str, token: str) -> dict[str, Any]:
         if session is None or session["audience"] != audience or session["expires_at"] <= now:
             raise auth.AuthError("invalid addon browser session")
         parent = _parent(conn, session["session_hash"], now)
-    if now - parent["last_seen_at"] >= auth.SESSION_TOUCH_SECONDS:
+        user_id = str(parent["user_id"] or rbac.OWNER_USER_ID)
+        user_row = rbac.get_user_row(conn, user_id)
+        if user_row is None or str(user_row["status"]) != "active":
+            raise auth.AuthError("Control browser session has expired")
+        principal = rbac.principal_from_user_row(user_row, auth_kind="session")
+    touched_last_seen = float(parent["last_seen_at"])
+    if now - touched_last_seen >= auth.SESSION_TOUCH_SECONDS:
         with database.transaction(owner=f"addon_auth.touch.{clean_id}") as conn:
             conn.execute("UPDATE dashboard_sessions SET last_seen_at=? WHERE id_hash=?", (now, parent["id_hash"]))
+        touched_last_seen = now
     from ..security_audit import session_actor
 
-    session_actor(str(parent["public_id"]), str(parent["passkey_id"]))
-    return {
+    session_actor(
+        str(parent["public_id"]),
+        str(parent["passkey_id"]),
+        user_id=principal.id,
+        username=principal.username,
+        role=principal.role,
+    )
+    payload: dict[str, Any] = {
         "authenticated": True,
         "audience": audience,
         "expiresAt": int(parent["expires_at"]),
         "addonId": clean_id,
         "actor": str(parent["public_id"]),
+        "user": {
+            "id": principal.id,
+            "username": principal.username,
+            "role": principal.role,
+            "appScopes": list(principal.effective_app_scopes()),
+            "permissions": ["*"] if "*" in principal.permissions else sorted(principal.permissions),
+        },
     }
+    deadline = min(
+        now + VERIFY_CACHE_TTL_SECONDS,
+        float(session["expires_at"]),
+        float(parent["expires_at"]),
+        touched_last_seen + auth.SESSION_IDLE_SECONDS,
+    )
+    if deadline > now:
+        with _verify_cache_lock:
+            if len(_verify_cache) >= _VERIFY_CACHE_MAX_ENTRIES:
+                _verify_cache.clear()
+            _verify_cache[cache_key] = (
+                now,
+                deadline,
+                principal.id,
+                str(parent["id_hash"]),
+                str(parent["public_id"]),
+                str(parent["passkey_id"]),
+                copy.deepcopy(payload),
+            )
+    return payload
 
 
 def logout(addon_id: str, token: str) -> dict[str, Any]:
@@ -224,6 +323,7 @@ def logout(addon_id: str, token: str) -> dict[str, Any]:
             conn.execute("DELETE FROM dashboard_addon_sessions WHERE id_hash=?", (token_hash,))
         if clean_id == "builder" and _has_table(conn, "dashboard_builder_sessions"):
             conn.execute("DELETE FROM dashboard_builder_sessions WHERE id_hash=?", (token_hash,))
+    invalidate_verify_cache(token_hash=token_hash)
     return {"signedOut": True}
 
 
@@ -240,3 +340,39 @@ def revoke_addon(addon_id: str) -> None:
                 conn.execute("DELETE FROM dashboard_builder_tickets")
             if _has_table(conn, "dashboard_builder_sessions"):
                 conn.execute("DELETE FROM dashboard_builder_sessions")
+    invalidate_verify_cache(addon_id=clean_id)
+
+
+def revoke_user_addon_sessions(user_id: str) -> int:
+    """Immediately revoke all addon SSO tickets and sessions owned by ``user_id``."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    now = auth._clock()
+    revoked = 0
+    with database.transaction(owner="addon_auth.revoke_user") as conn:
+        auth._schema(conn)
+        for table in ("dashboard_addon_tickets", "dashboard_addon_sessions"):
+            if _has_table(conn, table):
+                count = conn.execute(
+                    f"DELETE FROM {table} WHERE session_hash IN "
+                    "(SELECT id_hash FROM dashboard_sessions WHERE user_id=?) "
+                    "OR session_hash NOT IN "
+                    "(SELECT id_hash FROM dashboard_sessions WHERE expires_at>? AND last_seen_at>?)",
+                    (uid, now, now - auth.SESSION_IDLE_SECONDS),
+                ).rowcount
+                if table == "dashboard_addon_sessions":
+                    revoked += int(count)
+        for legacy_table in ("dashboard_builder_tickets", "dashboard_builder_sessions"):
+            if _has_table(conn, legacy_table):
+                count = conn.execute(
+                    f"DELETE FROM {legacy_table} WHERE session_hash IN "
+                    "(SELECT id_hash FROM dashboard_sessions WHERE user_id=?) "
+                    "OR session_hash NOT IN "
+                    "(SELECT id_hash FROM dashboard_sessions WHERE expires_at>? AND last_seen_at>?)",
+                    (uid, now, now - auth.SESSION_IDLE_SECONDS),
+                ).rowcount
+                if legacy_table == "dashboard_builder_sessions":
+                    revoked += int(count)
+    invalidate_verify_cache(user_id=uid)
+    return revoked

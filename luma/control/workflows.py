@@ -69,7 +69,16 @@ def handle_workflow_check(token: str, body: dict[str, Any]) -> dict[str, Any]:
     require_token(state, token, token_type="deploy")
     recipe = validate_recipe(body.get("recipe"))
     selector = _selector(state, body, recipe)
+    from . import rbac
+    if selector.get("name"):
+        rbac.require_app_access(selector["name"])
     records = _matching_records(state, selector)
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        records = [
+            row for row in records
+            if principal.allows_app(str(row.get("slug") or row.get("name") or ""))
+        ]
     if len(records) > 1:
         # A monorepo may deliberately use different workflows per Compose sidecar.
         fields = comparison_fields(recipe)
@@ -115,13 +124,23 @@ def handle_workflow_list(token: str) -> dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
     records = state.get("deploymentWorkflows") or {}
-    return {"workflows": sorted(records.values(), key=lambda row: row["name"])}
+    from . import rbac
+    principal = rbac.current_principal()
+    items = sorted(records.values(), key=lambda row: row["name"])
+    if principal is not None and not principal.has_all_apps():
+        items = [
+            row for row in items
+            if principal.allows_app(str(row.get("slug") or row.get("name") or ""))
+        ]
+    return {"workflows": items}
 
 
 def handle_workflow_get(token: str, name: str) -> dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
     name = _name(name)
+    from . import rbac
+    rbac.require_app_access(name, slugify(name))
     record = (state.get("deploymentWorkflows") or {}).get(slugify(name))
     if not record:
         raise LumaError(f"no deployment workflow recorded for {name}; the next successful CLI deployment will create it, or use luma workflow record")
@@ -132,6 +151,8 @@ def handle_workflow_record(token: str, body: dict[str, Any]) -> dict[str, Any]:
     # Authenticate before parsing anything supplied by the caller.
     require_token(load_state(), token, token_type="deploy")
     name = _name(body.get("name"))
+    from . import rbac
+    rbac.require_app_access(name, slugify(name))
     recipe = validate_recipe(body.get("recipe"))
     source = body.get("source", "manual")
     if source not in {"manual", "cli-success"}:

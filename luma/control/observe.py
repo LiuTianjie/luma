@@ -204,6 +204,11 @@ def handle_observe_apps(token: str, *, window: int = 3600) -> dict[str, Any]:
             }
         )
     jobs.sort(key=lambda row: (row["failed"], row["job"]), reverse=True)
+    from . import rbac
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        http = [row for row in http if principal.allows_app(str(row.get("id") or ""))]
+        jobs = [row for row in jobs if principal.allows_app(str(row.get("job") or ""))]
     return {
         "available": True,
         "message": "",

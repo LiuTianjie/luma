@@ -107,6 +107,9 @@ def handle_observe_status(token: str, params: dict) -> dict:
     app = str(params.get("app") or "")
     if len(app) > 160:
         raise LumaError("invalid application")
+    from . import rbac
+    if app:
+        rbac.require_app_access(app)
     now = int(time.time())
     queries = application_queries(app, params) if app else PLATFORM_QUERIES
     from .observe_tasks import _number, task_query
@@ -155,12 +158,16 @@ def handle_observe_status(token: str, params: dict) -> dict:
 
 def handle_external_alerts(token: str, app: str = "") -> dict:
     require_token(load_auth_state(), token, token_type="deploy")
+    from . import rbac
+    if app:
+        rbac.require_app_access(app)
     result = read_json("http://127.0.0.1:9093/api/v2/alerts")
     if result["state"] != "ok":
         return {**result, "items": []}
     rows = result.get("body")
     if not isinstance(rows, list):
         return {"state": "invalid_response", "items": []}
+    principal = rbac.current_principal()
     items = []
     for row in rows:
         if not isinstance(row, dict):
@@ -170,6 +177,10 @@ def handle_external_alerts(token: str, app: str = "") -> dict:
             continue
         if app and labels.get("app") != app:
             continue
+        if principal is not None and not principal.has_all_apps():
+            row_app = str(labels.get("app") or "")
+            if not row_app or not principal.allows_app(row_app):
+                continue
         items.append({"id": row.get("fingerprint", ""), "source": "Alertmanager", "app": labels.get("app", ""),
             "task": labels.get("task", ""), "name": labels.get("alertname", ""), "severity": labels.get("severity", "warning"),
             "summary": str(annotations.get("summary", ""))[:500], "description": str(annotations.get("description", ""))[:2000],

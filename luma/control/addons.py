@@ -1187,6 +1187,10 @@ def handle_addon_eye_portfolio(token: str, *, since: str = "24h") -> Dict[str, A
         return {"available": False, "installed": True, "reason": "unreachable", "error": str(exc), "consoleUrl": console_url, "since": window, "projects": []}
     raw_items = raw.get("projects") if isinstance(raw.get("projects"), list) else []
     projects = [_normalize_eye_project_entry(item, eye_url) for item in raw_items if isinstance(item, Mapping)]
+    from . import rbac
+    principal = rbac.current_principal()
+    if principal is not None and not principal.has_all_apps():
+        projects = [p for p in projects if principal.allows_app(p["slug"])]
     totals = {
         "projects": len(projects),
         "uniqueVisitors": sum(p["uniqueVisitors"] for p in projects),
@@ -1225,8 +1229,13 @@ def _match_eye_project(projects: List[Dict[str, Any]], app: str, domains: set[st
 
 def handle_addon_eye_app(token: str, app: str, *, since: str = "24h") -> Dict[str, Any]:
     """Match a Luma application to its Luma Eye project and return live RUM stats."""
-    portfolio = handle_addon_eye_portfolio(token, since=since)
     clean_app = str(app or "").strip()
+    state = load_auth_state()
+    require_token(state, token, token_type="deploy")
+    from . import rbac
+    if clean_app:
+        rbac.require_app_access(clean_app)
+    portfolio = handle_addon_eye_portfolio(token, since=since)
     if not portfolio.get("available") or not clean_app:
         return {
             **{k: v for k, v in portfolio.items() if k != "projects"},

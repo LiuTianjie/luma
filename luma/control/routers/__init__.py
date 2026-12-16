@@ -10,7 +10,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Match
 
-from . import addons, builder, settings, system
+from . import addons, builder, rbac, settings, system
 from .deps import register_exception_handlers
 
 ROUTERS: Tuple[APIRouter, ...] = (
@@ -18,6 +18,7 @@ ROUTERS: Tuple[APIRouter, ...] = (
     addons.router,
     builder.router,
     settings.router,
+    rbac.router,
 )
 
 _FASTAPI_SUPPORTS_STRICT_CONTENT_TYPE = (

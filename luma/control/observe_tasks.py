@@ -194,6 +194,8 @@ async def handle_task_observe(token: str, view: str, params: dict) -> dict:
     if view not in VIEWS:
         raise LumaError("unknown task observation view")
     query = task_query(params)
+    from . import rbac
+    rbac.require_app_access(query["app"])
     if view in {"trace", "logs"} and not query["trace_id"]:
         raise LumaError("trace_id is required")
     try:
