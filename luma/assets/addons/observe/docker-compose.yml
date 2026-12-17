@@ -1,7 +1,7 @@
 # Generated from observe/docker-compose.yml with prebuilt GHCR images for one-click addon install.
 services:
   log-alerts:
-    image: ghcr.io/liutianjie/luma-observe-log-alerts:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-log-alerts:v0.3.1
     network_mode: host
     restart: unless-stopped
     read_only: true
@@ -15,7 +15,7 @@ services:
         limits:
           memory: 96M
   collector:
-    image: ghcr.io/liutianjie/luma-observe-collector:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-collector:v0.3.1
     volumes:
     - collector-data:/var/lib/otelcol
     network_mode: host
@@ -34,7 +34,7 @@ services:
         limits:
           memory: 2G
   tempo:
-    image: ghcr.io/liutianjie/luma-observe-tempo:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-tempo:v0.3.1
     network_mode: host
     restart: unless-stopped
     volumes:
@@ -70,7 +70,7 @@ services:
         limits:
           memory: 1G
   vmalert:
-    image: ghcr.io/liutianjie/luma-observe-vmalert:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-vmalert:v0.3.1
     network_mode: host
     restart: unless-stopped
     depends_on:
@@ -96,7 +96,7 @@ services:
         limits:
           memory: 128M
   alertmanager:
-    image: ghcr.io/liutianjie/luma-observe-alertmanager:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-alertmanager:v0.3.1
     network_mode: host
     restart: unless-stopped
     command:
@@ -130,7 +130,7 @@ services:
         limits:
           memory: 1G
   log-shipper:
-    image: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-python:v0.3.1
     network_mode: host
     restart: unless-stopped
     depends_on:
@@ -153,7 +153,7 @@ services:
         limits:
           memory: 256M
   nomad-exporter:
-    image: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-python:v0.3.1
     network_mode: host
     restart: unless-stopped
     command:
@@ -170,7 +170,7 @@ services:
         limits:
           memory: 96M
   feishu-webhook:
-    image: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-python:v0.3.1
     network_mode: host
     restart: unless-stopped
     command:
@@ -186,7 +186,7 @@ services:
         limits:
           memory: 96M
   host-gateway:
-    image: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-python:v0.3.1
     network_mode: host
     restart: unless-stopped
     depends_on:
@@ -206,7 +206,7 @@ services:
         limits:
           memory: 64M
   observe-access:
-    image: ghcr.io/liutianjie/luma-observe-access:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-access:v0.3.1
     network_mode: host
     restart: unless-stopped
     environment:
@@ -229,7 +229,7 @@ services:
         limits:
           memory: 128M
   grafana:
-    image: ghcr.io/liutianjie/luma-observe-grafana:v0.3.0
+    image: ghcr.io/liutianjie/luma-observe-grafana:v0.3.1
     network_mode: host
     restart: unless-stopped
     depends_on:

@@ -54,8 +54,8 @@ requirements:
     en: Runs Eye + ClickHouse with local stateful volumes (eye-data, clickhouse-data) and must be pinned to a single node (~1.5 GiB RAM in node-edge mode, ~3.5 GiB in all-in-one mode).
     zh: 包含 Eye 与 ClickHouse 本地有状态卷（eye-data、clickhouse-data），必须固定到单台节点（node-edge 模式约需 1.5 GiB，单机一体模式建议 3.5 GiB）。
 defaultImages:
-  eye: ghcr.io/liutianjie/luma-eye:v0.3.0
-  clickhouse: ghcr.io/liutianjie/luma-eye-clickhouse:v0.3.0
+  eye: ghcr.io/liutianjie/luma-eye:v0.3.1
+  clickhouse: ghcr.io/liutianjie/luma-eye-clickhouse:v0.3.1
 presets:
   - id: all-in-one
     label:

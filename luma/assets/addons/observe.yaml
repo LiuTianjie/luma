@@ -66,19 +66,19 @@ requirements:
     en: Runs 13 observability components (VictoriaMetrics, VictoriaLogs, Tempo, Grafana, OTel Collector) pinned to the Manager node; >= 8 GiB RAM on Manager is recommended.
     zh: 包含 13 个可观测组件（VictoriaMetrics、VictoriaLogs、Tempo、Grafana、OTel Collector），固定运行在 Manager 节点，建议 Manager 至少 8 GiB 可用/总内存。
 defaultImages:
-  log-alerts: ghcr.io/liutianjie/luma-observe-log-alerts:v0.3.0
-  collector: ghcr.io/liutianjie/luma-observe-collector:v0.3.0
-  tempo: ghcr.io/liutianjie/luma-observe-tempo:v0.3.0
+  log-alerts: ghcr.io/liutianjie/luma-observe-log-alerts:v0.3.1
+  collector: ghcr.io/liutianjie/luma-observe-collector:v0.3.1
+  tempo: ghcr.io/liutianjie/luma-observe-tempo:v0.3.1
   victoria: victoriametrics/victoria-metrics:v1.114.0
-  vmalert: ghcr.io/liutianjie/luma-observe-vmalert:v0.3.0
-  alertmanager: ghcr.io/liutianjie/luma-observe-alertmanager:v0.3.0
+  vmalert: ghcr.io/liutianjie/luma-observe-vmalert:v0.3.1
+  alertmanager: ghcr.io/liutianjie/luma-observe-alertmanager:v0.3.1
   victoria-logs: victoriametrics/victoria-logs:v1.25.0
-  log-shipper: ghcr.io/liutianjie/luma-observe-python:v0.3.0
-  nomad-exporter: ghcr.io/liutianjie/luma-observe-python:v0.3.0
-  feishu-webhook: ghcr.io/liutianjie/luma-observe-python:v0.3.0
-  host-gateway: ghcr.io/liutianjie/luma-observe-python:v0.3.0
-  observe-access: ghcr.io/liutianjie/luma-observe-access:v0.3.0
-  grafana: ghcr.io/liutianjie/luma-observe-grafana:v0.3.0
+  log-shipper: ghcr.io/liutianjie/luma-observe-python:v0.3.1
+  nomad-exporter: ghcr.io/liutianjie/luma-observe-python:v0.3.1
+  feishu-webhook: ghcr.io/liutianjie/luma-observe-python:v0.3.1
+  host-gateway: ghcr.io/liutianjie/luma-observe-python:v0.3.1
+  observe-access: ghcr.io/liutianjie/luma-observe-access:v0.3.1
+  grafana: ghcr.io/liutianjie/luma-observe-grafana:v0.3.1
 presets:
   - id: manager
     label:

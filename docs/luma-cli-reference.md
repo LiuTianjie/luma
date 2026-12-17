@@ -2855,7 +2855,7 @@ arguments:
 
 Examples:
   luma update
-  luma update --install-ref v0.3.0
+  luma update --install-ref v0.3.1
   luma update fleet
 ```
 
