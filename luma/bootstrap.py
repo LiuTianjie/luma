@@ -26,6 +26,7 @@ from .disk_hygiene import (
 )
 from .egress import configured_dns_servers, ensure_mihomo_direct_domains, minimal_mihomo_config_from_url
 from .errors import LumaError
+from .image_versions import DEFAULT_EGRESS_IMAGE, default_control_image
 from .io import dump_yaml, load_yaml
 from .local import LocalExecutor
 from .profiles import Profile
@@ -37,8 +38,7 @@ from .nomad_security import nomad_token
 ROOT = "/opt/luma"
 TRAEFIK_DNS_TOKEN_FILE = f"{ROOT}/traefik/cloudflare-dns-token"
 DEFAULT_TRAEFIK_IMAGE = "traefik:v3.6"
-DEFAULT_EGRESS_IMAGE = "metacubex/mihomo:v1.19.35"
-DEFAULT_CONTROL_IMAGE = f"ghcr.io/liutianjie/luma-control:v{__version__}"
+DEFAULT_CONTROL_IMAGE = default_control_image(__version__)
 CONTROL_IMAGE_PULL_RETRY_DELAYS = (2, 4, 8, 12, 20)
 EGRESS_PROXY_URL = "http://127.0.0.1:7890"
 EGRESS_NO_PROXY = (

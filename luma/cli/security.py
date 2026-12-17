@@ -75,6 +75,7 @@ def add_parser(sub: Any) -> None:
     apply = commands.add_parser("apply-node", help="Apply a reviewed node bundle, preserving backups and restarting only this node")
     apply.add_argument("--bundle", type=Path, required=True, help="Reviewed private node bundle to apply")
     apply.add_argument("--expected-sha256", required=True, help="SHA-256 of the exact reviewed bundle")
+    commands.add_parser("rotate-storage-key", help="Rotate the encrypted Control storage key while retaining retired keys for decryption")
 
 
 def _local_admin_address(address: str) -> str:

@@ -36,6 +36,7 @@ from .compose_network import (
     uses_macos_compose_network,
 )
 from .errors import LumaError
+from .image_versions import DEFAULT_CLOUDFLARED_IMAGE as CLOUDFLARED_IMAGE
 from .observe_instrument import OBSERVE_STACK, apply_env as apply_observe_env, pin_observe_placement
 from .service import ServiceSpec, slugify, validate_service_labels
 
@@ -69,7 +70,6 @@ CONTROL_MEMORY_MAX_MB = 0
 # websecure workers indefinitely. Operators pushing unusually large payloads
 # through ingress can override this with LUMA_TRAEFIK_READ_TIMEOUT (Go duration).
 TRAEFIK_WEBSECURE_READ_TIMEOUT = "300s"
-CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.12.1"
 _GO_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
 
 
