@@ -13,6 +13,7 @@ import { useDashboardQueryClient, withTimeoutSignal } from "../queryClient";
 import type { FormEvent } from "react";
 import type { Lang } from "../types";
 import {
+  alertChannelTypeLabel,
   alertEventLabel,
   localizeAlertPreset,
   alertStatusLabel,
@@ -26,6 +27,7 @@ import {
   requiresTaskService,
   postAlerting,
   ruleRequest,
+  webhookChannelRequest,
 } from "../alertingApi";
 import type {
   AlertChannel,
@@ -565,21 +567,29 @@ export function AlertingPanel({
       return;
     void act(
       async (signal) => {
-        await postAlerting(
-          "channels",
-          token,
-          { ...channelRequest(
-            channel.id,
-            channel.name,
-            channel.enabled,
-            channel.appId,
-            secret,
-            channel.chatId,
-          ), cardActionsEnabled: Boolean(channel.cardActionsEnabled),
-            ...(callbackToken ? { callbackVerificationToken: callbackToken } : {}),
-            ...(callbackKey ? { callbackEncryptKey: callbackKey } : {}) },
-          signal,
-        );
+        const body =
+          channel.type === "webhook"
+            ? webhookChannelRequest(
+                channel.id,
+                channel.name,
+                channel.enabled,
+                channel.webhookUrl,
+                secret,
+              )
+            : {
+                ...channelRequest(
+                  channel.id,
+                  channel.name,
+                  channel.enabled,
+                  channel.appId,
+                  secret,
+                  channel.chatId,
+                ),
+                cardActionsEnabled: Boolean(channel.cardActionsEnabled),
+                ...(callbackToken ? { callbackVerificationToken: callbackToken } : {}),
+                ...(callbackKey ? { callbackEncryptKey: callbackKey } : {}),
+              };
+        await postAlerting("channels", token, body, signal);
         if (signal.aborted) return;
         setChannel(null);
         setSecret("");
@@ -1738,8 +1748,8 @@ export function AlertingPanel({
                       {!channels.length && (
                         <FieldDescription>
                           {zh
-                            ? "尚无渠道，请先到「通知渠道」配置飞书。"
-                            : "No channels. Configure Feishu under Notifications first."}
+                            ? "尚无渠道，请先到「通知渠道」配置飞书或 Webhook。"
+                            : "No channels. Configure Feishu or Webhook under Notifications first."}
                         </FieldDescription>
                       )}
                     </FieldSet>
@@ -1799,12 +1809,12 @@ export function AlertingPanel({
             <Card>
               <CardHeader>
                 <CardTitle>
-                  {zh ? "飞书通知渠道" : "Feishu notification channels"}
+                  {zh ? "通知渠道" : "Notification channels"}
                 </CardTitle>
                 <CardDescription>
                   {zh
-                    ? "应用需启用并发布机器人，开通消息发送权限，并将机器人加入目标群；保存后可手动测试。"
-                    : "Enable and publish the app bot, grant message-sending permission and add it to the target group. Save, then send a test."}
+                    ? "支持飞书应用机器人与通用 HTTP Webhook（可选 HMAC-SHA256 签名）；保存后可手动测试。"
+                    : "Supports Feishu app bots and generic HTTP webhooks (optional HMAC-SHA256 signing). Save, then send a test."}
                 </CardDescription>
                 {canWriteObserve ? (
                   <CardAction>
@@ -1852,48 +1862,75 @@ export function AlertingPanel({
                       {channels.map((item) => (
                         <TableRow key={item.id}>
                           <TableCell>
-                            <div className="flex flex-col items-start gap-1">
+                            <div className="flex flex-col items-start gap-1.5">
                               <span className="font-medium">{item.name}</span>
-                              <Badge
-                                appearance="dot"
-                                variant={item.enabled ? "success" : "outline"}
-                              >
-                                {item.enabled
-                                  ? zh
-                                    ? "已启用"
-                                    : "Enabled"
-                                  : zh
-                                    ? "已停用"
-                                    : "Disabled"}
-                              </Badge>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge variant="secondary">
+                                  {alertChannelTypeLabel(item.type, zh)}
+                                </Badge>
+                                <Badge
+                                  appearance="dot"
+                                  variant={item.enabled ? "success" : "outline"}
+                                >
+                                  {item.enabled
+                                    ? zh
+                                      ? "已启用"
+                                      : "Enabled"
+                                    : zh
+                                      ? "已停用"
+                                      : "Disabled"}
+                                </Badge>
+                              </div>
                             </div>
                           </TableCell>
                           <TableCell>
-                            <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 text-[0.8125rem]">
-                              <dt className="text-muted-foreground">App ID</dt>
-                              <dd className="font-mono text-xs wrap-anywhere" translate="no">{item.appId}</dd>
-                              <dt className="text-muted-foreground">{zh ? "群聊 ID" : "Chat ID"}</dt>
-                              <dd className="font-mono text-xs wrap-anywhere" translate="no">{item.chatId}</dd>
-                              <dt className="text-muted-foreground">App Secret</dt>
-                              <dd>
-                              <Badge
-                                appearance={item.appSecretConfigured ? "dot" : "filled"}
-                                variant={
-                                  item.appSecretConfigured
-                                    ? "success"
-                                    : "destructive"
-                                }
-                              >
-                                {item.appSecretConfigured
-                                  ? zh
-                                    ? "已配置"
-                                    : "Configured"
-                                  : zh
-                                    ? "App Secret 缺失"
-                                    : "App Secret missing"}
-                              </Badge>
-                              </dd>
-                            </dl>
+                            {item.type === "webhook" ? (
+                              <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 text-[0.8125rem]">
+                                <dt className="text-muted-foreground">Webhook URL</dt>
+                                <dd className="max-w-md truncate font-mono text-xs wrap-anywhere" title={item.webhookUrl} translate="no">{item.webhookUrl}</dd>
+                                <dt className="text-muted-foreground">{zh ? "签名密钥" : "Signing Secret"}</dt>
+                                <dd>
+                                  <Badge
+                                    appearance="dot"
+                                    variant={item.webhookSecretConfigured ? "success" : "outline"}
+                                  >
+                                    {item.webhookSecretConfigured
+                                      ? zh
+                                        ? "已配置 (HMAC-SHA256)"
+                                        : "Configured (HMAC-SHA256)"
+                                      : zh
+                                        ? "未配置（可选）"
+                                        : "Not set (optional)"}
+                                  </Badge>
+                                </dd>
+                              </dl>
+                            ) : (
+                              <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 text-[0.8125rem]">
+                                <dt className="text-muted-foreground">App ID</dt>
+                                <dd className="font-mono text-xs wrap-anywhere" translate="no">{item.appId}</dd>
+                                <dt className="text-muted-foreground">{zh ? "群聊 ID" : "Chat ID"}</dt>
+                                <dd className="font-mono text-xs wrap-anywhere" translate="no">{item.chatId}</dd>
+                                <dt className="text-muted-foreground">App Secret</dt>
+                                <dd>
+                                  <Badge
+                                    appearance={item.appSecretConfigured ? "dot" : "filled"}
+                                    variant={
+                                      item.appSecretConfigured
+                                        ? "success"
+                                        : "destructive"
+                                    }
+                                  >
+                                    {item.appSecretConfigured
+                                      ? zh
+                                        ? "已配置"
+                                        : "Configured"
+                                      : zh
+                                        ? "App Secret 缺失"
+                                        : "App Secret missing"}
+                                  </Badge>
+                                </dd>
+                              </dl>
+                            )}
                           </TableCell>
                           <TableCell>
                             {canWriteObserve ? (
@@ -1912,7 +1949,9 @@ export function AlertingPanel({
                                   disabled={
                                     busy ||
                                     !item.enabled ||
-                                    !item.appSecretConfigured
+                                    (item.type === "webhook"
+                                      ? !item.webhookUrl
+                                      : !item.appSecretConfigured)
                                   }
                                   onClick={() =>
                                     void act(async (signal) => {
@@ -1944,8 +1983,8 @@ export function AlertingPanel({
                     title={zh ? "尚无通知渠道" : "No notification channels"}
                     description={
                       zh
-                        ? "告警可先记录，配置渠道后才能推送到飞书。"
-                        : "Incidents can be recorded; Feishu delivery requires a channel."
+                        ? "告警可先记录，配置飞书或 Webhook 渠道后才能推送通知。"
+                        : "Incidents can be recorded; delivery requires a Feishu or Webhook channel."
                     }
                   />
                 )}
@@ -1970,122 +2009,296 @@ export function AlertingPanel({
                         : "Add channel"}
                   </CardTitle>
                   <CardDescription>
-                    {zh
-                      ? "填写 App ID、App Secret 和群聊 ID。App Secret 不会回显。"
-                      : "Enter the App ID, App Secret and chat ID. The App Secret is never displayed."}
+                    {channel.type === "webhook"
+                      ? zh
+                        ? "向任意 HTTP(S) 接口推送 JSON 告警事件；可选配置签名密钥（X-Luma-Signature-256 HMAC-SHA256）。"
+                        : "Deliver JSON alert events to any HTTP(S) endpoint; optionally sign requests with X-Luma-Signature-256 (HMAC-SHA256)."
+                      : zh
+                        ? "填写 App ID、App Secret 和群聊 ID。App Secret 不会回显。"
+                        : "Enter the App ID, App Secret and chat ID. The App Secret is never displayed."}
                   </CardDescription>
+                  {channel.id ? (
+                    <CardAction>
+                      <Badge variant="secondary">
+                        {alertChannelTypeLabel(channel.type, zh)}
+                      </Badge>
+                    </CardAction>
+                  ) : null}
                 </CardHeader>
                 <CardContent>
                   <FieldGroup>
-                    <FieldGroup className="grid sm:grid-cols-2">
+                    {!channel.id && (
                       <Field data-disabled={busy}>
-                        <FieldLabel htmlFor="alert-channel-name">
-                          {zh ? "渠道名称（可选）" : "Channel name (optional)"}
+                        <FieldLabel id="alert-channel-type">
+                          {zh ? "渠道类型" : "Channel type"}
                         </FieldLabel>
-                        <Input
-                          id="alert-channel-name"
+                        <ToggleGroup
+                          variant="segmented"
+                          value={[channel.type]}
                           disabled={busy}
-                          value={channel.name}
-                          onChange={(e) =>
-                            setChannel({ ...channel, name: e.target.value })
-                          }
-                        />
-                      </Field>
-                      <Field
-                        data-disabled={busy}
-                        data-invalid={Boolean(
-                          fieldErrors["alert-channel-app-id"],
-                        )}
-                      >
-                        <FieldLabel htmlFor="alert-channel-app-id">
-                          App ID
-                        </FieldLabel>
-                        <Input
-                          id="alert-channel-app-id"
-                          aria-invalid={Boolean(
-                            fieldErrors["alert-channel-app-id"],
-                          )}
-                          required
-                          disabled={busy}
-                          autoComplete="off"
-                          value={channel.appId}
-                          placeholder="cli_…"
-                          onChange={(e) => {
-                            const appId = e.target.value;
+                          onValueChange={(values) => {
+                            const nextType = values[0];
+                            if (!nextType || nextType === channel.type) return;
+                            setSecret("");
                             setCallbackToken("");
                             setCallbackKey("");
-                            setChannel({ ...channel, appId, cardActionsEnabled: Boolean(channels.find((item) => item.appId === appId.trim())?.cardActionsEnabled) });
+                            setFieldErrors({});
+                            if (nextType === "webhook") {
+                              const useDefaultName =
+                                !channel.name.trim() ||
+                                channel.name === "飞书告警" ||
+                                channel.name === "Feishu alerts";
+                              setChannel({
+                                id: "",
+                                name: useDefaultName
+                                  ? zh
+                                    ? "Webhook 告警"
+                                    : "Webhook alerts"
+                                  : channel.name,
+                                type: "webhook",
+                                enabled: channel.enabled,
+                                webhookUrl: "",
+                                webhookSecretConfigured: false,
+                              });
+                            } else {
+                              const useDefaultName =
+                                !channel.name.trim() ||
+                                channel.name === "Webhook 告警" ||
+                                channel.name === "Webhook alerts";
+                              setChannel({
+                                id: "",
+                                name: useDefaultName
+                                  ? zh
+                                    ? "飞书告警"
+                                    : "Feishu alerts"
+                                  : channel.name,
+                                type: "feishu",
+                                enabled: channel.enabled,
+                                appId: "",
+                                chatId: "",
+                                appSecretConfigured: false,
+                              });
+                            }
                           }}
-                        />
-                        <FieldError>
-                          {fieldErrors["alert-channel-app-id"]}
-                        </FieldError>
+                          aria-labelledby="alert-channel-type"
+                        >
+                          <ToggleGroupItem value="feishu">
+                            {zh ? "飞书应用机器人" : "Feishu Bot"}
+                          </ToggleGroupItem>
+                          <ToggleGroupItem value="webhook">
+                            {zh ? "通用 Webhook" : "Webhook"}
+                          </ToggleGroupItem>
+                        </ToggleGroup>
                       </Field>
-                      <Field
-                        data-disabled={busy}
-                        data-invalid={Boolean(
-                          fieldErrors["alert-channel-secret"],
-                        )}
-                      >
-                        <FieldLabel htmlFor="alert-channel-secret">
-                          App Secret
-                        </FieldLabel>
-                        <Input
-                          id="alert-channel-secret"
-                          aria-invalid={Boolean(
+                    )}
+                    {channel.type === "webhook" ? (
+                      <FieldGroup className="grid sm:grid-cols-2">
+                        <Field data-disabled={busy}>
+                          <FieldLabel htmlFor="alert-channel-name">
+                            {zh ? "渠道名称（可选）" : "Channel name (optional)"}
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-name"
+                            disabled={busy}
+                            value={channel.name}
+                            onChange={(e) =>
+                              setChannel({ ...channel, name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <Field
+                          data-disabled={busy}
+                          data-invalid={Boolean(
+                            fieldErrors["alert-channel-webhook-url"],
+                          )}
+                        >
+                          <FieldLabel htmlFor="alert-channel-webhook-url">
+                            Webhook URL
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-webhook-url"
+                            type="url"
+                            aria-invalid={Boolean(
+                              fieldErrors["alert-channel-webhook-url"],
+                            )}
+                            required
+                            disabled={busy}
+                            autoComplete="off"
+                            value={channel.webhookUrl}
+                            placeholder="https://hooks.example.com/alerts"
+                            onChange={(e) =>
+                              setChannel({ ...channel, webhookUrl: e.target.value })
+                            }
+                          />
+                          <FieldDescription>
+                            {zh
+                              ? "接收 POST JSON 告警事件的 HTTP(S) 接口地址。"
+                              : "HTTP(S) endpoint receiving POST JSON alert payloads."}
+                          </FieldDescription>
+                          <FieldError>
+                            {fieldErrors["alert-channel-webhook-url"]}
+                          </FieldError>
+                        </Field>
+                        <Field
+                          className="sm:col-span-2"
+                          data-disabled={busy}
+                          data-invalid={Boolean(
+                            fieldErrors["alert-channel-webhook-secret"],
+                          )}
+                        >
+                          <FieldLabel htmlFor="alert-channel-webhook-secret">
+                            {zh ? "签名密钥（可选）" : "Signing Secret (optional)"}
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-webhook-secret"
+                            aria-invalid={Boolean(
+                              fieldErrors["alert-channel-webhook-secret"],
+                            )}
+                            type="password"
+                            autoComplete="new-password"
+                            disabled={busy}
+                            value={secret}
+                            placeholder={
+                              channel.webhookSecretConfigured
+                                ? zh
+                                  ? "已配置，留空保留现有密钥"
+                                  : "Configured; leave blank to keep existing secret"
+                                : zh
+                                  ? "留空则不签名发送"
+                                  : "Leave blank for unsigned requests"
+                            }
+                            onChange={(e) => setSecret(e.target.value)}
+                          />
+                          <FieldDescription>
+                            {zh
+                              ? "配置后将在请求头附带 X-Luma-Signature-256（HMAC-SHA256）用于验签；密钥不会回显。"
+                              : "Adds an X-Luma-Signature-256 (HMAC-SHA256) header to every request. The secret is never displayed."}
+                          </FieldDescription>
+                          <FieldError>
+                            {fieldErrors["alert-channel-webhook-secret"]}
+                          </FieldError>
+                        </Field>
+                      </FieldGroup>
+                    ) : (
+                      <FieldGroup className="grid sm:grid-cols-2">
+                        <Field data-disabled={busy}>
+                          <FieldLabel htmlFor="alert-channel-name">
+                            {zh ? "渠道名称（可选）" : "Channel name (optional)"}
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-name"
+                            disabled={busy}
+                            value={channel.name}
+                            onChange={(e) =>
+                              setChannel({ ...channel, name: e.target.value })
+                            }
+                          />
+                        </Field>
+                        <Field
+                          data-disabled={busy}
+                          data-invalid={Boolean(
+                            fieldErrors["alert-channel-app-id"],
+                          )}
+                        >
+                          <FieldLabel htmlFor="alert-channel-app-id">
+                            App ID
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-app-id"
+                            aria-invalid={Boolean(
+                              fieldErrors["alert-channel-app-id"],
+                            )}
+                            required
+                            disabled={busy}
+                            autoComplete="off"
+                            value={channel.appId}
+                            placeholder="cli_…"
+                            onChange={(e) => {
+                              const appId = e.target.value;
+                              setCallbackToken("");
+                              setCallbackKey("");
+                              const matched = channels.find(
+                                (item) => item.type === "feishu" && item.appId === appId.trim(),
+                              );
+                              setChannel({
+                                ...channel,
+                                appId,
+                                cardActionsEnabled: Boolean(
+                                  matched?.type === "feishu" && matched.cardActionsEnabled,
+                                ),
+                              });
+                            }}
+                          />
+                          <FieldError>
+                            {fieldErrors["alert-channel-app-id"]}
+                          </FieldError>
+                        </Field>
+                        <Field
+                          data-disabled={busy}
+                          data-invalid={Boolean(
                             fieldErrors["alert-channel-secret"],
                           )}
-                          type="password"
-                          autoComplete="new-password"
-                          disabled={busy}
-                          required={!channel.appSecretConfigured}
-                          value={secret}
-                          placeholder={
-                            channel.appSecretConfigured
-                              ? zh
-                                ? "已配置，留空保留"
-                                : "Configured; leave blank to keep"
-                              : ""
-                          }
-                          onChange={(e) => setSecret(e.target.value)}
-                        />
-                        <FieldDescription>
-                          {zh
-                            ? "密钥仅用于发送通知，不会在页面中显示。"
-                            : "This secret is used for notifications and is never shown on this page."}
-                        </FieldDescription>
-                        <FieldError>
-                          {fieldErrors["alert-channel-secret"]}
-                        </FieldError>
-                      </Field>
-                      <Field
-                        data-disabled={busy}
-                        data-invalid={Boolean(
-                          fieldErrors["alert-channel-chat"],
-                        )}
-                      >
-                        <FieldLabel htmlFor="alert-channel-chat">
-                          {zh ? "群聊 ID" : "Chat ID"}
-                        </FieldLabel>
-                        <Input
-                          id="alert-channel-chat"
-                          aria-invalid={Boolean(
+                        >
+                          <FieldLabel htmlFor="alert-channel-secret">
+                            App Secret
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-secret"
+                            aria-invalid={Boolean(
+                              fieldErrors["alert-channel-secret"],
+                            )}
+                            type="password"
+                            autoComplete="new-password"
+                            disabled={busy}
+                            required={!channel.appSecretConfigured}
+                            value={secret}
+                            placeholder={
+                              channel.appSecretConfigured
+                                ? zh
+                                  ? "已配置，留空保留"
+                                  : "Configured; leave blank to keep"
+                                : ""
+                            }
+                            onChange={(e) => setSecret(e.target.value)}
+                          />
+                          <FieldDescription>
+                            {zh
+                              ? "密钥仅用于发送通知，不会在页面中显示。"
+                              : "This secret is used for notifications and is never shown on this page."}
+                          </FieldDescription>
+                          <FieldError>
+                            {fieldErrors["alert-channel-secret"]}
+                          </FieldError>
+                        </Field>
+                        <Field
+                          data-disabled={busy}
+                          data-invalid={Boolean(
                             fieldErrors["alert-channel-chat"],
                           )}
-                          required
-                          disabled={busy}
-                          autoComplete="off"
-                          value={channel.chatId}
-                          placeholder="oc_…"
-                          onChange={(e) =>
-                            setChannel({ ...channel, chatId: e.target.value })
-                          }
-                        />
-                        <FieldError>
-                          {fieldErrors["alert-channel-chat"]}
-                        </FieldError>
-                      </Field>
-                    </FieldGroup>
+                        >
+                          <FieldLabel htmlFor="alert-channel-chat">
+                            {zh ? "群聊 ID" : "Chat ID"}
+                          </FieldLabel>
+                          <Input
+                            id="alert-channel-chat"
+                            aria-invalid={Boolean(
+                              fieldErrors["alert-channel-chat"],
+                            )}
+                            required
+                            disabled={busy}
+                            autoComplete="off"
+                            value={channel.chatId}
+                            placeholder="oc_…"
+                            onChange={(e) =>
+                              setChannel({ ...channel, chatId: e.target.value })
+                            }
+                          />
+                          <FieldError>
+                            {fieldErrors["alert-channel-chat"]}
+                          </FieldError>
+                        </Field>
+                      </FieldGroup>
+                    )}
                     <Field orientation="horizontal" data-disabled={busy}>
                       <Checkbox
                         id="alert-channel-enabled"
@@ -2099,37 +2312,39 @@ export function AlertingPanel({
                         {zh ? "启用渠道" : "Enable channel"}
                       </FieldLabel>
                     </Field>
-                    <FieldSet>
-                      <FieldLegend>{zh ? "飞书卡片操作" : "Feishu card actions"}</FieldLegend>
-                      <FieldDescription>{zh
-                        ? "群成员可从卡片限时静默指定来源。同一 App ID 的渠道共用回调配置。"
-                        : "Group members can silence a card's source temporarily. Channels with the same App ID share callback settings."}</FieldDescription>
-                      <Field orientation="horizontal" data-disabled={busy}>
-                        <Checkbox id="alert-card-actions" disabled={busy} checked={Boolean(channel.cardActionsEnabled)}
-                          onCheckedChange={(checked) => setChannel({ ...channel, cardActionsEnabled: checked })} />
-                        <FieldLabel htmlFor="alert-card-actions">{zh ? "启用来源静默按钮" : "Enable source silence buttons"}</FieldLabel>
-                      </Field>
-                      {channel.cardActionsEnabled && <FieldGroup>
-                        <Field><FieldLabel htmlFor="alert-callback-url">{zh ? "回调地址" : "Callback URL"}</FieldLabel>
-                          <Input id="alert-callback-url" readOnly value={`${window.location.origin}/v1/alerting/feishu/callback/${encodeURIComponent(channel.appId)}`} />
-                          <FieldDescription>{zh
-                            ? "保存后，在飞书开发者后台「事件与回调 → 回调配置」选择发送至开发者服务器，填写此地址并订阅 card.action.trigger。"
-                            : "After saving, choose delivery to your server under Events & Callbacks → Callback configuration, enter this URL and subscribe to card.action.trigger."}</FieldDescription>
+                    {channel.type === "feishu" && (
+                      <FieldSet>
+                        <FieldLegend>{zh ? "飞书卡片操作" : "Feishu card actions"}</FieldLegend>
+                        <FieldDescription>{zh
+                          ? "群成员可从卡片限时静默指定来源。同一 App ID 的渠道共用回调配置。"
+                          : "Group members can silence a card's source temporarily. Channels with the same App ID share callback settings."}</FieldDescription>
+                        <Field orientation="horizontal" data-disabled={busy}>
+                          <Checkbox id="alert-card-actions" disabled={busy} checked={Boolean(channel.cardActionsEnabled)}
+                            onCheckedChange={(checked) => setChannel({ ...channel, cardActionsEnabled: checked })} />
+                          <FieldLabel htmlFor="alert-card-actions">{zh ? "启用来源静默按钮" : "Enable source silence buttons"}</FieldLabel>
                         </Field>
-                        <FieldGroup className="grid sm:grid-cols-2">
-                          <Field><FieldLabel htmlFor="alert-callback-token">Verification Token</FieldLabel>
-                            <Input id="alert-callback-token" type="password" autoComplete="new-password" disabled={busy} value={callbackToken}
-                              placeholder={zh ? "填写飞书回调凭据，留空保留已有值" : "Feishu callback credential; blank keeps saved value"}
-                              onChange={(e) => setCallbackToken(e.target.value)} />
+                        {channel.cardActionsEnabled && <FieldGroup>
+                          <Field><FieldLabel htmlFor="alert-callback-url">{zh ? "回调地址" : "Callback URL"}</FieldLabel>
+                            <Input id="alert-callback-url" readOnly value={`${window.location.origin}/v1/alerting/feishu/callback/${encodeURIComponent(channel.appId)}`} />
+                            <FieldDescription>{zh
+                              ? "保存后，在飞书开发者后台「事件与回调 → 回调配置」选择发送至开发者服务器，填写此地址并订阅 card.action.trigger。"
+                              : "After saving, choose delivery to your server under Events & Callbacks → Callback configuration, enter this URL and subscribe to card.action.trigger."}</FieldDescription>
                           </Field>
-                          <Field><FieldLabel htmlFor="alert-callback-key">Encrypt Key</FieldLabel>
-                            <Input id="alert-callback-key" type="password" autoComplete="new-password" disabled={busy} value={callbackKey}
-                              placeholder={zh ? "填写飞书回调凭据，留空保留已有值" : "Feishu callback credential; blank keeps saved value"}
-                              onChange={(e) => setCallbackKey(e.target.value)} />
-                          </Field>
-                        </FieldGroup>
-                      </FieldGroup>}
-                    </FieldSet>
+                          <FieldGroup className="grid sm:grid-cols-2">
+                            <Field><FieldLabel htmlFor="alert-callback-token">Verification Token</FieldLabel>
+                              <Input id="alert-callback-token" type="password" autoComplete="new-password" disabled={busy} value={callbackToken}
+                                placeholder={zh ? "填写飞书回调凭据，留空保留已有值" : "Feishu callback credential; blank keeps saved value"}
+                                onChange={(e) => setCallbackToken(e.target.value)} />
+                            </Field>
+                            <Field><FieldLabel htmlFor="alert-callback-key">Encrypt Key</FieldLabel>
+                              <Input id="alert-callback-key" type="password" autoComplete="new-password" disabled={busy} value={callbackKey}
+                                placeholder={zh ? "填写飞书回调凭据，留空保留已有值" : "Feishu callback credential; blank keeps saved value"}
+                                onChange={(e) => setCallbackKey(e.target.value)} />
+                            </Field>
+                          </FieldGroup>
+                        </FieldGroup>}
+                      </FieldSet>
+                    )}
                   </FieldGroup>
                 </CardContent>
                 <CardFooter className="flex flex-wrap gap-2">
@@ -2228,7 +2443,22 @@ export function AlertingPanel({
                             </div>
                           </TableCell>
                           <TableCell className="max-w-sm whitespace-normal wrap-anywhere">
-                            <div className={cn(item.lastError ? "text-destructive-foreground" : "text-muted-foreground")}>{item.lastError || (item.status === "sent" ? (zh ? "飞书已接收" : "Accepted by Feishu") : EMPTY_VALUE)}</div>
+                            {(() => {
+                              const deliveryChannel = channels.find((c) => c.id === item.channelId);
+                              const acceptedLabel =
+                                deliveryChannel?.type === "webhook"
+                                  ? zh
+                                    ? "Webhook 已接收"
+                                    : "Accepted by webhook"
+                                  : zh
+                                    ? "飞书已接收"
+                                    : "Accepted by Feishu";
+                              return (
+                                <div className={cn(item.lastError ? "text-destructive-foreground" : "text-muted-foreground")}>
+                                  {item.lastError || (item.status === "sent" ? acceptedLabel : EMPTY_VALUE)}
+                                </div>
+                              );
+                            })()}
                             {item.status !== "sent" && !!item.nextAttemptAt && (
                               <div className="text-muted-foreground">
                                 {zh ? "下次尝试" : "Next attempt"} ·{" "}

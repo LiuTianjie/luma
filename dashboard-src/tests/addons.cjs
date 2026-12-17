@@ -15,7 +15,11 @@ let addonsState = {
   error: "",
   notice: "",
   builderStatus: null,
+  editing: null,
+  preset: "",
+  formConfig: {},
   bundleUpdates: {},
+  registerOpen: false,
 };
 let addonsStateSlot = 0;
 
@@ -38,7 +42,11 @@ function load(filename) {
           if (slot === 3) return [addonsState.notice, () => {}];
           if (slot === 4) return ["", () => {}];
           if (slot === 5) return [addonsState.builderStatus, () => {}];
+          if (slot === 7 && addonsState.editing !== undefined) return [addonsState.editing, () => {}];
+          if (slot === 8 && addonsState.preset !== undefined) return [addonsState.preset, () => {}];
+          if (slot === 9 && addonsState.formConfig !== undefined) return [addonsState.formConfig, () => {}];
           if (slot === 23) return [addonsState.bundleUpdates, () => {}];
+          if (slot === 27 && addonsState.registerOpen !== undefined) return [addonsState.registerOpen, () => {}];
           return [typeof initial === "function" ? initial() : initial, () => {}];
         },
       };
@@ -53,6 +61,28 @@ function load(filename) {
       };
     }
     if (name.endsWith(".css")) return {};
+    if (name === "@/components/ui/dialog") {
+      return {
+        Dialog: ({ open, children }) => (open ? React.createElement("div", { "data-slot": "dialog-open" }, children) : null),
+        DialogContent: ({ children, ...props }) => React.createElement("div", { "data-slot": "dialog-content", ...props }, children),
+        DialogHeader: ({ children, ...props }) => React.createElement("div", { "data-slot": "dialog-header", ...props }, children),
+        DialogFooter: ({ children, ...props }) => React.createElement("div", { "data-slot": "dialog-footer", ...props }, children),
+        DialogTitle: ({ children, ...props }) => React.createElement("h2", { "data-slot": "dialog-title", ...props }, children),
+        DialogDescription: ({ children, ...props }) => React.createElement("p", { "data-slot": "dialog-description", ...props }, children),
+      };
+    }
+    if (name === "@/components/ui/alert-dialog") {
+      return {
+        AlertDialog: ({ open, children }) => (open ? React.createElement("div", { "data-slot": "alert-dialog-open" }, children) : null),
+        AlertDialogContent: ({ children, ...props }) => React.createElement("div", { "data-slot": "alert-dialog-content", ...props }, children),
+        AlertDialogHeader: ({ children, ...props }) => React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children),
+        AlertDialogFooter: ({ children, ...props }) => React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children),
+        AlertDialogTitle: ({ children, ...props }) => React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children),
+        AlertDialogDescription: ({ children, ...props }) => React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children),
+        AlertDialogAction: ({ children, ...props }) => React.createElement("button", { type: "button", ...props }, children),
+        AlertDialogCancel: ({ children, ...props }) => React.createElement("button", { type: "button", ...props }, children),
+      };
+    }
     if (name.startsWith("@/")) {
       const base = path.resolve(__dirname, "../src", name.slice(2));
       const resolved = [base, `${base}.ts`, `${base}.tsx`].find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
@@ -78,11 +108,16 @@ function load(filename) {
 const { PrincipalProvider } = load("lib/rbacContext.tsx");
 const {
   AddonsPage,
+  addonSupportsCredentialReuse,
   fieldTier,
   fmtMemory,
+  hasBuilderRunsCapability,
   loc,
   pickBestNode,
+  resolveCapabilityLabel,
   resolveEffectiveRequirements,
+  resolveNodeStrategy,
+  resolveRegionStrategy,
   sortNodesForAddon,
 } = load("pages/AddonsPage.tsx");
 
@@ -253,40 +288,127 @@ test("AddonsPage pure helpers format memory, classify tiers, and resolve preset 
   assert.equal(haReqs.minMemoryMb, 4096);
   assert.equal(haReqs.recommendedMemoryMb, 8192);
   assert.equal(haReqs.minCpu, 4);
+
+  // Declarative strategy helpers
+  assert.equal(resolveNodeStrategy({ placement: { nodeStrategy: "manager" } }), "manager");
+  assert.equal(
+    resolveNodeStrategy({
+      presetId: "edge",
+      placement: { nodeStrategy: "max-memory", byPreset: { edge: { nodeStrategy: "public-ingress" } } },
+    }),
+    "public-ingress",
+  );
+  assert.equal(resolveNodeStrategy({ exposure: "node-edge" }), "public-ingress");
+  assert.equal(resolveNodeStrategy({ pinPolicy: "manager" }), "manager");
+  assert.equal(resolveNodeStrategy({}), "max-memory");
+
+  assert.equal(
+    resolveRegionStrategy({
+      presetId: "edge",
+      placement: { regionStrategy: "any", byPreset: { edge: { regionStrategy: "public-ingress" } } },
+    }),
+    "public-ingress",
+  );
+  assert.equal(resolveRegionStrategy({ exposure: "node-edge" }), "public-ingress");
+  assert.equal(resolveRegionStrategy({ placement: { regionStrategy: "manager" } }), "manager");
+
+  // Declarative capability labels (capabilityMeta first, CAPABILITY_LABELS fallback, raw id last)
+  assert.equal(
+    resolveCapabilityLabel({ capabilityMeta: { "acme.pipelines": { en: "Acme Pipelines", zh: "Acme 流水线" } } }, "acme.pipelines", "en"),
+    "Acme Pipelines",
+  );
+  assert.equal(
+    resolveCapabilityLabel({ capabilityMeta: { "acme.pipelines": { en: "Acme Pipelines", zh: "Acme 流水线" } } }, "acme.pipelines", "zh"),
+    "Acme 流水线",
+  );
+  assert.equal(resolveCapabilityLabel({}, "builder.git_import", "en"), "Git import");
+  assert.equal(resolveCapabilityLabel({}, "builder.git_import", "zh"), "从 Git 构建");
+  assert.equal(resolveCapabilityLabel({}, "thirdparty.custom_cap", "en"), "thirdparty.custom_cap");
+
+  // Declarative credential reuse & safe schema fallback for older Control
+  assert.equal(addonSupportsCredentialReuse({ integrations: { credentialReuse: ["registry"] }, configSchema: [] }, "registry"), true);
+  assert.equal(addonSupportsCredentialReuse({ integrations: { credentialReuse: ["registry"] }, configSchema: [] }, "git-provider"), false);
+  assert.equal(addonSupportsCredentialReuse({ integrations: { credentialReuse: [] }, configSchema: [{ key: "registryHost", type: "string" }] }, "registry"), false);
+  assert.equal(addonSupportsCredentialReuse({ configSchema: [{ key: "registryHost", type: "string" }] }, "registry"), true);
+  assert.equal(addonSupportsCredentialReuse({ configSchema: [{ key: "githubToken", type: "secret", env: "GITHUB_TOKEN" }] }, "git-provider"), true);
+
+  // Runner onboarding capability gate
+  assert.equal(hasBuilderRunsCapability({ uiCapabilities: ["builder.runs"] }), true);
+  assert.equal(hasBuilderRunsCapability({ uiCapabilities: ["acme.pipelines"] }), false);
 });
 
-test("sortNodesForAddon and pickBestNode prioritize readiness, public ingress for eye, manager for builder, and free RAM", () => {
+test("sortNodesForAddon and pickBestNode use declarative placement.nodeStrategy and deprioritize disk pressure (>= 85%)", () => {
   const nodes = [
-    { name: "offline-big", displayName: "offline-big", region: "cn", isManager: false, agentStatus: "offline", ready: false, memoryTotalMb: 32768, memoryAvailableMb: 30000, cpuCount: 8, publicIngressReady: true },
-    { name: "worker-small", displayName: "worker-small", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 4096, memoryAvailableMb: 2048, cpuCount: 2, publicIngressReady: true },
-    { name: "mgr-1", displayName: "mgr-1", region: "cn", isManager: true, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 4096, cpuCount: 4, publicIngressReady: false },
-    { name: "worker-big", displayName: "worker-big", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 16384, memoryAvailableMb: 12000, cpuCount: 4, publicIngressReady: false },
-    { name: "global-only", displayName: "global-only", region: "global", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 16384, memoryAvailableMb: 14000, cpuCount: 4, publicIngressReady: true },
+    { name: "offline-big", displayName: "offline-big", region: "cn", isManager: false, agentStatus: "offline", ready: false, memoryTotalMb: 32768, memoryAvailableMb: 30000, cpuCount: 8, publicIngressReady: true, diskUsedPercent: 20 },
+    { name: "worker-small", displayName: "worker-small", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 4096, memoryAvailableMb: 2048, cpuCount: 2, publicIngressReady: true, diskUsedPercent: 35 },
+    { name: "mgr-1", displayName: "mgr-1", region: "cn", isManager: true, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 4096, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 45 },
+    { name: "worker-big", displayName: "worker-big", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 16384, memoryAvailableMb: 12000, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 50 },
+    { name: "global-only", displayName: "global-only", region: "global", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 16384, memoryAvailableMb: 14000, cpuCount: 4, publicIngressReady: true, diskUsedPercent: 30 },
   ];
 
-  // Builder prefers manager node over larger worker
-  const forBuilder = sortNodesForAddon(nodes.filter((n) => n.region === "cn"), {
-    addonId: "builder",
+  // Declarative manager strategy prefers manager node over larger worker (independent of addonId)
+  const forManager = sortNodesForAddon(nodes.filter((n) => n.region === "cn"), {
+    addonId: "custom-control-helper",
     presetId: "default",
     exposure: "cn-edge",
     managerNode: "mgr-1",
+    placement: { nodeStrategy: "manager" },
   });
-  assert.equal(forBuilder[0].name, "mgr-1");
-  assert.equal(forBuilder.at(-1).name, "offline-big");
+  assert.equal(forManager[0].name, "mgr-1");
+  assert.equal(forManager.at(-1).name, "offline-big");
 
-  // Eye with node-edge prefers publicIngressReady node
-  const forEye = sortNodesForAddon(nodes.filter((n) => n.region === "cn"), {
-    addonId: "eye",
-    presetId: "node-edge",
+  // Declarative byPreset public-ingress strategy prefers publicIngressReady node
+  const forPresetIngress = sortNodesForAddon(nodes.filter((n) => n.region === "cn"), {
+    addonId: "custom-edge-analytics",
+    presetId: "edge-mode",
+    exposure: "cn-edge",
+    managerNode: "mgr-1",
+    placement: {
+      nodeStrategy: "max-memory",
+      byPreset: { "edge-mode": { nodeStrategy: "public-ingress" } },
+    },
+  });
+  assert.equal(forPresetIngress[0].name, "worker-small");
+
+  // Older Control fallback: exposure === "node-edge" prefers publicIngressReady even without placement
+  const forNodeEdgeFallback = sortNodesForAddon(nodes.filter((n) => n.region === "cn"), {
+    addonId: "any-plugin",
+    presetId: "default",
     exposure: "node-edge",
     managerNode: "mgr-1",
   });
-  assert.equal(forEye[0].name, "worker-small");
+  assert.equal(forNodeEdgeFallback[0].name, "worker-small");
 
-  // Generic stateful addon picks highest free memory ready node in target region
-  assert.equal(pickBestNode(nodes, { region: "cn", addonId: "observe", presetId: "single-node", exposure: "cn-edge", managerNode: "mgr-1" }), "worker-big");
-  assert.equal(pickBestNode(nodes, { region: "global", addonId: "observe", presetId: "single-node", exposure: "external-edge", managerNode: "mgr-1" }), "global-only");
-  assert.equal(pickBestNode(nodes, { region: "home", addonId: "observe", presetId: "single-node", exposure: "none", managerNode: "mgr-1" }), "");
+  // Declarative max-memory picks highest free memory ready node in target region
+  assert.equal(
+    pickBestNode(nodes, { region: "cn", addonId: "custom-db", presetId: "single-node", exposure: "cn-edge", managerNode: "mgr-1", placement: { nodeStrategy: "max-memory" } }),
+    "worker-big",
+  );
+  assert.equal(pickBestNode(nodes, { region: "global", addonId: "custom-db", presetId: "single-node", exposure: "external-edge", managerNode: "mgr-1" }), "global-only");
+  assert.equal(pickBestNode(nodes, { region: "home", addonId: "custom-db", presetId: "single-node", exposure: "none", managerNode: "mgr-1" }), "");
+
+  // Disk-pressure deprioritization (diskUsedPercent >= 85)
+  const diskNodes = [
+    { name: "full-disk-huge", displayName: "full-disk-huge", region: "cn", isManager: true, agentStatus: "ready", ready: true, memoryTotalMb: 32768, memoryAvailableMb: 28000, cpuCount: 8, publicIngressReady: true, diskUsedPercent: 85 },
+    { name: "healthy-edge", displayName: "healthy-edge", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 4096, memoryAvailableMb: 2048, cpuCount: 2, publicIngressReady: true, diskUsedPercent: 84.9 },
+    { name: "healthy-worker", displayName: "healthy-worker", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 6000, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 40 },
+    { name: "offline-clean", displayName: "offline-clean", region: "cn", isManager: false, agentStatus: "offline", ready: false, memoryTotalMb: 65536, memoryAvailableMb: 60000, cpuCount: 16, publicIngressReady: true, diskUsedPercent: 10 },
+  ];
+  // max-memory deprioritizes 85%+ disk node behind healthy nodes, while staying ahead of offline nodes
+  const maxMemSorted = sortNodesForAddon(diskNodes, { placement: { nodeStrategy: "max-memory" } });
+  assert.deepEqual(
+    maxMemSorted.map((n) => n.name),
+    ["healthy-worker", "healthy-edge", "full-disk-huge", "offline-clean"],
+  );
+  // public-ingress prefers healthy public-ingress node over disk-pressured public-ingress node
+  const pubSorted = sortNodesForAddon(diskNodes, { placement: { nodeStrategy: "public-ingress" } });
+  assert.deepEqual(
+    pubSorted.map((n) => n.name),
+    ["healthy-edge", "full-disk-huge", "healthy-worker", "offline-clean"],
+  );
+  // manager strategy deprioritizes disk-pressured manager behind healthy worker
+  const mgrSorted = sortNodesForAddon(diskNodes, { managerNode: "full-disk-huge", placement: { nodeStrategy: "manager" } });
+  assert.equal(mgrSorted[0].name, "healthy-worker");
 });
 
 function renderAddons(principal, lang = "en") {
@@ -373,4 +495,162 @@ test("AddonsPage hides addon management mutations for roles without cluster:addo
   assert.ok(!viewerHtml.includes("luma addon install observe"));
   // Read-only rollback cache info remains visible
   assert.match(viewerHtml, /Rollback cache/);
+  assert.ok(!viewerHtml.includes("Register Plugin"));
+});
+
+test("AddonsPage renders custom third-party plugins, capabilityMeta, source badges, unregister action, and declarative integrations", () => {
+  const customUninstalled = {
+    id: "acme-ci",
+    name: "Acme CI",
+    kind: "compose",
+    source: "custom",
+    required: false,
+    category: "delivery",
+    description: { zh: "第三方自定义流水线插件。", en: "Third-party custom pipeline plugin." },
+    stack: "acme-ci",
+    sourceDir: "acme-ci",
+    installed: false,
+    configured: false,
+    autoDiscovered: false,
+    status: "not_installed",
+    preset: "default",
+    url: "",
+    consoleUrl: "",
+    auth: { mode: "control-sso" },
+    ssoReady: false,
+    ui: { icon: "package", openMode: "external" },
+    uiCapabilities: ["acme.pipelines"],
+    capabilityMeta: {
+      "acme.pipelines": { en: "Acme Pipelines", zh: "Acme 流水线" },
+    },
+    placement: { nodeStrategy: "max-memory" },
+    integrations: { credentialReuse: ["registry", "git-provider"] },
+    requirements: { minMemoryMb: 512, recommendedMemoryMb: 1024, pinPolicy: "recommended" },
+    presets: [{ id: "default" }],
+    configSchema: [
+      { key: "domain", type: "domain", group: "placement", tier: "basic", required: true },
+      { key: "registryHost", type: "string", group: "integrations", tier: "recommended" },
+    ],
+    autoSecrets: [],
+    config: {},
+    secretsStatus: {},
+    canApplyInPlace: true,
+  };
+  const localPlugin = {
+    ...customUninstalled,
+    id: "local-dev-tool",
+    name: "Local Dev Tool",
+    source: "local",
+    stack: "local-dev-tool",
+    uiCapabilities: [],
+    capabilityMeta: {},
+    integrations: { credentialReuse: [] },
+  };
+  const customInstalledRunner = {
+    ...customUninstalled,
+    id: "acme-runner-hub",
+    name: "Acme Runner Hub",
+    source: "custom",
+    stack: "acme-runner-hub",
+    installed: true,
+    configured: true,
+    status: "running",
+    url: "https://runners.example.com",
+    consoleUrl: "https://runners.example.com",
+    uiCapabilities: ["builder.runs"],
+    capabilityMeta: {
+      "builder.runs": { en: "Custom Runner Queue", zh: "自定义构建队列" },
+    },
+  };
+
+  const payload = {
+    ...SAMPLE_ADDONS_PAYLOAD,
+    availableCredentials: {
+      registries: [{ host: "registry.example.com", username: "ci-bot", configured: true }],
+      gitProviders: [{ id: "gh-1", type: "github", account: "acme-org", baseUrl: "https://github.com", username: "acme", configured: true }],
+    },
+    addons: [customUninstalled, localPlugin, customInstalledRunner],
+  };
+
+  addonsState = {
+    data: payload,
+    loading: false,
+    error: "",
+    notice: "",
+    builderStatus: { runners: [] },
+    editing: null,
+    preset: "",
+    formConfig: {},
+    bundleUpdates: {},
+    registerOpen: false,
+  };
+
+  const ownerEn = renderAddons(OWNER, "en");
+  assert.match(ownerEn, /Register Plugin/);
+  assert.match(ownerEn, /Acme CI/);
+  assert.match(ownerEn, /Custom/);
+  assert.match(ownerEn, /Local/);
+  assert.match(ownerEn, /Acme Pipelines/);
+  assert.match(ownerEn, /Custom Runner Queue/);
+  // Unregister button shown ONLY for uninstalled custom plugin
+  assert.ok(ownerEn.includes('aria-label="Unregister Acme CI"'));
+  assert.match(ownerEn, />Unregister</);
+  assert.ok(!ownerEn.includes('aria-label="Unregister Local Dev Tool"'));
+  assert.ok(!ownerEn.includes('aria-label="Unregister Acme Runner Hub"'));
+  // Runner onboarding card triggered declaratively via uiCapabilities: ["builder.runs"] on a custom addon
+  assert.match(ownerEn, /0 \(action needed\)/);
+
+  const ownerZh = renderAddons(OWNER, "zh");
+  assert.match(ownerZh, /注册自定义插件/);
+  assert.match(ownerZh, /自定义/);
+  assert.match(ownerZh, /本地/);
+  assert.match(ownerZh, /Acme 流水线/);
+  assert.match(ownerZh, /移除插件定义/);
+
+  const viewerEn = renderAddons(VIEWER, "en");
+  assert.match(viewerEn, /Custom/);
+  assert.match(viewerEn, /Local/);
+  assert.match(viewerEn, /Acme Pipelines/);
+  assert.ok(!viewerEn.includes("Register Plugin"));
+  assert.ok(!viewerEn.includes('aria-label="Unregister Acme CI"'));
+
+  // Declarative credential reuse panels inside configuration modal (enabled by integrations.credentialReuse, not addon.id)
+  addonsState = {
+    ...addonsState,
+    editing: customUninstalled,
+    preset: "default",
+    formConfig: { domain: "ci.example.com" },
+  };
+  const modalHtml = renderAddons(OWNER, "en");
+  assert.match(modalHtml, /Reuse saved Control registry credential/);
+  assert.match(modalHtml, /Reuse saved Control Git credentials/);
+  assert.match(modalHtml, /github:acme-org/);
+
+  // And NOT rendered when integrations.credentialReuse is empty
+  addonsState = {
+    ...addonsState,
+    editing: localPlugin,
+    preset: "default",
+    formConfig: { domain: "local.example.com" },
+  };
+  const noReuseModalHtml = renderAddons(OWNER, "en");
+  assert.ok(!noReuseModalHtml.includes("Reuse saved Control registry credential"));
+  assert.ok(!noReuseModalHtml.includes("Reuse saved Control Git credentials"));
+
+  // Register Plugin modal renders luma.addon/v1 YAML textarea
+  addonsState = {
+    ...addonsState,
+    editing: null,
+    registerOpen: true,
+  };
+  const registerModalHtml = renderAddons(OWNER, "en");
+  assert.match(registerModalHtml, /Register Custom Plugin/);
+  assert.match(registerModalHtml, /luma\.addon\/v1/);
+  assert.match(registerModalHtml, /custom-addon-manifest/);
+});
+
+test("AddonsPage.tsx contains zero hardcoded addon.id checks for eye, builder, or observe", () => {
+  const source = fs.readFileSync(path.resolve(__dirname, "../src/pages/AddonsPage.tsx"), "utf8");
+  const forbidden = /\b(?:addon|editing|item|opts|justDeployedAddonId)(?:\.id|\.addonId)?\s*===?\s*["'](?:eye|builder|observe)["']/;
+  assert.equal(forbidden.test(source), false, "Found hardcoded addon ID branch in AddonsPage.tsx");
 });
