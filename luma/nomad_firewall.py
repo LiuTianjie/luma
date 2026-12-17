@@ -200,7 +200,7 @@ def install_guard(remote: Any, policy: Mapping[str, Any]) -> str:
         # nft return/accept does not override a later UFW DROP. Permit the mesh
         # interface at that second layer; the earlier nft hook remains the
         # exact-source authority and is required before every Nomad start.
-        allowances = [("tailscale0", port, protocol) for port, protocol in ((4646, "tcp"), (4647, "tcp"), (4648, "tcp"), (4648, "udp"), (7890, "tcp"), (7890, "udp"))]
+        allowances = [("tailscale0", port, protocol) for port, protocol in ((4646, "tcp"), (4647, "tcp"), (4648, "tcp"), (4648, "udp"), (7890, "tcp"), (7890, "udp"), (17443, "tcp"))]
         allowances += [(interface, 7890, protocol) for interface in ("docker0", "br+", "nomad") for protocol in ("tcp", "udp")]
         ufw = []
         for interface, port, protocol in allowances:

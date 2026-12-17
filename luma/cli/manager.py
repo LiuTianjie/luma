@@ -1010,11 +1010,82 @@ def _manager_cloudflare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_manager_backup(args: argparse.Namespace) -> int:
+    from ..control import maintenance
+
+    output_path = getattr(args, "output", None)
+    if not output_path:
+        raise LumaError("backup output path is required")
+    result = maintenance.backup(Path(output_path))
+    if _output_format(args) != "text":
+        _print_success(args, result)
+        return 0
+    print(f"Control backup written: {result['path']}")
+    print(f"Files: {result['files']}  Bytes: {result['bytes']}  SHA-256: {result['sha256']}")
+    return 0
+
+
+def cmd_manager_restore(args: argparse.Namespace) -> int:
+    from ..control import maintenance
+
+    archive_path = getattr(args, "archive", None)
+    destination = getattr(args, "destination", None)
+    if not archive_path or not destination:
+        raise LumaError("restore requires archive path and --destination")
+    result = maintenance.restore(Path(archive_path), Path(destination))
+    if _output_format(args) != "text":
+        _print_success(args, result)
+        return 0
+    print(f"Control state restored: {result['destination']}")
+    print(f"Files: {result['files']}  Schema: v{result['database']['schemaVersion']}")
+    return 0
+
+
+def cmd_manager_db_check(args: argparse.Namespace) -> int:
+    from ..control import database
+
+    db_arg = getattr(args, "database", None)
+    result = database.check_database(Path(db_arg) if db_arg else None)
+    if _output_format(args) != "text":
+        _print_success(args, result)
+        return 0 if result.get("ok") else 1
+    status = "ok" if result.get("ok") else "failed"
+    print(f"Control database check: {status}")
+    print(f"Schema: v{result['schemaVersion']}  Encrypted: {'yes' if result['encrypted'] else 'no'}")
+    print(f"Integrity: {', '.join(result['integrity'])}")
+    return 0 if result.get("ok") else 1
+
+
+def cmd_manager_db_status(args: argparse.Namespace) -> int:
+    from ..control import database
+
+    db_arg = getattr(args, "database", None)
+    result = database.check_database(Path(db_arg) if db_arg else None)
+    if _output_format(args) != "text":
+        _print_success(args, result)
+        return 0 if result.get("ok") else 1
+    status = "ok" if result.get("ok") else "failed"
+    print(f"Control database status: {status}")
+    print(f"Database ID: {result.get('databaseId') or '-'}  Schema: v{result['schemaVersion']}  Encrypted: {'yes' if result['encrypted'] else 'no'}")
+    counts = result.get("counts") or {}
+    if counts:
+        _print_table(["table", "rows"], [[str(k), str(v)] for k, v in sorted(counts.items())])
+    return 0 if result.get("ok") else 1
+
+
 def cmd_manager(args: argparse.Namespace) -> int:
     if args.manager_command == "egress":
         return _manager_egress(args)
     if args.manager_command == "cloudflare":
         return _manager_cloudflare(args)
+    if args.manager_command == "backup":
+        return cmd_manager_backup(args)
+    if args.manager_command == "restore":
+        return cmd_manager_restore(args)
+    if args.manager_command == "db-check":
+        return cmd_manager_db_check(args)
+    if args.manager_command == "db-status":
+        return cmd_manager_db_status(args)
     state = _existing_control_state()
     if not state:
         raise LumaError(

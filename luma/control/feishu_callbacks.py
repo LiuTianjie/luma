@@ -71,14 +71,34 @@ def _source_elements(sources, delivery, token, silences=None):
     return elements
 
 
+def _decode_action_token(conn, delivery_id: int, raw: str) -> str:
+    """Decode action_token from encrypted storage, tolerating pre-upgrade plaintext hex tokens."""
+    if not raw:
+        return ''
+    from ..secret_storage import sealed
+    is_sealed = False
+    try:
+        is_sealed = sealed(json.loads(raw))
+    except (ValueError, TypeError):
+        is_sealed = False
+    if is_sealed:
+        return database.decode_secret(conn, raw, 'alert_outbox', delivery_id, 'action_token')
+    # Rolling-upgrade fallback: rows created before action_token encryption
+    # stored a raw 64-hex-character token directly in alert_outbox.
+    if re.fullmatch(r'[0-9a-f]{64}', raw):
+        return raw
+    return database.decode_secret(conn, raw, 'alert_outbox', delivery_id, 'action_token')
+
+
 def attach_actions(conn, channel_id, delivery, payload):
     """Issue an opaque action capability tied to one persisted delivery and its sources."""
     configured = conn.execute('''SELECT 1 FROM alert_channels c JOIN alert_feishu_callbacks f
-        ON f.app_id=c.app_id WHERE c.id=? AND c.enabled=1''', (channel_id,)).fetchone()
+        ON f.app_id=c.app_id WHERE c.id=? AND c.enabled=1 AND c.type='feishu' AND c.app_id!='' ''', (channel_id,)).fetchone()
     if not configured or not payload.get('sources'):
         return payload
     token = secrets.token_hex(32)
-    conn.execute('UPDATE alert_outbox SET action_token=? WHERE id=?', (token, delivery))
+    encoded_token = database.encode_secret(conn, token, 'alert_outbox', delivery, 'action_token')
+    conn.execute('UPDATE alert_outbox SET action_token=? WHERE id=?', (encoded_token, delivery))
     card = payload['card']
     card['config']['update_multi'] = True
     start = len(card['elements']) - 1
@@ -166,11 +186,12 @@ def handle(app_id, raw, headers, *, now=None):
                 raise ValueError()
             delivery = conn.execute('''SELECT o.*,c.app_id,c.chat_id,c.enabled FROM alert_outbox o
                 JOIN alert_channels c ON c.id=o.channel_id WHERE o.id=?''', (action['deliveryId'],)).fetchone()
+            action_token = _decode_action_token(conn, delivery['id'], delivery['action_token']) if delivery else ''
             if (not delivery or not delivery['enabled'] or delivery['app_id'] != app_id
                     or delivery['chat_id'] != context.get('open_chat_id')
                     or delivery['kind'] not in ('firing', 'reminder') or delivery['status'] not in ('sent', 'sending')
-                    or not delivery['action_token'] or not isinstance(action.get('token'), str)
-                    or not hmac.compare_digest(delivery['action_token'].encode(), action['token'].encode())):
+                    or not action_token or not isinstance(action.get('token'), str)
+                    or not hmac.compare_digest(action_token.encode(), action['token'].encode())):
                 raise ValueError()
             card_payload = json.loads(delivery['text'])
             selected = next(item for item in card_payload['sources'] if item['key'] == action.get('sourceKey'))
@@ -199,7 +220,7 @@ def handle(app_id, raw, headers, *, now=None):
             (rule['id'], incident['target'], now))}
         card = copy.deepcopy(card_payload['card'])
         card['elements'] = (card['elements'][:card_payload['actionStart']]
-                            + _source_elements(card_payload['sources'], delivery['id'], delivery['action_token'], silences)
+                            + _source_elements(card_payload['sources'], delivery['id'], action_token, silences)
                             + card['elements'][-1:])
         return {'toast': {'type': 'success', 'content': '此来源已限时静默，其他来源照常告警。'},
                 'card': {'type': 'raw', 'data': card}}

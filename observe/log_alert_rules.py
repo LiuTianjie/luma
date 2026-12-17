@@ -1,3 +1,5 @@
+# AUTO-GENERATED FROM luma/contracts/log_alert_rules.py — DO NOT EDIT
+# Run `python scripts/sync-contracts.py --write` to regenerate.
 """Bounded, service-scoped log rule contract shared by Control and observe."""
 from __future__ import annotations
 

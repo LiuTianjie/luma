@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from ..task_results import GROUP, completion_query
+from .observe_endpoints import logs_url
 
 SLOTS = threading.BoundedSemaphore(2)
 MAX_BODY = 512 * 1024
@@ -20,7 +21,7 @@ def read(query):
     try:
         params = urllib.parse.urlencode({'query': completion_query(query['app'], query),
                                         'start': query['since'], 'end': query['until'], 'timeout': '2s'})
-        request = urllib.request.Request('http://127.0.0.1:9428/select/logsql/query', data=params.encode())
+        request = urllib.request.Request(logs_url() + '/select/logsql/query', data=params.encode())
         with urllib.request.urlopen(request, timeout=3) as response:
             raw = response.read(MAX_BODY + 1)
         if len(raw) > MAX_BODY:

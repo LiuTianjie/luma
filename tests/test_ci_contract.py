@@ -74,12 +74,11 @@ class SourceGateTests(unittest.TestCase):
         self.assertEqual(addon["jobs"]["build"].get("needs"), "verify-addons")
 
         check_script = (ROOT / "scripts/check-luma.sh").read_text()
-        for pair in (
-            "cmp -s luma/alert_sources.py observe/alert_sources.py",
-            "cmp -s luma/log_alert_rules.py observe/log_alert_rules.py",
-            "cmp -s luma/task_results.py observe/task_results.py",
-        ):
-            self.assertIn(pair, check_script)
+        self.assertIn("python scripts/sync-contracts.py --check", check_script)
+        addon_verify = "\n".join(
+            step.get("run", "") for step in addon["jobs"]["verify-addons"].get("steps", [])
+        )
+        self.assertIn("python scripts/sync-contracts.py --check", addon_verify)
 
     def test_ghcr_image_workflows_have_single_owner_and_cover_all_addon_defaults(self):
         # Retired duplicate log-alerts workflow must not reappear

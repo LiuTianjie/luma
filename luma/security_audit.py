@@ -26,6 +26,15 @@ def credential_id(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()[:24] if token else "anonymous"
 
 
+def current_request_id() -> str:
+    """Return the active request's requestId from audit context, or empty string."""
+    context = _context.get()
+    if not isinstance(context, dict):
+        return ""
+    value = context.get("requestId")
+    return value if isinstance(value, str) else ""
+
+
 def authenticated(
     kind: str,
     identifier: str = "",

@@ -123,9 +123,18 @@ class LogRulesTest(unittest.TestCase):
         self.assertEqual(log_alerts.request('sync', {'rules':['x'*262145]}), {})
 
     def test_observe_build_contract_is_identical(self):
+        import importlib.util
+
         root = Path(__file__).resolve().parents[1]
-        for file in ('log_alert_rules.py', 'task_results.py', 'alert_sources.py'):
-            self.assertEqual((root/'luma'/file).read_bytes(), (root/'observe'/file).read_bytes())
+        spec = importlib.util.spec_from_file_location("sync_contracts", root / "scripts" / "sync-contracts.py")
+        sync_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sync_mod)
+        self.assertEqual(sync_mod.sync_contracts(write=False), [])
+        for file in ('log_alert_rules.py', 'task_results.py', 'alert_sources.py', 'log_query_contract.py'):
+            generated = (root / 'observe' / file).read_text(encoding='utf-8')
+            self.assertIn(f"AUTO-GENERATED FROM luma/contracts/{file}", generated)
+            canonical = (root / 'luma' / 'contracts' / file).read_text(encoding='utf-8')
+            self.assertTrue(generated.endswith(canonical))
 
 
 class LogEngineTest(unittest.TestCase):

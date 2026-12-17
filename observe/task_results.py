@@ -1,3 +1,5 @@
+# AUTO-GENERATED FROM luma/contracts/task_results.py — DO NOT EDIT
+# Run `python scripts/sync-contracts.py --write` to regenerate.
 """Task completion semantics shared by dashboard totals and log alert rules.
 
 Count retained SDK completion records, never sampled spans or two overlapping

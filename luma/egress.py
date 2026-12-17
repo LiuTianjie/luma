@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
+import re
 import secrets
 import urllib.parse
 import urllib.request
@@ -19,6 +21,29 @@ DEFAULT_HEALTH_CHECK_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_HEALTH_CHECK_INTERVAL = 300
 DEFAULT_HEALTH_CHECK_TIMEOUT = 5000
 DEFAULT_URL_TEST_TOLERANCE = 150
+DEFAULT_DNS_SERVERS = ("223.5.5.5", "119.29.29.29", "1.1.1.1")
+
+
+def configured_dns_servers(servers: Iterable[str] | None = None) -> List[str]:
+    """Resolve validated DNS server IPs from explicit input, LUMA_DNS_SERVERS, or defaults."""
+    if servers is not None:
+        raw_items = [str(item).strip() for item in servers if str(item).strip()]
+    else:
+        raw_env = os.environ.get("LUMA_DNS_SERVERS", "").strip()
+        if not raw_env:
+            return list(DEFAULT_DNS_SERVERS)
+        raw_items = [part for part in re.split(r"[\s,]+", raw_env) if part]
+    if not raw_items:
+        raise LumaError("LUMA_DNS_SERVERS must contain at least one valid IP address")
+    validated: List[str] = []
+    for item in raw_items:
+        try:
+            normalized = str(ipaddress.ip_address(item))
+        except ValueError as exc:
+            raise LumaError(f"invalid DNS server IP address: {item!r}") from exc
+        if normalized not in validated:
+            validated.append(normalized)
+    return validated
 
 
 def _egress_secret() -> str:
@@ -55,7 +80,7 @@ def _base_mihomo_config(*, secret: str | None = None) -> Dict[str, Any]:
             "listen": "127.0.0.1:1053",
             "ipv6": False,
             "enhanced-mode": "redir-host",
-            "nameserver": ["223.5.5.5", "119.29.29.29", "1.1.1.1"],
+            "nameserver": configured_dns_servers(),
         },
     }
 

@@ -260,7 +260,10 @@ class NomadBootstrapTests(unittest.TestCase):
             submitted["jobId"] = job_id
             return f"Nomad job deployed: {job_id}"
 
-        config = LumaConfig({}, None)
+        config = LumaConfig(
+            {"defaults": {"images": {"lumaControl": "ghcr.io/liutianjie/luma-control:latest"}}},
+            None,
+        )
 
         with patch(
             "luma.bootstrap._ensure_control_image_pull_egress",
@@ -291,7 +294,8 @@ class NomadBootstrapTests(unittest.TestCase):
         self.assertIn(f'"image": "{digest_image}"', submitted["job"])
 
     def test_control_stack_deploy_can_skip_pull_egress_precheck(self):
-        digest_image = "ghcr.io/liutianjie/luma-control@sha256:abc123"
+        from luma.bootstrap import DEFAULT_CONTROL_IMAGE
+
         remote = Mock()
         remote.run_result.return_value = Mock(code=0, output="Status = running\n")
         remote.sudo_result.return_value = Mock(code=0, output="Status = running\n")
@@ -307,8 +311,8 @@ class NomadBootstrapTests(unittest.TestCase):
 
         with patch("luma.bootstrap._ensure_control_image_pull_egress") as ensure_egress, patch(
             "luma.bootstrap._ensure_control_image",
-            return_value="Control image pulled: ghcr.io/liutianjie/luma-control:latest",
-        ), patch("luma.bootstrap._control_image_repo_digest", return_value=digest_image), patch(
+            return_value=f"Control image pulled: {DEFAULT_CONTROL_IMAGE}",
+        ), patch("luma.bootstrap._control_image_repo_digest") as resolve_digest, patch(
             "luma.bootstrap._nomad_tmpfs_compat_status", return_value="Nomad tmpfs compatibility ok"
         ), patch(
             "luma.bootstrap._deploy_nomad_job", side_effect=capture_job
@@ -324,10 +328,11 @@ class NomadBootstrapTests(unittest.TestCase):
             )
 
         ensure_egress.assert_not_called()
-        self.assertEqual(result[0], "Control image pulled: ghcr.io/liutianjie/luma-control:latest")
-        self.assertEqual(result[2], "Nomad tmpfs compatibility ok")
+        resolve_digest.assert_not_called()
+        self.assertEqual(result[0], f"Control image pulled: {DEFAULT_CONTROL_IMAGE}")
+        self.assertEqual(result[1], "Nomad tmpfs compatibility ok")
         self.assertNotIn("[start] Ensure control image pull egress", "\n".join(progress))
-        self.assertIn(f'"image": "{digest_image}"', submitted["job"])
+        self.assertIn(f'"image": "{DEFAULT_CONTROL_IMAGE}"', submitted["job"])
 
 
     def test_manager_control_refresh_updates_ingress_without_recreating_other_core_stacks(self):
@@ -598,20 +603,37 @@ class NomadBootstrapTests(unittest.TestCase):
         self.assertIn("luma.nomad_admin local-info --address http://100.64.0.14:4646", command)
 
     def test_install_docker_repairs_known_bad_apt_mirror(self):
+        import os
+
         remote = Mock()
         remote.run_result.return_value = Mock(code=0, output="Linux\n")
         remote.sudo_result.return_value = Mock(code=1, output="")
         remote.sudo.return_value = ""
 
-        result = install_docker(remote)
-
+        # Default behavior must NOT rewrite /etc/apt/sources.list* to Aliyun.
+        with patch.dict(os.environ, {"LUMA_APT_MIRROR": ""}, clear=False):
+            result = install_docker(remote)
         self.assertEqual(result, "Docker installed")
-        command = remote.sudo.call_args.args[0]
-        self.assertIn("command -v apt-get", command)
-        self.assertIn("mirrors.ivolces.com/ubuntu", command)
-        self.assertIn("mirrors.aliyun.com/ubuntu", command)
-        self.assertIn("apt-get install -y docker.io docker-compose-v2", command)
-        self.assertNotIn("apt-get install -y docker.io docker-compose-v2 curl ca-certificates ufw python3-yaml || true", command)
+        default_cmd = remote.sudo.call_args.args[0]
+        self.assertIn("command -v apt-get", default_cmd)
+        self.assertNotIn("mirrors.aliyun.com/ubuntu", default_cmd)
+        self.assertNotIn("sed -i", default_cmd)
+        self.assertIn("apt-get install -y docker.io docker-compose-v2", default_cmd)
+        self.assertNotIn("apt-get install -y docker.io docker-compose-v2 curl ca-certificates ufw python3-yaml || true", default_cmd)
+
+        # Explicit apt_mirror="aliyun" opts in to Aliyun mirror repair.
+        remote.sudo.reset_mock()
+        install_docker(remote, apt_mirror="aliyun")
+        optin_cmd = remote.sudo.call_args.args[0]
+        self.assertIn("mirrors.ivolces.com/ubuntu", optin_cmd)
+        self.assertIn("mirrors.aliyun.com/ubuntu", optin_cmd)
+
+        # LUMA_APT_MIRROR=aliyun also opts in.
+        remote.sudo.reset_mock()
+        with patch.dict(os.environ, {"LUMA_APT_MIRROR": "aliyun"}, clear=False):
+            install_docker(remote)
+        env_cmd = remote.sudo.call_args.args[0]
+        self.assertIn("mirrors.aliyun.com/ubuntu", env_cmd)
 
     def test_install_docker_on_macos_requires_docker_cli(self):
         remote = Mock()
@@ -747,6 +769,7 @@ class BootstrapAndEgressHardeningTests(unittest.TestCase):
 
     def test_apply_docker_mirror_and_core_image_defaults_and_precedence(self):
         import os
+        from luma import __version__
         from luma.bootstrap import (
             DEFAULT_CONTROL_IMAGE,
             DEFAULT_EGRESS_IMAGE,
@@ -759,11 +782,12 @@ class BootstrapAndEgressHardeningTests(unittest.TestCase):
         )
 
         self.assertEqual(DEFAULT_TRAEFIK_IMAGE, "traefik:v3.6")
-        self.assertEqual(DEFAULT_EGRESS_IMAGE, "metacubex/mihomo:latest")
+        self.assertEqual(DEFAULT_EGRESS_IMAGE, "metacubex/mihomo:v1.19.35")
+        self.assertEqual(DEFAULT_CONTROL_IMAGE, f"ghcr.io/liutianjie/luma-control:v{__version__}")
 
         # Empty mirror leaves upstream image unchanged.
         self.assertEqual(_apply_docker_mirror("traefik:v3.6", ""), "traefik:v3.6")
-        self.assertEqual(_apply_docker_mirror("metacubex/mihomo:latest", "   "), "metacubex/mihomo:latest")
+        self.assertEqual(_apply_docker_mirror("metacubex/mihomo:v1.19.35", "   "), "metacubex/mihomo:v1.19.35")
 
         # Scheme and trailing slash are stripped; single-segment adds library/.
         self.assertEqual(
@@ -771,8 +795,8 @@ class BootstrapAndEgressHardeningTests(unittest.TestCase):
             "docker.1panel.live/library/traefik:v3.6",
         )
         self.assertEqual(
-            _apply_docker_mirror("metacubex/mihomo:latest", "http://docker.1panel.live///"),
-            "docker.1panel.live/metacubex/mihomo:latest",
+            _apply_docker_mirror("metacubex/mihomo:v1.19.35", "http://docker.1panel.live///"),
+            "docker.1panel.live/metacubex/mihomo:v1.19.35",
         )
 
         # Images with explicit registry hosts are untouched.
@@ -799,20 +823,20 @@ class BootstrapAndEgressHardeningTests(unittest.TestCase):
         empty_cfg = LumaConfig({}, None)
         with patch.dict(os.environ, clean_env, clear=False):
             self.assertEqual(_traefik_image(empty_cfg), "traefik:v3.6")
-            self.assertEqual(_egress_image(empty_cfg), "metacubex/mihomo:latest")
+            self.assertEqual(_egress_image(empty_cfg), "metacubex/mihomo:v1.19.35")
             self.assertEqual(_control_image(empty_cfg), DEFAULT_CONTROL_IMAGE)
 
         # LUMA_DOCKER_MIRROR rewrites Docker Hub defaults, leaves ghcr.io untouched.
         with patch.dict(os.environ, {**clean_env, "LUMA_DOCKER_MIRROR": "https://docker.1panel.live/"}, clear=False):
             self.assertEqual(_traefik_image(empty_cfg), "docker.1panel.live/library/traefik:v3.6")
-            self.assertEqual(_egress_image(empty_cfg), "docker.1panel.live/metacubex/mihomo:latest")
+            self.assertEqual(_egress_image(empty_cfg), "docker.1panel.live/metacubex/mihomo:v1.19.35")
             self.assertEqual(_control_image(empty_cfg), DEFAULT_CONTROL_IMAGE)
 
         # Precedence: config.defaults.images[key] > env_name > defaults.images.dockerMirror > LUMA_DOCKER_MIRROR.
         mirror_cfg = LumaConfig({"defaults": {"images": {"dockerMirror": "mirror.corp.local"}}}, None)
         with patch.dict(os.environ, {**clean_env, "LUMA_DOCKER_MIRROR": "docker.1panel.live"}, clear=False):
             self.assertEqual(_traefik_image(mirror_cfg), "mirror.corp.local/library/traefik:v3.6")
-            self.assertEqual(_egress_image(mirror_cfg), "mirror.corp.local/metacubex/mihomo:latest")
+            self.assertEqual(_egress_image(mirror_cfg), "mirror.corp.local/metacubex/mihomo:v1.19.35")
 
         with patch.dict(
             os.environ,
@@ -831,6 +855,86 @@ class BootstrapAndEgressHardeningTests(unittest.TestCase):
             clear=False,
         ):
             self.assertEqual(_traefik_image(explicit_cfg), "corp.io/traefik:pinned")
+
+    def test_configure_dns_supports_luma_dns_servers_env_override(self):
+        import os
+        from luma.bootstrap import configure_dns
+
+        remote = Mock()
+        remote.run_result.return_value = Mock(code=0, output="Linux\n")
+        remote.sudo.return_value = ""
+        with patch.dict(os.environ, {"LUMA_DNS_SERVERS": "1.1.1.1, 8.8.8.8"}, clear=False):
+            result = configure_dns(remote)
+        self.assertEqual(result, "DNS resolvers configured")
+        cmd = remote.sudo.call_args.args[0]
+        self.assertIn("DNS=1.1.1.1 8.8.8.8", cmd)
+        self.assertIn('resolvectl dns "$iface" 1.1.1.1 8.8.8.8', cmd)
+
+        with patch.dict(os.environ, {"LUMA_DNS_SERVERS": "not-an-ip"}, clear=False):
+            with self.assertRaises(LumaError):
+                configure_dns(remote)
+
+    def test_configure_firewall_allows_direct_terminal_on_tailscale_only(self):
+        from luma.bootstrap import configure_firewall
+
+        remote = Mock()
+        remote.run_result.return_value = Mock(code=0, output="Linux\n")
+        remote.sudo.return_value = ""
+        with patch("luma.bootstrap.configure_public_port_guards", return_value="guard ok"):
+            result = configure_firewall(remote, nomad_peers=["100.64.0.1"])
+        self.assertIn("Firewall configured", result)
+        cmd = remote.sudo.call_args.args[0]
+        self.assertIn("ufw allow in on tailscale0 to any port 17443 proto tcp", cmd)
+        self.assertNotIn("ufw allow 17443/tcp", cmd)
+
+    def test_install_nomad_node_verifies_cni_sha256_before_extracting(self):
+        from luma.bootstrap import install_nomad_node
+        from luma.nomad_node import CNI_PLUGINS_SHA256, cni_plugins_sha256
+        from luma.nomad_security import NOMAD_VERSION
+
+        self.assertEqual(cni_plugins_sha256("amd64"), CNI_PLUGINS_SHA256["linux_amd64"])
+        self.assertEqual(cni_plugins_sha256("arm64"), CNI_PLUGINS_SHA256["linux_arm64"])
+        with self.assertRaises(LumaError):
+            cni_plugins_sha256("mips64")
+
+        node = LumaConfig({"nodes": {"worker": {"host": "localhost", "region": "cn"}}}, None).get_node("worker")
+        remote = Mock()
+        remote.sudo.side_effect = lambda command: "luma_nomad_binary_present\n" if "nomad version" in command else ""
+        remote.sudo_result.return_value = Mock(code=1, output="")
+        uname = Mock(machine="x86_64")
+        with patch("luma.bootstrap.LocalExecutor", return_value=remote), patch(
+            "luma.bootstrap.setup_tailscale", return_value=["Tailscale already logged in"]
+        ), patch("luma.nomad_firewall.install_guard", return_value="guard applied"
+        ), patch("luma.bootstrap._tailscale_ip", return_value="100.80.0.20"), patch(
+            "luma.nomad_node.detect_os", return_value="linux"
+        ), patch("luma.nomad_node.detect_cpu_total_compute", return_value=None), patch(
+            "luma.bootstrap.os.uname", return_value=uname
+        ), patch(
+            "luma.bootstrap.verify_local_nomad_node", return_value="Nomad agent ready"
+        ):
+            install_nomad_node(
+                node,
+                role="client",
+                region="cn",
+                node_name="worker",
+                server_addrs=["100.64.0.125:4647"],
+                install_docker_first=False,
+                security={
+                    "schema": 1,
+                    "aclRequired": True,
+                    "nomadVersion": NOMAD_VERSION,
+                    "agentToken": "00000000-0000-4000-8000-000000000001",
+                    "introToken": "introduction",
+                    "tlsBundle": {"ca": "ca", "cert": "cert", "key": "key"},
+                },
+            )
+
+        cni_commands = [call.args[0] for call in remote.sudo.call_args_list if "cni.tgz" in call.args[0]]
+        self.assertEqual(len(cni_commands), 1)
+        cni_cmd = cni_commands[0]
+        self.assertIn(CNI_PLUGINS_SHA256["linux_amd64"], cni_cmd)
+        self.assertIn("sha256sum -c -", cni_cmd)
+        self.assertLess(cni_cmd.index("sha256sum -c -"), cni_cmd.index("tar -C /opt/cni/bin"))
 
 
 
