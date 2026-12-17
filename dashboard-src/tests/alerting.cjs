@@ -16,7 +16,7 @@ function load(relative) {
   mod._compile(ts.transpileModule(fs.readFileSync(filename, "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }, fileName: filename }).outputText, filename);
   return mod.exports;
 }
-const { channelRequest, ruleRequest, newAlertRule, mergeAlertPages, alertStatusLabel, localizeAlertPreset, getAlerting, postAlerting } = load("alertingApi.ts");
+const { channelRequest, webhookChannelRequest, alertChannelTypeLabel, ruleRequest, newAlertRule, mergeAlertPages, alertStatusLabel, localizeAlertPreset, getAlerting, postAlerting } = load("alertingApi.ts");
 
 test("app bot channel edits preserve the write-only App Secret and require three connection fields for creation", () => {
   assert.deepEqual(channelRequest("channel-1", " Ops ", true, "cli_app", "", "oc_chat"), { id: "channel-1", name: "Ops", type: "feishu", enabled: true, appId: "cli_app", chatId: "oc_chat" });
@@ -151,4 +151,252 @@ test("expected signal rules retain explicit scope and enable missing-data alerts
   for (const change of [{ service: "" }, { taskName: "" }, { taskName: "bad\nname" }, { framework: "invalid" }, { windowSeconds: 59 }, { windowSeconds: 3601 }, { windowSeconds: 120.5 }]) {
     assert.throws(() => ruleRequest({ ...completion, taskQuery: { ...completion.taskQuery, ...change } }));
   }
+});
+
+test("webhook channel request validates http(s) URL, allows optional signing secret, and preserves secret on edit", () => {
+  assert.deepEqual(
+    webhookChannelRequest("", " PagerDuty ", true, " https://hooks.example.com/alerts ", ""),
+    { id: undefined, name: "PagerDuty", type: "webhook", enabled: true, webhookUrl: "https://hooks.example.com/alerts" },
+  );
+  assert.deepEqual(
+    webhookChannelRequest("", "", true, "https://hooks.example.com/alerts", " top-secret "),
+    { id: undefined, name: "Webhook 告警", type: "webhook", enabled: true, webhookUrl: "https://hooks.example.com/alerts", webhookSecret: "top-secret" },
+  );
+  // Leaving secret blank on edit omits webhookSecret so Control keeps the saved secret
+  assert.deepEqual(
+    webhookChannelRequest("wh-1", "Ops Webhook", false, "http://10.0.0.5:8080/hook", "   "),
+    { id: "wh-1", name: "Ops Webhook", type: "webhook", enabled: false, webhookUrl: "http://10.0.0.5:8080/hook" },
+  );
+  assert.deepEqual(
+    webhookChannelRequest("wh-1", "Ops Webhook", true, "https://hooks.example.com/v2", "rotated-secret"),
+    { id: "wh-1", name: "Ops Webhook", type: "webhook", enabled: true, webhookUrl: "https://hooks.example.com/v2", webhookSecret: "rotated-secret" },
+  );
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "", ""), /Webhook URL/);
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "not-a-url", ""), /valid http/);
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "ftp://hooks.example.com/a", ""), /http/);
+
+  assert.equal(alertChannelTypeLabel("feishu", false), "Feishu Bot");
+  assert.equal(alertChannelTypeLabel("feishu", true), "飞书应用机器人");
+  assert.equal(alertChannelTypeLabel("webhook", false), "Webhook");
+  assert.equal(alertChannelTypeLabel("webhook", true), "通用 Webhook");
+});
+
+test("AlertingPanel renders webhook and Feishu channels, type selector, and webhook editor form", () => {
+  const projectRequire = Module.createRequire(path.resolve(__dirname, "../../package.json"));
+  const React = projectRequire("react");
+  const { renderToStaticMarkup } = projectRequire("react-dom/server");
+
+  let routerPath = "/observe/channels";
+  let tabQueryData = null;
+  let injectedChannel = null;
+  let panelStateSlot = 0;
+
+  const uiCache = new Map();
+  function loadUi(filename) {
+    filename = path.resolve(__dirname, "../src", filename);
+    if (uiCache.has(filename)) return uiCache.get(filename);
+    const mod = new Module(filename, module);
+    mod.filename = filename;
+    mod.paths = module.paths;
+    mod.require = (name) => {
+      if (name === "react") {
+        return {
+          ...React,
+          useState(initial) {
+            const slot = panelStateSlot++;
+            if (slot === 8 && injectedChannel !== undefined) return [injectedChannel, () => {}];
+            return [typeof initial === "function" ? initial() : initial, () => {}];
+          },
+        };
+      }
+      if (name === "@tanstack/react-query") {
+        return {
+          keepPreviousData: undefined,
+          useQuery: ({ queryKey }) => {
+            if (queryKey[1] === "tab") {
+              return { data: tabQueryData, dataUpdatedAt: 1, isError: false, isPlaceholderData: false, error: null };
+            }
+            return { data: undefined, dataUpdatedAt: 0, isError: false, isPlaceholderData: false, error: null };
+          },
+        };
+      }
+      if (name === "../queryClient") {
+        return {
+          useDashboardQueryClient: () => ({ invalidateQueries: async () => {} }),
+          withTimeoutSignal: () => ({ signal: new AbortController().signal, cleanup() {} }),
+        };
+      }
+      if (name === "../router") {
+        return {
+          useRouter: () => ({ path: routerPath, search: "", navigate() {} }),
+          useSearchParams: () => new URLSearchParams(""),
+          spaLink: (to) => ({ href: `/dashboard${to}`, onClick() {} }),
+        };
+      }
+      if (name === "./observeRefresh") {
+        return {
+          formatClock: () => "12:00",
+          useObserveRefresh: () => ({ markUpdated() {}, setRefreshing() {} }),
+        };
+      }
+      if (name === "./ConfirmDialog") {
+        return { useConfirm: () => ({ confirm: async () => true, element: null }) };
+      }
+      if (name === "./ExternalAlerts") {
+        return { ExternalAlerts: () => null, evidenceSummary: (s) => s };
+      }
+      if (name.endsWith(".css")) return {};
+      if (name.startsWith("@/")) {
+        const base = path.resolve(__dirname, "../src", name.slice(2));
+        const resolved = [base, `${base}.ts`, `${base}.tsx`].find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
+        if (resolved) return loadUi(resolved);
+      }
+      if (name.startsWith(".")) {
+        const base = path.resolve(path.dirname(filename), name);
+        const resolved = [base, `${base}.ts`, `${base}.tsx`].find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
+        if (resolved) return loadUi(resolved);
+      }
+      return projectRequire(name);
+    };
+    mod._compile(
+      ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
+        fileName: filename,
+      }).outputText,
+      filename,
+    );
+    uiCache.set(filename, mod.exports);
+    return mod.exports;
+  }
+
+  const { PrincipalProvider } = loadUi("lib/rbacContext.tsx");
+  const { AlertingPanel } = loadUi("components/AlertingPanel.tsx");
+  const OWNER = { id: "u1", username: "owner", displayName: "Owner", role: "owner", appScopes: ["*"], permissions: ["*"] };
+
+  const channels = [
+    {
+      id: "fs-1",
+      name: "Ops Feishu",
+      type: "feishu",
+      enabled: true,
+      appId: "cli_ops_1",
+      chatId: "oc_chat_1",
+      appSecretConfigured: true,
+    },
+    {
+      id: "wh-signed",
+      name: "Signed Webhook",
+      type: "webhook",
+      enabled: true,
+      webhookUrl: "https://hooks.example.com/signed",
+      webhookSecretConfigured: true,
+    },
+    {
+      id: "wh-unsigned",
+      name: "Unsigned Webhook",
+      type: "webhook",
+      enabled: true,
+      webhookUrl: "https://hooks.example.com/unsigned",
+      webhookSecretConfigured: false,
+    },
+  ];
+
+  tabQueryData = {
+    overview: { counts: { pending: 0, firing: 0, resolved: 0 }, lastEvaluatedAt: Math.floor(Date.now() / 1000), silencedUntil: 0, enabledRules: 1, channels: 3 },
+    channels: { items: channels },
+    deliveries: {
+      items: [
+        { id: 101, channelId: "wh-signed", kind: "test", status: "sent", attempts: 1, createdAt: 1700000000, sentAt: 1700000001 },
+        { id: 102, channelId: "fs-1", kind: "test", status: "sent", attempts: 1, createdAt: 1700000000, sentAt: 1700000001 },
+      ],
+    },
+  };
+
+  function renderPanel(lang) {
+    panelStateSlot = 0;
+    return renderToStaticMarkup(
+      React.createElement(
+        PrincipalProvider,
+        { principal: OWNER },
+        React.createElement(AlertingPanel, { lang, token: "test", tab: "notifications" }),
+      ),
+    );
+  }
+
+  // 1. Channel list view renders Feishu & Webhook badges, URLs, signing status, and delivery labels
+  routerPath = "/observe/channels";
+  injectedChannel = null;
+  const listEn = renderPanel("en");
+  assert.match(listEn, /Feishu Bot/);
+  assert.match(listEn, /Webhook/);
+  assert.match(listEn, /https:\/\/hooks\.example\.com\/signed/);
+  assert.match(listEn, /https:\/\/hooks\.example\.com\/unsigned/);
+  assert.match(listEn, /Configured \(HMAC-SHA256\)/);
+  assert.match(listEn, /Not set \(optional\)/);
+  assert.match(listEn, /Accepted by webhook/);
+  assert.match(listEn, /Accepted by Feishu/);
+  // Unsigned enabled webhook channel must still allow Test Send (not disabled)
+  assert.equal((listEn.match(/disabled=""[^>]*>Send test message/g) || []).length, 0);
+
+  const listZh = renderPanel("zh");
+  assert.match(listZh, /飞书应用机器人/);
+  assert.match(listZh, /通用 Webhook/);
+  assert.match(listZh, /已配置 \(HMAC-SHA256\)/);
+  assert.match(listZh, /未配置（可选）/);
+  assert.match(listZh, /Webhook 已接收/);
+
+  // 2. Create webhook channel form shows type selector, Webhook URL, Signing Secret, X-Luma-Signature-256, and omits Feishu fields
+  routerPath = "/observe/channels/new";
+  injectedChannel = {
+    id: "",
+    name: "Webhook alerts",
+    type: "webhook",
+    enabled: true,
+    webhookUrl: "",
+    webhookSecretConfigured: false,
+  };
+  const createWebhookEn = renderPanel("en");
+  assert.match(createWebhookEn, /Channel type/);
+  assert.match(createWebhookEn, /Feishu Bot/);
+  assert.match(createWebhookEn, /Webhook/);
+  assert.match(createWebhookEn, /alert-channel-webhook-url/);
+  assert.match(createWebhookEn, /alert-channel-webhook-secret/);
+  assert.match(createWebhookEn, /Signing Secret \(optional\)/);
+  assert.match(createWebhookEn, /X-Luma-Signature-256/);
+  assert.ok(!createWebhookEn.includes("alert-channel-app-id"));
+  assert.ok(!createWebhookEn.includes("Feishu card actions"));
+
+  const createWebhookZh = renderPanel("zh");
+  assert.match(createWebhookZh, /渠道类型/);
+  assert.match(createWebhookZh, /飞书应用机器人/);
+  assert.match(createWebhookZh, /通用 Webhook/);
+  assert.match(createWebhookZh, /签名密钥（可选）/);
+  assert.match(createWebhookZh, /X-Luma-Signature-256/);
+
+  // 3. Create Feishu channel form preserves existing App ID / Secret / Chat ID and card actions
+  injectedChannel = {
+    id: "",
+    name: "Feishu alerts",
+    type: "feishu",
+    enabled: true,
+    appId: "",
+    chatId: "",
+    appSecretConfigured: false,
+  };
+  const createFeishuEn = renderPanel("en");
+  assert.match(createFeishuEn, /Channel type/);
+  assert.match(createFeishuEn, /alert-channel-app-id/);
+  assert.match(createFeishuEn, /alert-channel-secret/);
+  assert.match(createFeishuEn, /alert-channel-chat/);
+  assert.match(createFeishuEn, /Feishu card actions/);
+  assert.ok(!createFeishuEn.includes("alert-channel-webhook-url"));
+
+  // 4. Edit existing webhook channel hides type switcher, preserves existing secret hint, and shows Delete channel
+  routerPath = "/observe/channels/wh-signed";
+  injectedChannel = channels[1];
+  const editWebhookEn = renderPanel("en");
+  assert.ok(!editWebhookEn.includes("alert-channel-type"));
+  assert.match(editWebhookEn, /https:\/\/hooks\.example\.com\/signed/);
+  assert.match(editWebhookEn, /Configured; leave blank to keep existing secret/);
+  assert.match(editWebhookEn, /Delete channel/);
 });
