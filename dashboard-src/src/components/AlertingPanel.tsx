@@ -1813,8 +1813,8 @@ export function AlertingPanel({
                 </CardTitle>
                 <CardDescription>
                   {zh
-                    ? "支持飞书应用机器人与通用 HTTP Webhook（可选 HMAC-SHA256 签名）；保存后可手动测试。"
-                    : "Supports Feishu app bots and generic HTTP webhooks (optional HMAC-SHA256 signing). Save, then send a test."}
+                    ? "支持飞书应用机器人与通用 HTTPS Webhook（可选 HMAC-SHA256 签名）；保存后可手动测试。"
+                    : "Supports Feishu app bots and generic HTTPS webhooks (optional HMAC-SHA256 signing). Save, then send a test."}
                 </CardDescription>
                 {canWriteObserve ? (
                   <CardAction>
@@ -2011,8 +2011,8 @@ export function AlertingPanel({
                   <CardDescription>
                     {channel.type === "webhook"
                       ? zh
-                        ? "向任意 HTTP(S) 接口推送 JSON 告警事件；可选配置签名密钥（X-Luma-Signature-256 HMAC-SHA256）。"
-                        : "Deliver JSON alert events to any HTTP(S) endpoint; optionally sign requests with X-Luma-Signature-256 (HMAC-SHA256)."
+                        ? "向任意 HTTPS 接口推送 JSON 告警事件；可选配置签名密钥（X-Luma-Signature-256 HMAC-SHA256）。"
+                        : "Deliver JSON alert events to any HTTPS endpoint; optionally sign requests with X-Luma-Signature-256 (HMAC-SHA256)."
                       : zh
                         ? "填写 App ID、App Secret 和群聊 ID。App Secret 不会回显。"
                         : "Enter the App ID, App Secret and chat ID. The App Secret is never displayed."}
@@ -2132,8 +2132,8 @@ export function AlertingPanel({
                           />
                           <FieldDescription>
                             {zh
-                              ? "接收 POST JSON 告警事件的 HTTP(S) 接口地址。"
-                              : "HTTP(S) endpoint receiving POST JSON alert payloads."}
+                              ? "接收 POST JSON 告警事件的 HTTPS 接口地址。"
+                              : "HTTPS endpoint receiving POST JSON alert payloads."}
                           </FieldDescription>
                           <FieldError>
                             {fieldErrors["alert-channel-webhook-url"]}
