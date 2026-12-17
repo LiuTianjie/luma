@@ -6,7 +6,6 @@ to the manager-local observe stack and never evaluates alerts here.
 from __future__ import annotations
 
 import json
-import os
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +13,7 @@ import urllib.request
 from typing import Any
 
 from ..errors import LumaError
+from .observe_endpoints import metrics_url
 from .state import load_state, require_token
 
 QUERIES = {
@@ -47,10 +47,8 @@ def _points(values: Any) -> list[list[float]]:
 
 
 def observe_base_url(state: dict[str, Any] | None = None) -> str:
-    configured = os.environ.get("LUMA_OBSERVE_URL", "").strip()
-    if configured:
-        return configured.rstrip("/")
-    return "http://127.0.0.1:8428"
+    _ = state
+    return metrics_url()
 
 
 def _query_range(base: str, expr: str, *, window: int, now: float) -> list[dict[str, Any]]:

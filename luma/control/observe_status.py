@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 
 from .observe import observe_base_url
+from .observe_endpoints import alertmanager_url, log_shipper_url
 from .state import load_auth_state, require_token
 from ..errors import LumaError
 
@@ -129,7 +130,7 @@ def handle_observe_status(token: str, params: dict) -> dict:
             signals = dict(pool.map(lambda item: (item[0], metric(item[1], at)), queries.items()))
             if completion:
                 signals["task_error_ratio"] = completion.result()
-        coverage = read_json("http://127.0.0.1:9108/coverage")
+        coverage = read_json(log_shipper_url() + "/coverage")
         if coverage["state"] == "ok":
             rows = coverage.pop("body")
             coverage["items"] = [r for r in rows if isinstance(r, dict) and (not app or r.get("app") == app)] if isinstance(rows, list) else []
@@ -161,7 +162,7 @@ def handle_external_alerts(token: str, app: str = "") -> dict:
     from . import rbac
     if app:
         rbac.require_app_access(app)
-    result = read_json("http://127.0.0.1:9093/api/v2/alerts")
+    result = read_json(alertmanager_url() + "/api/v2/alerts")
     if result["state"] != "ok":
         return {**result, "items": []}
     rows = result.get("body")

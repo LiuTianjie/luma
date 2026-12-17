@@ -622,7 +622,7 @@ port: 3000
         self.assertIn("--accesslog=true", args)
         self.assertIn("--accesslog.format=json", args)
         self.assertIn(
-            "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=6h",
+            "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=300s",
             args,
         )
         self.assertFalse(any("accesslog.filepath" in a for a in args))
@@ -677,6 +677,59 @@ port: 3000
             {"LTarget": "${meta.ingress}", "RTarget": "true", "Operand": "="},
             job["Constraints"],
         )
+
+    def test_traefik_read_timeout_env_override_and_validation(self):
+        import os
+        from unittest.mock import patch
+        from luma.nomad_render import render_node_traefik_job
+
+        with patch.dict(os.environ, {"LUMA_TRAEFIK_READ_TIMEOUT": "10m"}):
+            edge_job = render_traefik_job(image="traefik:v3.6", as_json=False)["Job"]
+            node_job = render_node_traefik_job(
+                node="home-1",
+                image="traefik:v3.6",
+                acme_email="ops@example.com",
+                cert_resolver="letsencrypt",
+                as_json=False,
+            )["Job"]
+        self.assertIn(
+            "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=10m",
+            edge_job["TaskGroups"][0]["Tasks"][0]["Config"]["args"],
+        )
+        self.assertIn(
+            "--entrypoints.websecure.transport.respondingTimeouts.readTimeout=10m",
+            node_job["TaskGroups"][0]["Tasks"][0]["Config"]["args"],
+        )
+
+        for bad in ("0s", "-5s", "abc", "5x", "300s;rm"):
+            with self.subTest(bad=bad), patch.dict(os.environ, {"LUMA_TRAEFIK_READ_TIMEOUT": bad}):
+                with self.assertRaises(LumaError):
+                    render_traefik_job(image="traefik:v3.6", as_json=False)
+
+    def test_cloudflared_sidecar_uses_pinned_image(self):
+        from luma.nomad_render import CLOUDFLARED_IMAGE
+
+        self.assertEqual(CLOUDFLARED_IMAGE, "cloudflare/cloudflared:2026.12.1")
+        service = self.load(
+            """
+name: cf-app
+image: nginx:alpine
+region: cn
+exposure: cloudflare-tunnel
+domain: cf.example.com
+port: 80
+tunnel:
+  tokenEnv: CF_TUNNEL_TOKEN
+"""
+        )
+        job = render_nomad_job(
+            self.config(),
+            service,
+            as_json=False,
+            secrets={"CF_TUNNEL_TOKEN": "tok-123"},
+        )["Job"]
+        cf_task = next(t for t in job["TaskGroups"][0]["Tasks"] if t["Name"] == "cloudflared")
+        self.assertEqual(cf_task["Config"]["image"], "cloudflare/cloudflared:2026.12.1")
 
     def test_traefik_recovers_from_a_stalled_local_metrics_endpoint(self):
         task = render_traefik_job(image="traefik:v3.6", as_json=False)["Job"]["TaskGroups"][0]["Tasks"][0]

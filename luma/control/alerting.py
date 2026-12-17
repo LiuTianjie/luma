@@ -17,7 +17,18 @@ from typing import Any, Callable
 from ..errors import LumaError
 from ..log_alert_rules import MAX_RULES, normalize as normalize_log_rule
 from . import alert_source_silences, container_alerts, database, task_alerts
-from .alert_notifications import FeishuError, alert_outbox_text, feishu_alert_card, send_feishu, severity_label, validate_credentials
+from .alert_notifications import (
+    FeishuError,
+    WebhookError,
+    alert_outbox_text,
+    feishu_alert_card,
+    send_feishu,
+    send_webhook,
+    severity_label,
+    validate_credentials,
+    validate_webhook_secret,
+    validate_webhook_url,
+)
 from .build_alert_details import build_details, detail_rows
 from . import log_alert_details
 
@@ -101,7 +112,7 @@ def _schema(conn):
         source_key TEXT NOT NULL,until_at REAL NOT NULL,PRIMARY KEY(app_id,event_id))''')
     conn.execute('CREATE INDEX IF NOT EXISTS alert_card_actions_delivery ON alert_card_actions(delivery_id)')
     columns={r[1] for r in conn.execute('PRAGMA table_info(alert_channels)')}
-    for name in ('app_id','app_secret','chat_id'):
+    for name in ('app_id','app_secret','chat_id','webhook_url','webhook_secret'):
         if name not in columns:
             conn.execute(f"ALTER TABLE alert_channels ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
     if 'log_query' not in {r[1] for r in conn.execute('PRAGMA table_info(alert_rules)')}:
@@ -165,6 +176,15 @@ def _rule(conn, row):
 
 
 def _channel(conn, row):
+    if row['type'] == 'webhook':
+        return dict(
+            id=row['id'],
+            name=row['name'],
+            type='webhook',
+            enabled=bool(row['enabled']),
+            webhookUrl=row['webhook_url'],
+            webhookSecretConfigured=bool(row['webhook_secret']),
+        )
     callback = conn.execute('SELECT app_id FROM alert_feishu_callbacks WHERE app_id=?', (row['app_id'],)).fetchone()
     return dict(id=row['id'], name=row['name'], type=row['type'], enabled=bool(row['enabled']),
                 appId=row['app_id'],chatId=row['chat_id'],appSecretConfigured=bool(row['app_secret']),
@@ -265,21 +285,47 @@ def save_channel(body, *, now=None):
         identifier = _text(body['id'],'id',128) if body.get('id') is not None else _id('channel_')
         old = conn.execute('SELECT * FROM alert_channels WHERE id=?',(identifier,)).fetchone()
         name = _text(body.get('name',old['name'] if old else None),'name')
-        if body.get('type','feishu') != 'feishu':
-            raise LumaError('only Feishu notification channels are supported')
+        channel_type = body.get('type', old['type'] if old else 'feishu')
+        if channel_type not in ('feishu', 'webhook'):
+            raise LumaError('only Feishu and webhook notification channels are supported')
+        if old and 'type' in body and channel_type != old['type']:
+            raise LumaError('notification channel type cannot be changed after creation')
+        enabled = body.get('enabled',bool(old['enabled']) if old else True)
+        if not isinstance(enabled,bool):
+            raise LumaError('enabled must be a boolean')
+        legacy={r[1] for r in conn.execute('PRAGMA table_info(alert_channels)')}
+        if channel_type == 'webhook':
+            webhook_url = validate_webhook_url(body.get('webhookUrl', old['webhook_url'] if old else ''))
+            if 'webhookSecret' in body:
+                webhook_secret = validate_webhook_secret(body['webhookSecret'])
+            else:
+                webhook_secret = (
+                    database.decode_secret(conn, old['webhook_secret'], 'alert_channels', identifier, 'webhook_secret')
+                    if old and old['webhook_secret']
+                    else ''
+                )
+            encoded_webhook_secret = (
+                database.encode_secret(conn, webhook_secret, 'alert_channels', identifier, 'webhook_secret')
+                if webhook_secret
+                else ''
+            )
+            columns=['id','name','type','app_id','app_secret','chat_id','webhook_url','webhook_secret','enabled','created_at','updated_at']
+            values=[identifier,name,'webhook','','','',webhook_url,encoded_webhook_secret,int(enabled),old['created_at'] if old else now,now]
+            if 'webhook' in legacy:
+                columns.extend(['webhook','secret']);values.extend(['',''])
+            updates='name=excluded.name,app_id=excluded.app_id,app_secret=excluded.app_secret,chat_id=excluded.chat_id,webhook_url=excluded.webhook_url,webhook_secret=excluded.webhook_secret,enabled=excluded.enabled,updated_at=excluded.updated_at'
+            if 'webhook' in legacy: updates+=",webhook='',secret=''"
+            conn.execute('INSERT INTO alert_channels('+','.join(columns)+') VALUES('+','.join('?' for _ in values)+') ON CONFLICT(id) DO UPDATE SET '+updates,values)
+            return _channel(conn, conn.execute('SELECT * FROM alert_channels WHERE id=?',(identifier,)).fetchone())
         app_id = body.get('appId',old['app_id'] if old else '')
         app_secret = body.get('appSecret',database.decode_secret(conn, old['app_secret'], 'alert_channels', identifier, 'app_secret') if old else '')
         chat_id = body.get('chatId',old['chat_id'] if old else '')
         validate_credentials(app_id,app_secret,chat_id)
-        enabled = body.get('enabled',bool(old['enabled']) if old else True)
-        if not isinstance(enabled,bool):
-            raise LumaError('enabled must be a boolean')
-        columns=['id','name','type','app_id','app_secret','chat_id','enabled','created_at','updated_at']
-        values=[identifier,name,'feishu',app_id,database.encode_secret(conn, app_secret, 'alert_channels', identifier, 'app_secret'),chat_id,int(enabled),old['created_at'] if old else now,now]
-        legacy={r[1] for r in conn.execute('PRAGMA table_info(alert_channels)')}
+        columns=['id','name','type','app_id','app_secret','chat_id','webhook_url','webhook_secret','enabled','created_at','updated_at']
+        values=[identifier,name,'feishu',app_id,database.encode_secret(conn, app_secret, 'alert_channels', identifier, 'app_secret'),chat_id,'','',int(enabled),old['created_at'] if old else now,now]
         if 'webhook' in legacy:
             columns.extend(['webhook','secret']);values.extend(['',''])
-        updates='name=excluded.name,app_id=excluded.app_id,app_secret=excluded.app_secret,chat_id=excluded.chat_id,enabled=excluded.enabled,updated_at=excluded.updated_at'
+        updates='name=excluded.name,app_id=excluded.app_id,app_secret=excluded.app_secret,chat_id=excluded.chat_id,webhook_url=excluded.webhook_url,webhook_secret=excluded.webhook_secret,enabled=excluded.enabled,updated_at=excluded.updated_at'
         if 'webhook' in legacy: updates+=",webhook='',secret=''"
         conn.execute('INSERT INTO alert_channels('+','.join(columns)+') VALUES('+','.join('?' for _ in values)+') ON CONFLICT(id) DO UPDATE SET '+updates,values)
         if 'cardActionsEnabled' in body:
@@ -358,6 +404,23 @@ def _notify(conn,rule,incident,kind,now,cluster):
     if log_details:
         fallback += '\n' + '\n'.join(f'{name}：{value}' for name,value in log_alert_details.detail_rows(log_details))
         fallback += '\n' + log_details.get('incidentUrl', '')
+    event_payload: dict[str, Any] = {
+        'incidentId': incident['id'],
+        'ruleId': rule['id'],
+        'ruleName': rule['name'],
+        'metric': rule['metric'],
+        'target': incident['target'],
+        'severity': rule['severity'],
+        'value': value,
+        'threshold': threshold,
+        'cluster': cluster,
+        'kind': kind,
+        'noData': bool(incident['no_data']),
+    }
+    if details:
+        event_payload['buildDetails'] = details
+    if log_details:
+        event_payload['logDetails'] = log_details
     text = alert_outbox_text(
         kind=kind,
         fallback=fallback,
@@ -374,6 +437,7 @@ def _notify(conn,rule,incident,kind,now,cluster):
             log_details=log_details,
             task_details=({**json.loads(rule['task_query']), 'description': next(p['description'] for p in task_alerts.PRESETS if p['metric'] == rule['metric'])} if rule['metric'] in task_alerts.METRICS else None),
         ),
+        event=event_payload,
     )
     for channel in channels:
         if kind == 'resolved' and not conn.execute("SELECT 1 FROM alert_outbox WHERE incident_id=? AND channel_id=? AND kind IN ('firing','reminder') AND status IN ('sent','sending')",(incident['id'],channel['id'])).fetchone():
@@ -560,7 +624,7 @@ def tick(state: dict[str,Any], *, now=None, services=None):
     return {'evaluatedAt':now,'rules':len(rules)}
 
 
-def deliver_pending(*, now=None, transport: Callable = send_feishu, limit=10):
+def deliver_pending(*, now=None, transport: Callable = send_feishu, webhook_transport: Callable = send_webhook, limit=10):
     """Claim durable leases, send outside transaction, retry up to eight attempts."""
     now = _now(now)
     _ensure_schema()
@@ -600,7 +664,23 @@ def deliver_pending(*, now=None, transport: Callable = send_feishu, limit=10):
                 conn.execute('UPDATE alert_outbox SET next_attempt_at=? WHERE id=?',(now+15,row['id']))
                 continue
             conn.execute("UPDATE alert_outbox SET status='sending',attempts=attempts+1,lease_until=?,lease_token=? WHERE id=?",(now+60,lease,row['id']))
-            app_id,app_secret,chat_id,text = channel['app_id'],database.decode_secret(conn, channel['app_secret'], 'alert_channels', channel['id'], 'app_secret'),channel['chat_id'],row['text']
+            channel_type = channel['type']
+            text = row['text']
+            if channel_type == 'webhook':
+                webhook_url = channel['webhook_url']
+                webhook_secret = (
+                    database.decode_secret(conn, channel['webhook_secret'], 'alert_channels', channel['id'], 'webhook_secret')
+                    if channel['webhook_secret']
+                    else ''
+                )
+                app_id = app_secret = chat_id = ''
+            else:
+                app_id, app_secret, chat_id = (
+                    channel['app_id'],
+                    database.decode_secret(conn, channel['app_secret'], 'alert_channels', channel['id'], 'app_secret'),
+                    channel['chat_id'],
+                )
+                webhook_url = webhook_secret = ''
             namespace=_setting(conn,'notification_namespace','')
             if not namespace:
                 namespace=secrets.token_hex(16)
@@ -609,12 +689,18 @@ def deliver_pending(*, now=None, transport: Callable = send_feishu, limit=10):
         error = None
         retryable = True
         try:
-            transport(app_id,app_secret,chat_id,text,delivery_uuid)
-        except FeishuError as exc:
+            if channel_type == 'webhook':
+                webhook_transport(webhook_url, webhook_secret, text, delivery_uuid)
+            else:
+                transport(app_id,app_secret,chat_id,text,delivery_uuid)
+        except (FeishuError, WebhookError) as exc:
             error,retryable = str(exc),exc.retryable
         except Exception:
             # Even HTTP/server errors can contain echoed secrets. Persist a fixed diagnostic only.
-            error = 'Notification failed; check Feishu application credentials, group access, network, and rate limits'
+            if channel_type == 'webhook':
+                error = 'Notification failed; check webhook URL, TLS certificate, network, and endpoint status'
+            else:
+                error = 'Notification failed; check Feishu application credentials, group access, network, and rate limits'
         with database.transaction(immediate=True) as conn:
             claimed = conn.execute('SELECT * FROM alert_outbox WHERE id=? AND lease_token=?',(row['id'],lease)).fetchone()
             if not claimed: continue
@@ -777,16 +863,25 @@ def dispatch(method: str, resource: str, body=None, query=None):
             if not channel or not channel['enabled']: raise LumaError('enabled notification channel not found')
             last = conn.execute("SELECT created_at FROM alert_outbox WHERE channel_id=? AND kind='test' ORDER BY id DESC LIMIT 1",(identifier,)).fetchone()
             if last and now-last[0]<30: raise LumaError('wait 30 seconds between channel tests')
+            if channel['type'] == 'webhook':
+                test_text = alert_outbox_text(
+                    kind='test',
+                    fallback='Luma 通知测试：Webhook 告警渠道连接验证。',
+                    card=feishu_alert_card(kind='test', title='Webhook 告警渠道连接验证'),
+                    event={'kind': 'test', 'title': 'Webhook 告警渠道连接验证', 'channelId': identifier},
+                )
+            else:
+                test_text = alert_outbox_text(
+                    kind='test',
+                    fallback='Luma 通知测试：飞书告警渠道连接验证。',
+                    card=feishu_alert_card(kind='test', title='飞书告警渠道连接验证'),
+                )
             delivery = _enqueue(
                 conn,
                 identifier,
                 None,
                 'test',
-                alert_outbox_text(
-                    kind='test',
-                    fallback='Luma 通知测试：飞书告警渠道连接验证。',
-                    card=feishu_alert_card(kind='test', title='飞书告警渠道连接验证'),
-                ),
+                test_text,
                 now,
             )
             return {'delivery':_delivery(conn.execute('SELECT * FROM alert_outbox WHERE id=?',(delivery,)).fetchone())}

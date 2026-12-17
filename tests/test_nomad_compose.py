@@ -906,6 +906,207 @@ services:
         with self.assertRaisesRegex(LumaError, "publish host port 18080"):
             write_deployment(dup_published, compose)
 
+    def test_compose_translates_entrypoint_working_dir_user_and_shm_size(self):
+        compose = """
+services:
+  worker:
+    image: ghcr.io/acme/worker:1
+    entrypoint: ["/usr/bin/tini", "--"]
+    command: ["python", "run.py"]
+    working_dir: /srv/app
+    user: "1000:1000"
+    shm_size: 256m
+  helper:
+    image: ghcr.io/acme/helper:1
+    entrypoint: "/bin/sh -c"
+    user: 1001
+    shm_size: 67108864
+"""
+        sidecar = """
+name: runtime-opts
+compose: docker-compose.yml
+region: cn
+services:
+  worker:
+    exposure: none
+  helper:
+    exposure: none
+"""
+        dep = write_deployment(sidecar, compose)
+        job = render_compose_job(cfg(), dep, as_json=False)["Job"]
+        tasks = {t["Name"]: t for t in job["TaskGroups"][0]["Tasks"]}
+
+        worker = tasks["worker"]
+        self.assertEqual(worker["Config"]["entrypoint"], ["/usr/bin/tini", "--"])
+        self.assertEqual(worker["Config"]["args"], ["python", "run.py"])
+        self.assertEqual(worker["Config"]["work_dir"], "/srv/app")
+        self.assertEqual(worker["User"], "1000:1000")
+        self.assertEqual(worker["Config"]["shm_size"], 256 * 1024 * 1024)
+
+        helper = tasks["helper"]
+        self.assertEqual(helper["Config"]["entrypoint"], ["/bin/sh", "-c"])
+        self.assertEqual(helper["User"], "1001")
+        self.assertEqual(helper["Config"]["shm_size"], 67108864)
+
+    def test_internal_compose_service_healthcheck_emits_tagless_alloc_check(self):
+        compose = """
+services:
+  db:
+    image: clickhouse/clickhouse-server:24
+    expose:
+      - "8123"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+"""
+        sidecar = """
+name: internal-db
+compose: docker-compose.yml
+region: cn
+services:
+  db:
+    exposure: none
+"""
+        dep = write_deployment(sidecar, compose)
+        job = render_compose_job(cfg(), dep, as_json=False)["Job"]
+        group = job["TaskGroups"][0]
+
+        # Needs bridge network so AddressMode="alloc" is valid Nomad 2.1.1 JSON.
+        self.assertEqual(group["Networks"][0]["Mode"], "bridge")
+        self.assertEqual(len(group["Services"]), 1)
+        svc = group["Services"][0]
+        self.assertEqual(svc["Name"], "internal-db-db-health")
+        self.assertEqual(svc["AddressMode"], "alloc")
+        self.assertEqual(svc["PortLabel"], "8123")
+        self.assertNotIn("Tags", svc)
+        self.assertEqual(
+            svc["Checks"],
+            [
+                {
+                    "Name": "internal-db-db-health",
+                    "PortLabel": "8123",
+                    "AddressMode": "alloc",
+                    "Interval": 15_000_000_000,
+                    "Timeout": 5_000_000_000,
+                    "Type": "http",
+                    "Path": "/ping",
+                }
+            ],
+        )
+        self.assertEqual(job["Update"]["HealthCheck"], "checks")
+        # Tagless internal check must NOT add a spurious Tailscale service-address constraint.
+        constraints = job.get("Constraints") or []
+        self.assertFalse(
+            any("luma_tailscale_ip" in str(c.get("LTarget", "")) for c in constraints)
+        )
+
+    def test_internal_healthcheck_port_falls_back_to_override_and_ports_and_string_test(self):
+        compose = """
+services:
+  worker:
+    image: ghcr.io/acme/worker:1
+    ports:
+      - "19000:9000"
+    healthcheck:
+      test: "curl -fsS http://localhost:9000/readyz"
+      interval: 10s
+      timeout: 2s
+"""
+        sidecar = """
+name: internal-worker
+compose: docker-compose.yml
+region: cn
+services:
+  worker:
+    exposure: none
+"""
+        dep = write_deployment(sidecar, compose)
+        job = render_compose_job(cfg(), dep, as_json=False)["Job"]
+        svc = job["TaskGroups"][0]["Services"][0]
+        self.assertEqual(svc["PortLabel"], "9000")
+        self.assertEqual(svc["Checks"][0]["Type"], "http")
+        self.assertEqual(svc["Checks"][0]["Path"], "/readyz")
+
+        # override.port takes precedence even for TCP healthchecks without URL port.
+        compose_tcp = """
+services:
+  cache:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 2s
+"""
+        sidecar_tcp = """
+name: internal-cache
+compose: docker-compose.yml
+region: cn
+services:
+  cache:
+    exposure: none
+    port: 6379
+"""
+        dep_tcp = write_deployment(sidecar_tcp, compose_tcp)
+        job_tcp = render_compose_job(cfg(), dep_tcp, as_json=False)["Job"]
+        svc_tcp = job_tcp["TaskGroups"][0]["Services"][0]
+        self.assertEqual(svc_tcp["AddressMode"], "alloc")
+        self.assertEqual(svc_tcp["PortLabel"], "6379")
+        self.assertEqual(svc_tcp["Checks"][0]["Type"], "tcp")
+
+    def test_unimplemented_compose_directives_emit_non_fatal_warnings(self):
+        compose = """
+services:
+  app:
+    image: ghcr.io/acme/app:1
+    depends_on:
+      - db
+    tmpfs:
+      - /tmp
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/null:/dev/null
+    ulimits:
+      nofile: 65535
+    logging:
+      driver: json-file
+    env_file:
+      - .env
+    networks:
+      - internal
+    labels:
+      com.example.team: infra
+  db:
+    image: postgres:16
+"""
+        sidecar = """
+name: warn-stack
+compose: docker-compose.yml
+region: cn
+services:
+  app:
+    exposure: none
+  db:
+    exposure: none
+"""
+        dep = write_deployment(sidecar, compose)
+        joined = "\n".join(dep.warnings)
+        for directive in (
+            "depends_on",
+            "tmpfs",
+            "cap_add",
+            "devices",
+            "ulimits",
+            "logging",
+            "env_file",
+            "networks",
+            "labels",
+        ):
+            with self.subTest(directive=directive):
+                self.assertIn(directive, joined)
+                self.assertIn("compose service app", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,20 @@ from .command_session import CommandSession
 
 DIRECT_PORT = 17443
 TICKET_SECONDS = 20
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def default_listen_host(addresses: list[str] | None = None) -> str:
+    """Prefer the local Tailscale CGNAT IPv4 address so direct terminals stay on the mesh."""
+    candidates = local_addresses() if addresses is None else addresses
+    for host in candidates:
+        try:
+            addr = ipaddress.ip_address(str(host).strip())
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT:
+            return str(addr)
+    return "0.0.0.0"
 
 
 def direct_url(host: str, port: int) -> str:
@@ -101,7 +115,11 @@ class DirectTerminals:
         if self.config.get("enabled", True) is False:
             return
         self.port = int(self.config.get("port", DIRECT_PORT))
-        host = str(self.config.get("listenHost", "0.0.0.0"))
+        configured_host = self.config.get("listenHost")
+        if configured_host is not None and str(configured_host).strip():
+            host = str(configured_host).strip()
+        else:
+            host = await asyncio.to_thread(default_listen_host)
         self.directory = tempfile.TemporaryDirectory(prefix="luma-terminal-tls-")
         try:
             tls, self.fingerprint = await asyncio.to_thread(_server_tls, Path(self.directory.name))

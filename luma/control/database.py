@@ -892,8 +892,9 @@ def migrate_encryption() -> dict[str, Any]:
                     changed += 1
         # Alert integration credentials live in dedicated tables instead of
         # control_config. Include both active and legacy credential columns.
-        for table, identity, columns in (("alert_channels", "id", ("app_secret", "webhook", "secret")),
-                                         ("alert_feishu_callbacks", "app_id", ("verification_token", "encrypt_key"))):
+        for table, identity, columns in (("alert_channels", "id", ("app_secret", "webhook", "secret", "webhook_secret")),
+                                         ("alert_feishu_callbacks", "app_id", ("verification_token", "encrypt_key")),
+                                         ("alert_outbox", "id", ("action_token",))):
             available = {row[1] for row in conn.execute("PRAGMA table_info(" + table + ")")}
             for column in set(columns) & available:
                 for row in conn.execute(f"SELECT {identity},{column} FROM {table}").fetchall():

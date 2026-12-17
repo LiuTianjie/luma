@@ -265,9 +265,21 @@ def apply_node(path: Path, expected: str) -> dict[str, Any]:
     return {"node": bundle["node"], "applied": True, "backup": str(backup), "verificationRequired": "verify-acl and remote/network probes; a restart return code is not fleet acceptance"}
 
 
+def cmd_security_rotate_storage_key(args: argparse.Namespace) -> int:
+    _ = args
+    _require_root()
+    from ..secret_storage import rotate_key
+
+    result = rotate_key()
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_security(args: argparse.Namespace) -> int:
     from ..nomad_acl import activate_acl, prepare_acl, revoke_accessor, rotate_role, verify_acl
     command = args.security_command
+    if command == "rotate-storage-key":
+        return cmd_security_rotate_storage_key(args)
     if command == "plan":
         result = security_plan(args.nomad_addr, args.output)
     elif command == "review-job":
