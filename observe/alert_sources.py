@@ -1,3 +1,5 @@
+# AUTO-GENERATED FROM luma/contracts/alert_sources.py — DO NOT EDIT
+# Run `python scripts/sync-contracts.py --write` to regenerate.
 """Bounded alert source labels shared by Control and the log aggregator."""
 from __future__ import annotations
 

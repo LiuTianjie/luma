@@ -282,6 +282,149 @@ class EncryptedPersistence(KeyFixture):
             for field, value in zip(("verification_token", "encrypt_key"), values):
                 self.assertEqual(database.decode_secret(conn, value, "alert_feishu_callbacks", "app", field), CANARY)
 
+    def test_keyring_rotation_decrypts_retired_keys_and_encrypts_with_active_key(self):
+        self.enable()
+        original = self.data()
+        state.save_state(original)
+
+        # Also encrypt an archive file with the initial key.
+        archive_src = self.root / "pre-rotation.json"
+        archive_src.write_text(CANARY, encoding="utf-8")
+        archive = secret_storage.encrypt_file(archive_src)
+
+        # Non-root caller must be refused.
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=False):
+            with self.assertRaisesRegex(LumaError, "administrator"):
+                secret_storage.rotate_key()
+
+        # First rotation: fixture-key -> new active key, fixture-key retired.
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True):
+            first_rot = secret_storage.rotate_key()
+        self.assertEqual(first_rot["previousKeyId"], "fixture-key")
+        self.assertNotEqual(first_rot["activeKeyId"], "fixture-key")
+        self.assertEqual(first_rot["retiredCount"], 1)
+
+        # Verify persisted key file, Nomad Variable (stringified retiredKeys), and secrets.json.
+        disk_key = json.loads(secret_storage.KEY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(disk_key["id"], first_rot["activeKeyId"])
+        self.assertIn("fixture-key", disk_key["retiredKeys"])
+
+        nomad_var = self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"]
+        self.assertEqual(nomad_var["id"], first_rot["activeKeyId"])
+        self.assertIsInstance(nomad_var["retiredKeys"], str)
+        self.assertIn("fixture-key", json.loads(nomad_var["retiredKeys"]))
+
+        profile = json.loads(secret_storage.profile_path().read_text(encoding="utf-8"))
+        self.assertEqual(profile["keyId"], first_rot["activeKeyId"])
+        self.assertEqual(profile["retiredKeyIds"], ["fixture-key"])
+
+        # Historical DB rows and archive encrypted under fixture-key still decrypt cleanly.
+        self.assertEqual(state.load_state(), original)
+        restored = self.root / "post-rotation-restored.json"
+        secret_storage.decrypt_file(archive, restored)
+        self.assertEqual(restored.read_text(encoding="utf-8"), CANARY)
+
+        # New ciphertexts are encrypted with the new active key.
+        purpose = secret_storage.context("control_config", "fresh")
+        sealed_fresh = secret_storage.dumps({"v": 1}, purpose)
+        self.assertEqual(json.loads(sealed_fresh)["keyId"], first_rot["activeKeyId"])
+
+        # Second rotation preserves both prior keys in retiredKeys.
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True):
+            second_rot = secret_storage.rotate_key()
+        self.assertEqual(second_rot["previousKeyId"], first_rot["activeKeyId"])
+        self.assertEqual(second_rot["retiredCount"], 2)
+        # Rows from generation 0 and generation 1 both remain readable.
+        self.assertEqual(state.load_state(), original)
+        self.assertEqual(secret_storage.loads(sealed_fresh, purpose), {"v": 1})
+
+        # Unrelated unknown keyId still fails closed.
+        bogus = json.loads(sealed_fresh)
+        bogus["keyId"] = "never-existed"
+        with self.assertRaisesRegex(LumaError, "different recovery key"):
+            secret_storage.loads(json.dumps(bogus), purpose)
+
+        # migrate_encryption also encrypts webhook_secret and alert_outbox.action_token.
+        from luma.control import alerting
+        with database.transaction() as conn:
+            alerting._schema(conn)
+            conn.execute(
+                "INSERT INTO alert_channels(id,name,type,app_id,app_secret,chat_id,webhook_url,webhook_secret,enabled,created_at,updated_at) "
+                "VALUES('wh1','wh','webhook','','','','https://hooks.example.com/x',?,1,1,1)",
+                (CANARY,),
+            )
+            conn.execute(
+                "INSERT INTO alert_outbox(id,incident_id,channel_id,kind,text,action_token,status,attempts,next_attempt_at,created_at) "
+                "VALUES(99,1,'wh1','firing','{}',?,'sent',1,0,1)",
+                (CANARY,),
+            )
+        database.migrate_encryption()
+        with database.transaction(immediate=False) as conn:
+            wh_raw = conn.execute("SELECT webhook_secret FROM alert_channels WHERE id='wh1'").fetchone()[0]
+            self.assertNotIn("nonproduction-key", wh_raw)
+            self.assertEqual(database.decode_secret(conn, wh_raw, "alert_channels", "wh1", "webhook_secret"), CANARY)
+            tok_raw = conn.execute("SELECT action_token FROM alert_outbox WHERE id=99").fetchone()[0]
+            self.assertNotIn("nonproduction-key", tok_raw)
+            self.assertEqual(database.decode_secret(conn, tok_raw, "alert_outbox", 99, "action_token"), CANARY)
+
+    def test_rotate_key_rolls_back_key_file_and_nomad_variable_on_partial_failure(self):
+        self.enable()
+        original = self.data()
+        state.save_state(original)
+        initial_key_text = secret_storage.KEY_FILE.read_text(encoding="utf-8")
+        initial_var_items = copy.deepcopy(self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"])
+        initial_profile = json.loads(secret_storage.profile_path().read_text(encoding="utf-8"))
+
+        real_private_write = nomad_security.private_write
+
+        # Simulate disk failure on secrets.json (after Nomad Variable AND KEY_FILE were written).
+        def fail_on_profile(path: Path, content: str, *, mode: int = 0o600):
+            if Path(path) == secret_storage.profile_path():
+                raise OSError("simulated ENOSPC writing secrets.json")
+            return real_private_write(path, content, mode=mode)
+
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True), \
+             mock.patch.object(nomad_security, "private_write", side_effect=fail_on_profile):
+            with self.assertRaisesRegex(OSError, "ENOSPC"):
+                secret_storage.rotate_key()
+
+        # Both KEY_FILE and Nomad Variable must be rolled back to their pre-rotation state.
+        self.assertEqual(secret_storage.KEY_FILE.read_text(encoding="utf-8"), initial_key_text)
+        self.assertEqual(
+            self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"],
+            initial_var_items,
+        )
+        self.assertEqual(
+            json.loads(secret_storage.profile_path().read_text(encoding="utf-8")),
+            initial_profile,
+        )
+        # Existing encrypted data remains readable and a subsequent rotation succeeds cleanly.
+        self.assertEqual(state.load_state(), original)
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True):
+            rot = secret_storage.rotate_key()
+        self.assertEqual(rot["previousKeyId"], initial_profile["keyId"])
+        self.assertEqual(state.load_state(), original)
+
+        # Also verify rollback when KEY_FILE write itself fails (before secrets.json).
+        pre_second_key = secret_storage.KEY_FILE.read_text(encoding="utf-8")
+        pre_second_var = copy.deepcopy(self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"])
+
+        def fail_on_key_file(path: Path, content: str, *, mode: int = 0o600):
+            if Path(path) == secret_storage.KEY_FILE:
+                raise OSError("simulated read-only key dir")
+            return real_private_write(path, content, mode=mode)
+
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True), \
+             mock.patch.object(nomad_security, "private_write", side_effect=fail_on_key_file):
+            with self.assertRaisesRegex(OSError, "read-only key dir"):
+                secret_storage.rotate_key()
+
+        self.assertEqual(secret_storage.KEY_FILE.read_text(encoding="utf-8"), pre_second_key)
+        self.assertEqual(
+            self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"],
+            pre_second_var,
+        )
+
 
 class SecretRendering(KeyFixture):
     def setUp(self):

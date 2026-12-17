@@ -49,8 +49,13 @@ def profile() -> dict[str, Any]:
     value = read_private_json(profile_path(), optional=True)
     if not value and read_private_json(security_root() / "cluster.json", optional=True).get("secretsRequired"):
         raise LumaError("encrypted storage profile is missing; restore its private backup")
-    if value and (value.get("schema") != 1 or value.get("format") != FORMAT or not value.get("keyId")):
-        raise LumaError("invalid encrypted storage profile; refusing plaintext fallback")
+    if value:
+        if value.get("schema") != 1 or value.get("format") != FORMAT or not value.get("keyId"):
+            raise LumaError("invalid encrypted storage profile; refusing plaintext fallback")
+        if "retiredKeyIds" in value:
+            retired = value["retiredKeyIds"]
+            if not isinstance(retired, list) or any(not isinstance(item, str) or not item for item in retired):
+                raise LumaError("invalid encrypted storage profile; refusing plaintext fallback")
     return value
 
 
@@ -58,10 +63,45 @@ def enabled() -> bool:
     return bool(profile())
 
 
+def _parse_retired_keys(raw: Any, *, active_id: str = "") -> dict[str, str]:
+    if raw is None or raw == "":
+        return {}
+    parsed = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise LumaError("invalid Control recovery key") from None
+    if not isinstance(parsed, dict):
+        raise LumaError("invalid Control recovery key")
+    result: dict[str, str] = {}
+    for key_id, encoded in parsed.items():
+        if not isinstance(key_id, str) or not key_id or not isinstance(encoded, str):
+            raise LumaError("invalid Control recovery key")
+        if active_id and key_id == active_id:
+            raise LumaError("invalid Control recovery key")
+        try:
+            raw_bytes = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise LumaError("invalid Control recovery key") from None
+        if len(raw_bytes) != 32:
+            raise LumaError("invalid Control recovery key")
+        result[key_id] = encoded
+    return result
+
+
+def _variable_items(document: dict[str, Any]) -> dict[str, str]:
+    items = {"id": document["id"], "key": document["key"]}
+    retired = _parse_retired_keys(document.get("retiredKeys"), active_id=document["id"])
+    if retired:
+        items["retiredKeys"] = _json(retired)
+    return items
+
+
 def _key_document(path: Path) -> dict[str, Any]:
     from .nomad_security import read_private_json
     value = read_private_json(path)
-    if value.get("schema") != 1 or not isinstance(value.get("id"), str):
+    if value.get("schema") != 1 or not isinstance(value.get("id"), str) or not value["id"]:
         raise LumaError("invalid Control recovery key")
     try:
         raw = base64.b64decode(value["key"], validate=True)
@@ -69,6 +109,8 @@ def _key_document(path: Path) -> dict[str, Any]:
         raise LumaError("invalid Control recovery key") from None
     if len(raw) != 32:
         raise LumaError("invalid Control recovery key")
+    if "retiredKeys" in value:
+        _parse_retired_keys(value.get("retiredKeys"), active_id=value["id"])
     return value
 
 
@@ -106,18 +148,102 @@ def provision() -> dict[str, Any]:
         from .nomad_secrets import read_variable, validate_workload_acl, write_variable
         validate_workload_acl(client)
         current = read_variable(client, KEY_VARIABLE)
-        items = {"id": document["id"], "key": document["key"]}
+        items = _variable_items(document)
         if current is not None and current.get("Items") != items:
             raise LumaError("Nomad storage key differs from the private recovery key; no key was overwritten")
         write_variable(client, KEY_VARIABLE, items, previous=current)
         confirmed = read_variable(client, KEY_VARIABLE)
         if confirmed is None or confirmed.get("Items") != items:
             raise LumaError("encrypted storage key could not be verified")
-        settings = {"schema": 1, "format": FORMAT, "keyId": document["id"], "keyVariable": KEY_VARIABLE}
+        settings: dict[str, Any] = {"schema": 1, "format": FORMAT, "keyId": document["id"], "keyVariable": KEY_VARIABLE}
+        retired_keys = _parse_retired_keys(document.get("retiredKeys"), active_id=document["id"])
+        if retired_keys:
+            settings["retiredKeyIds"] = sorted(retired_keys)
         private_write(profile_path(), _json(settings) + "\n")
         cluster["secretsRequired"] = True
         private_write(security_root() / "cluster.json", _json(cluster) + "\n")
         return settings
+
+
+def _is_host_administrator() -> bool:
+    return os.geteuid() == 0
+
+
+def rotate_key() -> dict[str, Any]:
+    """Host-only key rotation: activate a new 32-byte key while retaining retired keys for decryption."""
+    from .nomad_security import private_write
+    if not _is_host_administrator():
+        raise LumaError("encrypted storage key rotation requires the manager host administrator")
+    if Path("/opt/luma") == KEY_ROOT.resolve() or Path("/opt/luma") in KEY_ROOT.resolve().parents:
+        raise LumaError("Control recovery key must remain outside the Control mount tree")
+    with _key_lock:
+        existing = profile()
+        if not existing:
+            raise LumaError("encrypted storage is not initialized; provision the storage key before rotating")
+        if not KEY_FILE.exists():
+            raise LumaError("Control recovery key is missing; restore its private backup")
+        document = _key_document(KEY_FILE)
+        previous_id = document["id"]
+        if existing["keyId"] != previous_id:
+            raise LumaError("Control recovery key does not match the storage profile")
+        retired_keys = _parse_retired_keys(document.get("retiredKeys"), active_id=previous_id)
+        retired_keys[previous_id] = document["key"]
+        new_id = secrets.token_hex(16)
+        while new_id == previous_id or new_id in retired_keys:
+            new_id = secrets.token_hex(16)
+        new_key = base64.b64encode(secrets.token_bytes(32)).decode()
+        updated_document = {
+            "schema": 1,
+            "id": new_id,
+            "key": new_key,
+            "retiredKeys": retired_keys,
+        }
+        previous_key_text = KEY_FILE.read_text(encoding="utf-8")
+        previous_items = _variable_items(document)
+        client = _client(administrator=True)
+        from .nomad_secrets import read_variable, validate_workload_acl, write_variable
+        validate_workload_acl(client)
+        current = read_variable(client, KEY_VARIABLE)
+        if current is not None and current.get("Items") != previous_items:
+            raise LumaError("Nomad storage key differs from the private recovery key; no key was overwritten")
+        items = _variable_items(updated_document)
+        written_var = write_variable(client, KEY_VARIABLE, items, previous=current)
+        key_file_written = False
+        confirmed: dict[str, Any] | None = None
+        try:
+            confirmed = read_variable(client, KEY_VARIABLE)
+            if confirmed is None or confirmed.get("Items") != items:
+                raise LumaError("rotated storage key could not be verified")
+            private_write(KEY_FILE, _json(updated_document) + "\n")
+            key_file_written = True
+            retired_ids = list(dict.fromkeys([*(existing.get("retiredKeyIds") or []), previous_id]))
+            settings: dict[str, Any] = {
+                "schema": 1,
+                "format": FORMAT,
+                "keyId": new_id,
+                "keyVariable": KEY_VARIABLE,
+                "retiredKeyIds": retired_ids,
+            }
+            private_write(profile_path(), _json(settings) + "\n")
+        except Exception:
+            if key_file_written:
+                try:
+                    private_write(KEY_FILE, previous_key_text)
+                except Exception:
+                    pass
+            try:
+                latest = read_variable(client, KEY_VARIABLE) or confirmed or written_var
+                write_variable(client, KEY_VARIABLE, previous_items, previous=latest)
+            except Exception:
+                pass
+            _keys.clear()
+            raise
+        _keys.clear()
+        return {
+            "previousKeyId": previous_id,
+            "activeKeyId": new_id,
+            "retiredCount": len(retired_keys),
+        }
 
 
 def _derived_keys(required_id: str | None = None) -> tuple[str, bytes, bytes] | None:
@@ -126,14 +252,16 @@ def _derived_keys(required_id: str | None = None) -> tuple[str, bytes, bytes] | 
         if required_id:
             raise LumaError("encrypted data requires its storage profile and recovery key")
         return None
-    identifier = settings["keyId"]
-    if required_id is not None and required_id != identifier:
+    active_id = settings["keyId"]
+    retired_ids = set(settings.get("retiredKeyIds") or [])
+    target_id = active_id if required_id is None else required_id
+    if target_id != active_id and target_id not in retired_ids:
         raise LumaError("encrypted data requires a different recovery key")
-    cache_key = (str(profile_path()), identifier)
+    cache_key = (str(profile_path()), target_id)
     with _key_lock:
         cached = _keys.get(cache_key)
         if cached is not None:
-            return identifier, *cached
+            return target_id, *cached
         if os.geteuid() == 0 and KEY_FILE.exists():
             document = _key_document(KEY_FILE)
         else:
@@ -141,15 +269,27 @@ def _derived_keys(required_id: str | None = None) -> tuple[str, bytes, bytes] | 
             variable = read_variable(_client(), KEY_VARIABLE)
             document = (variable or {}).get("Items") or {}
         try:
-            material = base64.b64decode(document["key"], validate=True)
-            if document["id"] != identifier or len(material) != 32:
+            active_key_id = document["id"]
+            active_material = base64.b64decode(document["key"], validate=True)
+            if not isinstance(active_key_id, str) or not active_key_id or len(active_material) != 32:
                 raise ValueError()
-        except (ValueError, KeyError, TypeError):
+            retired_map = _parse_retired_keys(document.get("retiredKeys"), active_id=active_key_id)
+            if active_key_id != active_id and active_id not in retired_map:
+                raise ValueError()
+            if target_id == active_key_id:
+                material = active_material
+            elif target_id in retired_map:
+                material = base64.b64decode(retired_map[target_id], validate=True)
+                if len(material) != 32:
+                    raise ValueError()
+            else:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, LumaError):
             raise LumaError("Control decryption key is unavailable; refusing plaintext fallback") from None
         derived = HKDF(algorithm=hashes.SHA256(), length=64, salt=None, info=b"luma-control-storage-v1").derive(material)
         keys = (derived[:32], derived[32:])
         _keys[cache_key] = keys
-        return identifier, *keys
+        return target_id, *keys
 
 
 def context(table: str, *identity: object) -> str:
@@ -367,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Private Control storage key and backup recovery")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("provision")
+    commands.add_parser("rotate-key")
     store = commands.add_parser("store-credential")
     store.add_argument("path", type=Path)
     restore = commands.add_parser("decrypt-backup")
@@ -376,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "provision":
         provision()
         print("Encrypted Control storage key provisioned")
+    elif args.command == "rotate-key":
+        print(json.dumps(rotate_key(), indent=2))
     elif args.command == "store-credential":
         import sys
         value = sys.stdin.read(65537)

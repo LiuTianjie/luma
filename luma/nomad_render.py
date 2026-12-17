@@ -19,7 +19,9 @@ Exposure mapping:
 
 import json
 import math
+import os
 import re
+import shlex
 import urllib.parse
 from typing import Any, Dict, List, Mapping
 
@@ -31,9 +33,11 @@ from .compose_network import (
     NETWORK_CONTAINER,
     macos_compose_network_tasks,
     macos_compose_ports,
+    region_has_mac_node,
     uses_macos_compose_network,
 )
 from .errors import LumaError
+from .image_versions import DEFAULT_CLOUDFLARED_IMAGE as CLOUDFLARED_IMAGE
 from .observe_instrument import OBSERVE_STACK, apply_env as apply_observe_env, pin_observe_placement
 from .service import ServiceSpec, slugify, validate_service_labels
 
@@ -63,14 +67,34 @@ CONTROL_MEMORY_MB = 4096
 # silently discarded by the scheduler.
 CONTROL_MEMORY_MAX_MB = 0
 
-# Traefik's default entrypoint read timeout is 60 seconds and covers the whole
-# request body. BuildKit may finalize a large registry layer with one PUT, so a
-# valid push can exceed that limit even while bytes are continuously flowing.
-# Keep a finite boundary for public ingress, but make it large enough for a
-# multi-gigabyte *single layer* on a slow CI uplink. Six hours also matches the
-# practical upper bound of common CI jobs; unlike ``0`` it does not turn an
-# authenticated registry requirement into an unbounded public slow-body slot.
-TRAEFIK_WEBSECURE_READ_TIMEOUT = "6h"
+# Bound public ingress read timeouts so slow-body clients cannot tie up
+# websecure workers indefinitely. Operators pushing unusually large payloads
+# through ingress can override this with LUMA_TRAEFIK_READ_TIMEOUT (Go duration).
+TRAEFIK_WEBSECURE_READ_TIMEOUT = "300s"
+_GO_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
+
+
+def _validate_go_duration(raw: str, *, field_name: str = "LUMA_TRAEFIK_READ_TIMEOUT") -> str:
+    value = str(raw or "").strip()
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise LumaError(f"invalid {field_name}: {raw!r}")
+    pos = 0
+    total = 0.0
+    for match in _GO_DURATION_PART.finditer(value):
+        if match.start() != pos:
+            raise LumaError(f"invalid {field_name}: {raw!r}")
+        pos = match.end()
+        total += float(match.group(1))
+    if pos != len(value) or not math.isfinite(total) or total <= 0:
+        raise LumaError(f"invalid {field_name}: {raw!r}")
+    return value
+
+
+def _traefik_read_timeout() -> str:
+    configured = os.environ.get("LUMA_TRAEFIK_READ_TIMEOUT", "").strip()
+    if not configured:
+        return TRAEFIK_WEBSECURE_READ_TIMEOUT
+    return _validate_go_duration(configured)
 # Prometheus scrape and OTLP export stay on host loopback so the public
 # edge (80/443) never grows a metrics listener. luma-observe colocates on
 # the ingress node and scrapes/receives over 127.0.0.1.
@@ -154,7 +178,7 @@ def render_traefik_job(
         "--entrypoints.websecure.address=:443",
         (
             "--entrypoints.websecure.transport.respondingTimeouts.readTimeout="
-            f"{TRAEFIK_WEBSECURE_READ_TIMEOUT}"
+            f"{_traefik_read_timeout()}"
         ),
         "--entrypoints.web.http.redirections.entrypoint.to=websecure",
         "--entrypoints.web.http.redirections.entrypoint.scheme=https",
@@ -340,7 +364,7 @@ def render_node_traefik_job(
         "--metrics.prometheus.addServicesLabels=true",
         "--entrypoints.web.address=:80",
         "--entrypoints.websecure.address=:443",
-        f"--entrypoints.websecure.transport.respondingTimeouts.readTimeout={TRAEFIK_WEBSECURE_READ_TIMEOUT}",
+        f"--entrypoints.websecure.transport.respondingTimeouts.readTimeout={_traefik_read_timeout()}",
         "--entrypoints.web.http.redirections.entrypoint.to=websecure",
         "--entrypoints.web.http.redirections.entrypoint.scheme=https",
         f"--entrypoints.websecure.http.tls.certresolver={cert_resolver}",
@@ -601,6 +625,7 @@ def render_compose_job(
     extra_hosts = [f"{svc}:127.0.0.1" for svc in services.keys()]
     host_network = _compose_host_network(services, deployment)
     mac_network = uses_macos_compose_network(deployment, node_records)
+    target_has_mac = region_has_mac_node(deployment, node_records)
     dns_by_service = {
         str(svc_name): parse_dns_servers(body.get("dns"), field_name=f"compose service {svc_name} dns")
         for svc_name, body in services.items()
@@ -624,6 +649,7 @@ def render_compose_job(
     dynamic_ports: List[Dict[str, Any]] = []
     nomad_services: List[Dict[str, Any]] = []
     tasks: List[Dict[str, Any]] = []
+    needs_bridge_network = False
 
     for svc_name, body in services.items():
         if not isinstance(body, dict):
@@ -660,6 +686,15 @@ def render_compose_job(
                 "password": str(registry_auth["password"]),
                 "server_address": str(registry_auth.get("serveraddress") or registry_auth.get("serverAddress") or ""),
             }
+        if body.get("entrypoint") is not None:
+            docker_config["entrypoint"] = _as_entrypoint(body["entrypoint"], svc_name=str(svc_name))
+        if body.get("working_dir") is not None:
+            workdir = body["working_dir"]
+            if not isinstance(workdir, str) or not workdir.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in workdir):
+                raise LumaError(f"compose service {svc_name} working_dir must be a non-empty string")
+            docker_config["work_dir"] = workdir.strip()
+        if body.get("shm_size") is not None:
+            docker_config["shm_size"] = _shm_size_bytes(body["shm_size"], svc_name=str(svc_name))
         if body.get("command") is not None:
             docker_config["args"] = _as_args(body["command"])
         if host_network:
@@ -763,6 +798,14 @@ def render_compose_job(
         resources = _resource_values((body.get("deploy") or {}).get("resources") or {})
 
         task: Dict[str, Any] = {"Name": str(svc_name), "Driver": "docker", "Config": docker_config, "Resources": resources}
+        if body.get("user") is not None:
+            raw_user = body["user"]
+            if isinstance(raw_user, bool) or not isinstance(raw_user, (str, int)):
+                raise LumaError(f"compose service {svc_name} user must be a string or integer")
+            user_value = str(raw_user).strip()
+            if not user_value or any(ord(ch) < 32 or ord(ch) == 127 for ch in user_value):
+                raise LumaError(f"compose service {svc_name} user must be a non-empty string or integer")
+            task["User"] = user_value
         if mac_network and port and exposure in HOST_PORT_EXPOSURES:
             task["Meta"] = {"luma.port-label": label}
         stop_grace_period = body.get("stop_grace_period")
@@ -816,6 +859,33 @@ def render_compose_job(
                     "Checks": [health_check],
                 }
             )
+        elif (
+            exposure == "none"
+            and health_check is not None
+            and not host_network
+            and not mac_network
+            and not target_has_mac
+            and (
+                len(services) > 1
+                or bool(override and override.port)
+                or bool(body.get("expose"))
+                or bool(body.get("ports"))
+            )
+        ):
+            internal_port = _compose_internal_port(body, override)
+            if internal_port is not None:
+                port_str = str(internal_port)
+                internal_check = {**health_check, "PortLabel": port_str, "AddressMode": "alloc"}
+                nomad_services.append(
+                    {
+                        "Name": f"{name}-{slugify(str(svc_name))}-health",
+                        "PortLabel": port_str,
+                        "AddressMode": "alloc",
+                        "Provider": "nomad",
+                        "Checks": [internal_check],
+                    }
+                )
+                needs_bridge_network = True
 
     if mac_network:
         tasks.extend(macos_compose_network_tasks(
@@ -837,7 +907,7 @@ def render_compose_job(
     # service publishes a port. Without it, an all-exposure:none multi-service
     # stack renders with no Networks block, each task gets its own loopback, and
     # inter-service connections silently fail while the deploy reports healthy.
-    if mac_network or (not host_network and (len(tasks) > 1 or reserved_ports or dynamic_ports)):
+    if mac_network or (not host_network and (len(tasks) > 1 or reserved_ports or dynamic_ports or needs_bridge_network)):
         # On Mac this only reserves host ports in Nomad. The trusted prestart
         # task publishes them using Docker's wildcard binding inside OrbStack.
         network: Dict[str, Any] = {"Mode": "host" if mac_network else "bridge"}
@@ -856,7 +926,7 @@ def render_compose_job(
         group["Networks"] = [network]
     if nomad_services:
         group["Services"] = nomad_services
-        if not service_address:
+        if any(service.get("Address") == NOMAD_TAILSCALE_SERVICE_ADDRESS for service in nomad_services):
             constraints.append(_tailscale_service_address_constraint())
 
     job = {
@@ -1495,6 +1565,11 @@ def _compose_health_check(
     if not isinstance(healthcheck, Mapping) or healthcheck.get("disable") is True:
         return None
     test = healthcheck.get("test")
+    if isinstance(test, str):
+        cleaned = test.strip()
+        if not cleaned or cleaned.upper() == "NONE":
+            return None
+        test = ["CMD-SHELL", cleaned]
     if not isinstance(test, list) or not test or str(test[0]).upper() == "NONE":
         return None
     name = f"{deployment_name}-{slugify(service_name)}"
@@ -1519,6 +1594,62 @@ def _healthcheck_url(args: List[Any]) -> str:
     text = " ".join(str(arg) for arg in args)
     match = re.search(r"https?://[^'\"\s)]+", text)
     return match.group(0) if match else ""
+
+
+def _valid_port(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if 1 <= parsed <= 65535 else None
+
+
+def _compose_internal_port(body: Mapping[str, Any], override: Any) -> int | None:
+    """Resolve a known container port for an internal (exposure: none) healthcheck."""
+    if override is not None and getattr(override, "port", None) is not None:
+        port = _valid_port(override.port)
+        if port is not None:
+            return port
+    healthcheck = body.get("healthcheck")
+    if isinstance(healthcheck, Mapping):
+        test = healthcheck.get("test")
+        args: List[Any] = []
+        if isinstance(test, str) and test.strip():
+            args = [test.strip()]
+        elif isinstance(test, list) and test:
+            args = test[1:] if str(test[0]).upper() in {"CMD", "CMD-SHELL"} else test
+        url = _healthcheck_url(args)
+        if url:
+            parsed = urllib.parse.urlparse(url)
+            try:
+                url_port = parsed.port
+            except ValueError:
+                url_port = None
+            if url_port is not None:
+                return int(url_port)
+            if parsed.scheme == "http":
+                return 80
+            if parsed.scheme == "https":
+                return 443
+    for entry in body.get("expose") or []:
+        raw = str(entry).strip().split("/", 1)[0]
+        port = _valid_port(raw)
+        if port is not None:
+            return port
+    for entry in body.get("ports") or []:
+        if isinstance(entry, Mapping):
+            port = _valid_port(entry.get("target"))
+            if port is not None:
+                return port
+            continue
+        raw = str(entry).strip().split("/", 1)[0]
+        target = raw.rsplit(":", 1)[-1]
+        port = _valid_port(target)
+        if port is not None:
+            return port
+    return None
 
 
 def _app_task(
@@ -1592,7 +1723,7 @@ def _cloudflared_task(service: ServiceSpec, *, secrets: Mapping[str, str] | None
         "Name": "cloudflared",
         "Driver": "docker",
         "Config": {
-            "image": "cloudflare/cloudflared:latest",
+            "image": CLOUDFLARED_IMAGE,
             "args": ["tunnel", "--no-autoupdate", "run"],
         },
         "Env": {"TUNNEL_TOKEN": _resolve_env_value("${" + token_env + "}", secrets=secrets, resolve_secrets=resolve_secrets)},
@@ -1715,3 +1846,36 @@ def _as_args(command: Any) -> List[str]:
         return [str(c) for c in command]
     # A shell string -> run via sh -c so quoting behaves like Compose.
     return ["sh", "-c", str(command)]
+
+
+def _as_entrypoint(entrypoint: Any, *, svc_name: str) -> List[str]:
+    if isinstance(entrypoint, list):
+        return [str(item) for item in entrypoint]
+    if isinstance(entrypoint, str):
+        try:
+            parts = shlex.split(entrypoint)
+        except ValueError as exc:
+            raise LumaError(f"compose service {svc_name} has invalid entrypoint: {exc}") from exc
+        if not parts:
+            raise LumaError(f"compose service {svc_name} entrypoint cannot be empty")
+        return parts
+    raise LumaError(f"compose service {svc_name} entrypoint must be a string or list")
+
+
+def _shm_size_bytes(value: Any, *, svc_name: str) -> int:
+    if isinstance(value, bool):
+        raise LumaError(f"compose service {svc_name} has invalid shm_size: {value!r}")
+    if isinstance(value, int):
+        if value <= 0:
+            raise LumaError(f"compose service {svc_name} shm_size must be greater than 0")
+        return value
+    text = str(value).strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGkmg]?)([Ii]?)[Bb]?", text)
+    if not m:
+        raise LumaError(f"compose service {svc_name} cannot parse shm_size value: {value!r}")
+    num = float(m.group(1))
+    if not math.isfinite(num) or num <= 0:
+        raise LumaError(f"compose service {svc_name} shm_size must be greater than 0")
+    unit = m.group(2).upper()
+    factor = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}[unit]
+    return max(1, round(num * factor))

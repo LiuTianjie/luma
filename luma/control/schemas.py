@@ -84,6 +84,21 @@ class AddonRollbackRequest(LumaRequestModel):
     releaseId: Optional[str] = Field(default=None, description="Target release identifier (defaults to previous release)")
 
 
+class AddonRegisterRequest(LumaRequestModel):
+    manifest: Optional[str] = Field(default=None, description="Inline luma.addon/v1 YAML manifest")
+    spec: Optional[Dict[str, Any]] = Field(default=None, description="Parsed luma.addon/v1 specification object")
+
+
+class AddonUnregisterRequest(LumaRequestModel):
+    pass
+
+
+class AddonRecommendPlacementRequest(LumaRequestModel):
+    region: Optional[str] = Field(default=None, description="Optional target scheduling region")
+    preset: Optional[str] = Field(default=None, description="Optional deployment preset identifier")
+    exposure: Optional[str] = Field(default=None, description="Optional traffic exposure mode")
+
+
 # ---------------------------------------------------------------------------
 # Independent Builder
 # ---------------------------------------------------------------------------

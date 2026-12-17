@@ -926,3 +926,367 @@ class FeishuTransportTest(unittest.TestCase):
                     alerting.dispatch("GET", "rules")
                     alerting.dispatch("GET", "channels")
                 self.assertEqual(schema_fn.call_count, 1)
+
+
+class GenericWebhookAlertingTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {'LUMA_CONTROL_STATE_DIR': self.temp.name, 'LUMA_ALLOW_PRIVATE_WEBHOOKS': ''})
+        self.env.start()
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self.env.stop)
+
+    def test_webhook_url_ssrf_validation_and_private_override(self):
+        valid = notifications.validate_webhook_url('https://hooks.example.com/luma')
+        self.assertEqual(valid, 'https://hooks.example.com/luma')
+
+        rejected = [
+            '',
+            'http://hooks.example.com/luma',
+            'ftp://hooks.example.com/luma',
+            'https://user:pass@hooks.example.com/luma',
+            'https://localhost/hook',
+            'https://sub.localhost/hook',
+            'https://service.local/hook',
+            'https://api.internal/hook',
+            'https://127.0.0.1/hook',
+            'https://[::1]/hook',
+            'https://10.0.0.5/hook',
+            'https://172.16.0.10/hook',
+            'https://192.168.1.10/hook',
+            'https://169.254.169.254/latest/meta-data',
+            'https://100.64.0.1/hook',
+            'https://0.0.0.0/hook',
+            # Non-canonical / integer / octal / hex / shorthand IPv4 forms
+            'https://2130706433/hook',
+            'https://127.1/hook',
+            'https://127.0.1/hook',
+            'https://0x7f000001/hook',
+            'https://0177.0.0.1/hook',
+            'https://0/hook',
+            # IPv6 mapped, 6to4, Teredo, NAT64, non-global, and zone-scoped literals
+            'https://[::ffff:127.0.0.1]/hook',
+            'https://[::ffff:10.0.0.1]/hook',
+            'https://[2002:7f00:0001::1]/hook',
+            'https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook',
+            'https://[64:ff9b::127.0.0.1]/hook',
+            'https://[64:ff9b::93.184.216.34]/hook',
+            'https://[64:ff9b:1::127.0.0.1]/hook',
+            'https://[fe80::1%25eth0]/hook',
+            'https://192.0.2.1/hook',
+        ]
+        for url in rejected:
+            with self.subTest(url=url), self.assertRaises(LumaError):
+                notifications.validate_webhook_url(url)
+
+        import ipaddress as _ipaddress
+        self.assertFalse(notifications._is_disallowed_ip(_ipaddress.ip_address('93.184.216.34')))
+        self.assertFalse(notifications._is_disallowed_ip(_ipaddress.ip_address('2606:2800:220:1:248:1893:25c8:1946')))
+        for bad_ip in (
+            '100.64.0.1',
+            '192.0.2.1',
+            '::ffff:127.0.0.1',
+            '2002:7f00:0001::1',
+            '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+            '64:ff9b::127.0.0.1',
+            '64:ff9b::93.184.216.34',
+            '64:ff9b:1::10.0.0.1',
+        ):
+            with self.subTest(bad_ip=bad_ip):
+                self.assertTrue(notifications._is_disallowed_ip(_ipaddress.ip_address(bad_ip)))
+
+        # DNS resolution to private IP (or split public+private) must be rejected at send time.
+        for dns_res in (
+            [(2, 1, 6, '', ('10.1.2.3', 443))],
+            [(2, 1, 6, '', ('93.184.216.34', 443)), (2, 1, 6, '', ('127.0.0.1', 443))],
+            [(10, 1, 6, '', ('64:ff9b::127.0.0.1', 443, 0, 0))],
+        ):
+            with patch('socket.getaddrinfo', return_value=dns_res):
+                with self.assertRaises(notifications.WebhookError) as exc:
+                    notifications.send_webhook('https://rebind.example.com/hook', '', '{"kind":"test"}', 'deliv-1')
+                self.assertEqual(exc.exception.category, 'invalid_url')
+                self.assertFalse(exc.exception.retryable)
+
+        # DNS resolution failure must FAIL CLOSED (never fall through to unchecked urlopen).
+        import socket as _socket
+        with patch('socket.getaddrinfo', side_effect=_socket.gaierror('temporary failure')), \
+             patch('urllib.request.build_opener') as build:
+            with self.assertRaises(notifications.WebhookError) as exc:
+                notifications.send_webhook('https://dns-fail.example.com/hook', '', '{"kind":"test"}', 'deliv-2')
+            self.assertEqual(exc.exception.category, 'unavailable')
+            self.assertTrue(exc.exception.retryable)
+            build.assert_not_called()
+
+        # Opt-in override allows private HTTPS targets (still rejects http:// and non-canonical numeric hosts).
+        with patch.dict(os.environ, {'LUMA_ALLOW_PRIVATE_WEBHOOKS': '1'}):
+            self.assertEqual(
+                notifications.validate_webhook_url('https://100.64.0.5:8443/hook'),
+                'https://100.64.0.5:8443/hook',
+            )
+            with self.assertRaises(LumaError):
+                notifications.validate_webhook_url('http://100.64.0.5:8443/hook')
+            with self.assertRaises(LumaError):
+                notifications.validate_webhook_url('https://2130706433/hook')
+
+    def test_webhook_pinned_ip_connect_eliminates_dns_rebinding_toctou(self):
+        import socket as _socket
+        from unittest.mock import MagicMock
+
+        fake_raw_sock = MagicMock()
+        fake_tls_sock = MagicMock()
+        sent_chunks: list[bytes] = []
+
+        def capture_sendall(data: bytes):
+            sent_chunks.append(bytes(data))
+
+        fake_tls_sock.sendall.side_effect = capture_sendall
+        fake_tls_sock.makefile.return_value = io.BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+        )
+        fake_ctx = MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls_sock
+
+        # First DNS query returns public IP; a hypothetical second DNS call would return 127.0.0.1!
+        getaddrinfo_calls = []
+
+        def rebinding_getaddrinfo(host, port, *args, **kwargs):
+            getaddrinfo_calls.append((host, port))
+            if len(getaddrinfo_calls) == 1:
+                return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, '', ('93.184.216.34', port))]
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, '', ('127.0.0.1', port))]
+
+        with patch('socket.getaddrinfo', side_effect=rebinding_getaddrinfo), \
+             patch('socket.socket', return_value=fake_raw_sock) as sock_cls, \
+             patch('ssl.create_default_context', return_value=fake_ctx):
+            notifications.send_webhook(
+                'https://hooks.example.com/alert',
+                'top-secret',
+                json.dumps({'kind': 'test', 'fallback': 'ping'}),
+                'deliv-pin-1',
+            )
+
+        # DNS MUST be queried exactly ONCE (no second lookup on connect!).
+        self.assertEqual(getaddrinfo_calls, [('hooks.example.com', 443)])
+        sock_cls.assert_called_once_with(_socket.AF_INET, _socket.SOCK_STREAM)
+        # TCP socket MUST connect directly to the validated IP, never the hostname.
+        fake_raw_sock.connect.assert_called_once_with(('93.184.216.34', 443))
+        # TLS SNI + certificate verification MUST target the original hostname.
+        fake_ctx.wrap_socket.assert_called_once_with(fake_raw_sock, server_hostname='hooks.example.com')
+        # HTTP Host header MUST carry the original hostname.
+        wire = b''.join(sent_chunks).decode('utf-8', errors='replace')
+        self.assertIn('Host: hooks.example.com\r\n', wire)
+
+    def test_webhook_hmac_signature_and_transport_error_classification(self):
+        import hashlib
+        import hmac
+        from unittest.mock import MagicMock
+
+        text = json.dumps({'kind': 'firing', 'fallback': 'disk full', 'event': {'rule': 'disk'}})
+        raw, kind = notifications.webhook_body_bytes(text, 'deliv-42')
+        self.assertEqual(kind, 'firing')
+        expected_sig = 'sha256=' + hmac.new(b'top-secret', raw, hashlib.sha256).hexdigest()
+        self.assertEqual(notifications.webhook_signature('top-secret', raw), expected_sig)
+
+        with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))]), \
+             patch('urllib.request.build_opener') as build:
+            resp = MagicMock()
+            resp.__enter__.return_value.status = 200
+            resp.__enter__.return_value.read.return_value = b'{"ok":true}'
+            build.return_value.open.return_value = resp
+            notifications.send_webhook('https://hooks.example.com/alert', 'top-secret', text, 'deliv-42')
+            req = build.return_value.open.call_args.args[0]
+            self.assertEqual(req.full_url, 'https://hooks.example.com/alert')
+            self.assertEqual(req.data, raw)
+            self.assertEqual(req.headers['X-luma-signature-256'], expected_sig)
+            self.assertEqual(req.headers['X-luma-delivery'], 'deliv-42')
+            self.assertEqual(req.headers['X-luma-event'], 'alert.firing')
+            self.assertTrue(any(isinstance(h, notifications._NoRedirect) for h in build.call_args.args))
+
+        # 503 and 429 are retryable; 400 and 302 are non-retryable.
+        for code, expected_retryable, expected_category in (
+            (429, True, 'rate_limited'),
+            (503, True, 'unavailable'),
+            (400, False, 'rejected'),
+            (302, False, 'rejected'),
+        ):
+            with self.subTest(code=code):
+                err = urllib.error.HTTPError('https://hooks.example.com/alert', code, 'Err', {}, io.BytesIO(b'err'))
+                with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))]), \
+                     patch('urllib.request.build_opener') as build:
+                    build.return_value.open.side_effect = err
+                    with self.assertRaises(notifications.WebhookError) as raised:
+                        notifications.send_webhook('https://hooks.example.com/alert', 'top-secret', text, 'deliv-42')
+                self.assertEqual(raised.exception.retryable, expected_retryable)
+                self.assertEqual(raised.exception.category, expected_category)
+                self.assertNotIn('top-secret', str(raised.exception))
+
+    def test_webhook_channel_crud_test_endpoint_and_outbox_delivery_retry(self):
+        # Default type remains feishu when omitted.
+        feishu = alerting.save_channel({'name': '飞书默认', 'appId': 'cli_1234', 'appSecret': 'sec', 'chatId': 'oc_1234'})
+        self.assertEqual(feishu['type'], 'feishu')
+
+        # Create webhook channel; raw secret must never be returned.
+        wh = alerting.save_channel({
+            'name': 'Ops Webhook',
+            'type': 'webhook',
+            'webhookUrl': 'https://hooks.example.com/luma',
+            'webhookSecret': 'my-hmac-secret',
+        })
+        self.assertEqual(wh['type'], 'webhook')
+        self.assertEqual(wh['webhookUrl'], 'https://hooks.example.com/luma')
+        self.assertTrue(wh['webhookSecretConfigured'])
+        self.assertNotIn('webhookSecret', wh)
+        self.assertNotIn('my-hmac-secret', json.dumps(wh))
+
+        # Updating without webhookSecret preserves existing secret; empty string clears it.
+        wh_updated = alerting.save_channel({
+            'id': wh['id'],
+            'name': 'Ops Webhook 2',
+            'type': 'webhook',
+            'webhookUrl': 'https://hooks.example.com/luma-v2',
+        })
+        self.assertTrue(wh_updated['webhookSecretConfigured'])
+        wh_cleared = alerting.save_channel({
+            'id': wh['id'],
+            'name': 'Ops Webhook 2',
+            'type': 'webhook',
+            'webhookUrl': 'https://hooks.example.com/luma-v2',
+            'webhookSecret': '',
+        })
+        self.assertFalse(wh_cleared['webhookSecretConfigured'])
+
+        # Restore secret for test & delivery verification.
+        alerting.save_channel({
+            'id': wh['id'],
+            'name': 'Ops Webhook 2',
+            'type': 'webhook',
+            'webhookUrl': 'https://hooks.example.com/luma-v2',
+            'webhookSecret': 'delivery-secret',
+        })
+
+        # POST /v1/alerting/channels/{id}/test enqueues a test delivery and delivers via webhook transport.
+        res = alerting.dispatch('POST', f"channels/{wh['id']}/test")
+        self.assertEqual(res['delivery']['kind'], 'test')
+        test_calls = []
+        alerting.deliver_pending(webhook_transport=lambda url, sec, txt, duuid: test_calls.append((url, sec, txt, duuid)))
+        self.assertEqual(len(test_calls), 1)
+        self.assertEqual(test_calls[0][0], 'https://hooks.example.com/luma-v2')
+        self.assertEqual(test_calls[0][1], 'delivery-secret')
+        self.assertEqual(json.loads(test_calls[0][2])['kind'], 'test')
+
+        # Rule firing enqueues outbox and retries transient 503 then succeeds.
+        alerting.save_rule({
+            'name': '磁盘告警',
+            'metric': 'node.disk',
+            'threshold': 90,
+            'forSeconds': 0,
+            'channelIds': [wh['id']],
+        }, now=1000)
+        alerting.tick({
+            'clusterId': 'test',
+            'nodes': {'node-a': {'agent': {'lastSeen': 1000, 'metricsCollectedAt': 1000, 'metrics': {'diskUsedPercent': 96}}}},
+        }, now=1000)
+
+        attempts = []
+        def flaky_webhook(url, secret, text, delivery_uuid):
+            attempts.append((url, secret, text, delivery_uuid))
+            if len(attempts) == 1:
+                raise notifications.WebhookError('unavailable', retryable=True)
+
+        alerting.deliver_pending(now=1000, webhook_transport=flaky_webhook)
+        self.assertEqual(len(attempts), 1)
+        deliveries = alerting.dispatch('GET', 'deliveries')['items']
+        self.assertEqual(deliveries[0]['status'], 'retry')
+
+        # Advance past first retry backoff (15s) -> succeeds.
+        alerting.deliver_pending(now=1020, webhook_transport=flaky_webhook)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1][0], 'https://hooks.example.com/luma-v2')
+        self.assertEqual(attempts[1][1], 'delivery-secret')
+        self.assertEqual(json.loads(attempts[1][2])['kind'], 'firing')
+        deliveries = alerting.dispatch('GET', 'deliveries')['items']
+        self.assertEqual(deliveries[0]['status'], 'sent')
+
+    def test_encrypted_action_token_and_plaintext_rolling_upgrade_fallback(self):
+        import base64
+        import hashlib
+        from pathlib import Path
+        from luma import nomad_security, secret_storage
+        from luma.control import feishu_callbacks
+        from tests.test_secret_storage import VariableStore
+
+        root = Path(self.temp.name)
+        fake = VariableStore()
+        key = {'schema': 1, 'id': 'cb-key-1', 'key': base64.b64encode(bytes(range(32))).decode()}
+        with patch.object(secret_storage, 'KEY_ROOT', root / 'keys'), \
+             patch.object(secret_storage, 'KEY_FILE', root / 'keys' / 'control-data.key'), \
+             patch.object(secret_storage, '_client', return_value=fake), \
+             patch.dict(os.environ, {'LUMA_NOMAD_SECURITY_DIR': str(root / 'runtime'), 'LUMA_SECURITY_AUDIT_FILE': ''}):
+            secret_storage._keys.clear()
+            self.addCleanup(secret_storage._keys.clear)
+            nomad_security.private_write(secret_storage.KEY_FILE, json.dumps(key))
+            fake.variables['default', secret_storage.KEY_VARIABLE] = {
+                'Namespace': 'default', 'Path': secret_storage.KEY_VARIABLE,
+                'Items': {'id': key['id'], 'key': key['key']}, 'ModifyIndex': 1,
+            }
+            nomad_security.private_write(secret_storage.profile_path(), json.dumps({
+                'schema': 1, 'format': secret_storage.FORMAT, 'keyId': key['id'], 'keyVariable': secret_storage.KEY_VARIABLE,
+            }))
+
+            ch = alerting.save_channel({
+                'name': '飞书回调', 'appId': 'cli_cb1234', 'appSecret': 'sec', 'chatId': 'oc_cb1234',
+                'cardActionsEnabled': True,
+                'callbackVerificationToken': 'verify-tok',
+                'callbackEncryptKey': 'encrypt-key-123',
+            })
+            alerting.save_rule({
+                'name': '磁盘', 'metric': 'node.disk', 'threshold': 90, 'forSeconds': 0, 'channelIds': [ch['id']],
+            }, now=2000)
+            alerting.tick({
+                'clusterId': 'test',
+                'nodes': {'node-a': {'agent': {'lastSeen': 2000, 'metricsCollectedAt': 2000, 'metrics': {'diskUsedPercent': 95}}}},
+            }, now=2000)
+            sent = []
+            alerting.deliver_pending(now=2000, transport=lambda *a: sent.append(a))
+            card = json.loads(sent[0][3])['card']
+            # Extract button token from card.
+            button_val = None
+            for elem in card['elements']:
+                if elem.get('tag') == 'action':
+                    button_val = elem['actions'][0]['value']
+                    break
+            self.assertIsNotNone(button_val)
+            raw_token = button_val['token']
+            delivery_id = button_val['deliveryId']
+
+            # Stored action_token in SQLite must be encrypted (not plaintext raw_token).
+            with database.transaction(immediate=False) as conn:
+                stored = conn.execute('SELECT action_token FROM alert_outbox WHERE id=?', (delivery_id,)).fetchone()[0]
+                self.assertNotIn(raw_token, stored)
+                self.assertTrue(secret_storage.sealed(json.loads(stored)))
+                self.assertEqual(feishu_callbacks._decode_action_token(conn, delivery_id, stored), raw_token)
+
+                # Rolling-upgrade fallback: legacy 64-hex plaintext row still decodes cleanly.
+                legacy_hex = 'a' * 64
+                self.assertEqual(feishu_callbacks._decode_action_token(conn, delivery_id, legacy_hex), legacy_hex)
+
+            # Signed Feishu callback succeeds against the encrypted action_token.
+            event_body = json.dumps({
+                'schema': '2.0',
+                'header': {'event_id': 'evt-enc-1', 'event_type': 'card.action.trigger', 'app_id': 'cli_cb1234', 'token': 'verify-tok'},
+                'event': {
+                    'host': 'im_message',
+                    'operator': {'open_id': 'ou_operator1'},
+                    'context': {'open_chat_id': 'oc_cb1234'},
+                    'action': {'tag': 'button', 'value': button_val},
+                },
+            }).encode('utf-8')
+            stamp, nonce = '2005', 'nonce-1'
+            sig = hashlib.sha256((stamp + nonce + 'encrypt-key-123').encode() + event_body).hexdigest()
+            reply = feishu_callbacks.handle(
+                'cli_cb1234',
+                event_body,
+                {'x-lark-request-timestamp': stamp, 'x-lark-request-nonce': nonce, 'x-lark-signature': sig},
+                now=2005,
+            )
+            self.assertEqual(reply['toast']['type'], 'success')

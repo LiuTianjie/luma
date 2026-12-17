@@ -64,10 +64,7 @@ jobs:
       - name: Verify Luma Observe parity, lint, and unit tests
         run: |
           python -m pip install -e ".[test]"
-          cmp -s luma/alert_sources.py observe/alert_sources.py
-          cmp -s luma/log_alert_rules.py observe/log_alert_rules.py
-          cmp -s luma/task_results.py observe/task_results.py
-          cmp -s luma/log_query_contract.py observe/log_query_contract.py
+          python scripts/sync-contracts.py --check
           python -m ruff check observe
           python -m unittest tests.test_observe tests.test_observe_access tests.test_observe_logs
           LUMA_TEST_LOGS_URL=http://127.0.0.1:9428 python -m unittest tests.test_log_query tests.test_log_filters

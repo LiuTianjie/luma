@@ -7,7 +7,8 @@ storage service. Keep mount sources unchanged when adopting older deployments:
 renaming a Docker volume is a data migration, even on the same machine.
 """
 
-from typing import Any, Iterable
+import math
+from typing import Any, Iterable, Mapping
 
 from .compose import ComposeDeploymentSpec
 from .errors import LumaError
@@ -55,15 +56,39 @@ def compose_persistent_mounts(deployment: ComposeDeploymentSpec) -> list[dict[st
     return mounts
 
 
+STORAGE_DISK_SOFT_LIMIT_PERCENT = 85.0
+
+
+def _metric_float(metrics: Any, key: str) -> float | None:
+    if not isinstance(metrics, Mapping):
+        return None
+    raw = metrics.get(key)
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
 def choose_storage_node(
     *, slug: str, requested: Iterable[str], previous: str = "", candidates: Iterable[str] = (),
     warnings: list[str] | None = None,
+    node_metrics: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     """Pick the node that owns local data.
 
     An explicit node always wins. Moving away from the previous owner does not
     move the data, so it is reported through ``warnings`` (or raised when the
     caller does not collect warnings) instead of silently ignored.
+    When ``node_metrics`` is provided for fresh placement, nodes with
+    ``diskUsedPercent < 85`` are preferred (falling back to all candidates only
+    if every candidate is at or above 85%), then ranked by
+    ``(diskAvailableBytes, memoryAvailableBytes)`` descending with a
+    deterministic node-name tie-breaker.
     """
     requested_nodes = {node for node in requested if node}
     if len(requested_nodes) > 1:
@@ -85,7 +110,27 @@ def choose_storage_node(
     available = sorted(set(candidates))
     if not available:
         raise LumaError(f"deployment {slug} requires a ready deployment node for its local persistent volumes")
-    return available[0]
+    if not node_metrics:
+        return available[0]
+    under_threshold = [
+        name
+        for name in available
+        if (used := _metric_float(node_metrics.get(name), "diskUsedPercent")) is None
+        or used < STORAGE_DISK_SOFT_LIMIT_PERCENT
+    ]
+    pool = under_threshold or available
+
+    def _rank(name: str) -> tuple[float, float, str]:
+        metrics = node_metrics.get(name)
+        disk_avail = _metric_float(metrics, "diskAvailableBytes")
+        mem_avail = _metric_float(metrics, "memoryAvailableBytes")
+        return (
+            -(disk_avail if disk_avail is not None else -1.0),
+            -(mem_avail if mem_avail is not None else -1.0),
+            name,
+        )
+
+    return min(pool, key=_rank)
 
 
 def guard_storage_sources(

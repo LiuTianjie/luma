@@ -5248,6 +5248,19 @@ def _local_storage_node_candidates(state: Dict[str, Any], region: str) -> list[s
     return candidates
 
 
+def _local_storage_node_metrics(state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, record in nodes.items():
+        if not isinstance(record, dict):
+            continue
+        agent = record.get("agent") if isinstance(record.get("agent"), dict) else {}
+        metrics = agent.get("metrics") if isinstance(agent.get("metrics"), dict) else {}
+        if metrics:
+            out[str(name)] = metrics
+    return out
+
+
 def _bind_service_local_storage(
     config: LumaConfig, state: Dict[str, Any], service: ServiceSpec, manifest: str, *, inspect_runtime: bool,
     warnings: list[str] | None = None,
@@ -5267,6 +5280,7 @@ def _bind_service_local_storage(
             config, state, service.slug, previous, inspect_runtime=inspect_runtime, expected_mounts=mounts, warnings=warnings,
         ),
         candidates=_local_storage_node_candidates(state, service.region),
+        node_metrics=_local_storage_node_metrics(state),
         warnings=warnings,
     )
     raw = _safe_yaml_mapping(manifest)
@@ -5293,6 +5307,7 @@ def _bind_compose_local_storage(
             config, state, deployment.slug, previous, inspect_runtime=inspect_runtime, warnings=warnings,
         ),
         candidates=_local_storage_node_candidates(state, region),
+        node_metrics=_local_storage_node_metrics(state),
         warnings=warnings,
     )
     services = {
@@ -5397,6 +5412,8 @@ def handle_deployment(token: str, body: Dict[str, Any], *, progress: Callable[[d
     runtime_config = _config_with_state_nodes(config, state)
     service = _load_service_manifest(manifest)
     rbac.require_app_access(service.slug, service.name)
+    if _is_system_stack(service.slug):
+        raise LumaError(f"system stack cannot be deployed via application deployment: {service.slug}")
     require_region_exposure(state, service.region, service.exposure)
     effective_engine = _require_nomad_engine(service.engine or str(body.get("engine") or config.defaults.get("engine") or "nomad"))
     _require_nomad_engine(effective_engine)
@@ -5647,6 +5664,8 @@ def handle_deployment_preview(token: str, body: Dict[str, Any]) -> Dict[str, Any
     finally:
         service_path.unlink(missing_ok=True)
     rbac.require_app_access(service.slug, service.name)
+    if _is_system_stack(service.slug):
+        raise LumaError(f"system stack cannot be deployed via application deployment: {service.slug}")
     require_region_exposure(state, service.region, service.exposure)
     effective_engine = _require_nomad_engine(service.engine or str(body.get("engine") or config.defaults.get("engine") or "nomad"))
     _require_nomad_engine(effective_engine)
@@ -7784,7 +7803,8 @@ def handle_route_sentinel(token: str, body: Dict[str, Any] | None = None) -> Dic
 
 
 def _is_system_stack(stack: str) -> bool:
-    return stack in SYSTEM_STACKS or stack.startswith("luma-storage")
+    clean = str(stack or "").strip().lower()
+    return clean in SYSTEM_STACKS or clean.startswith(("luma-storage", "traefik-node-"))
 
 
 @_serialize_deploy
@@ -7801,6 +7821,8 @@ def handle_compose_deployment(token: str, body: Dict[str, Any], *, progress: Cal
     runtime_config = _config_with_state_nodes(config, state)
     deployment = _load_compose_request(body, source_name)
     rbac.require_app_access(deployment.slug, deployment.name)
+    if _is_system_stack(deployment.slug):
+        raise LumaError(f"system stack cannot be deployed via compose deployment: {deployment.slug}")
     _require_compose_regions(state, deployment)
     previous_record = dict(_compose_deployment_record(state, deployment.slug) or {})
     _ensure_deployment_slug_available(state, "compose", deployment.slug, deployment.name)
@@ -8099,6 +8121,8 @@ def handle_compose_deployment_preview(token: str, body: Dict[str, Any]) -> Dict[
     runtime_config = _config_with_state_nodes(config, state)
     deployment = _load_compose_request(body, source_name)
     rbac.require_app_access(deployment.slug, deployment.name)
+    if _is_system_stack(deployment.slug):
+        raise LumaError(f"system stack cannot be deployed via compose deployment: {deployment.slug}")
     _require_compose_regions(state, deployment)
     deployment, body = _bind_compose_local_storage(config, state, deployment, body, inspect_runtime=False, warnings=[])
     _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))
@@ -12684,7 +12708,10 @@ def _dashboard_encode(body: bytes, content_type: str, accept_encoding: str) -> t
 
 
 def _request_id() -> str:
-    return f"req-{secrets.token_hex(6)}"
+    from ..security_audit import current_request_id
+
+    active = current_request_id()
+    return active or f"req-{secrets.token_hex(6)}"
 
 
 def _error_payload(code: str, message: str, *, request_id: str, include_error: bool = True) -> Dict[str, Any]:

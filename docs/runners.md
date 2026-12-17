@@ -105,7 +105,7 @@ docker run -d --name luma-runner --restart=on-failure --network=host \
   -v luma-runner-state:/var/lib/luma-runner \
   -e LUMA_BUILD_URL=https://build.example.com \
   -e LUMA_RUNNER_TOKEN=lbr_xxx \
-  ghcr.io/liutianjie/luma-build-runner:v0.2.76
+  ghcr.io/liutianjie/luma-build-runner:v0.2.77
 ```
 
 Docker's `on-failure` policy does not start a container after a Docker-daemon/host restart. Use `luma runner join` for host boot startup. Do not use `--restart=always` if deletion must leave the process stopped.

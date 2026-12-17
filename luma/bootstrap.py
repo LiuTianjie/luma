@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Union
 
+from . import __version__
 from .config import LumaConfig, NodeConfig
 from .cloudflare import sync_control_dns
 from .disk_hygiene import (
@@ -23,8 +24,9 @@ from .disk_hygiene import (
     journald_max_use_value,
     parse_journald_limit_state,
 )
-from .egress import ensure_mihomo_direct_domains, minimal_mihomo_config_from_url
+from .egress import configured_dns_servers, ensure_mihomo_direct_domains, minimal_mihomo_config_from_url
 from .errors import LumaError
+from .image_versions import DEFAULT_EGRESS_IMAGE, default_control_image
 from .io import dump_yaml, load_yaml
 from .local import LocalExecutor
 from .profiles import Profile
@@ -36,8 +38,7 @@ from .nomad_security import nomad_token
 ROOT = "/opt/luma"
 TRAEFIK_DNS_TOKEN_FILE = f"{ROOT}/traefik/cloudflare-dns-token"
 DEFAULT_TRAEFIK_IMAGE = "traefik:v3.6"
-DEFAULT_EGRESS_IMAGE = "metacubex/mihomo:latest"
-DEFAULT_CONTROL_IMAGE = "ghcr.io/liutianjie/luma-control:latest"
+DEFAULT_CONTROL_IMAGE = default_control_image(__version__)
 CONTROL_IMAGE_PULL_RETRY_DELAYS = (2, 4, 8, 12, 20)
 EGRESS_PROXY_URL = "http://127.0.0.1:7890"
 EGRESS_NO_PROXY = (
@@ -872,23 +873,25 @@ def _manager_secret_names(config: LumaConfig) -> list[str]:
     return sorted({"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ZONE_ID", str(config.dns.get("apiTokenEnv") or "CLOUDFLARE_API_TOKEN"), str(config.dns.get("zoneIdEnv") or "CLOUDFLARE_ZONE_ID")})
 
 
-def configure_dns(remote: Executor) -> str:
+def configure_dns(remote: Executor, *, dns_servers: list[str] | tuple[str, ...] | None = None) -> str:
     if _is_darwin(remote):
         return "DNS resolver configuration skipped on macOS"
+    servers = configured_dns_servers(dns_servers)
+    dns_line = " ".join(servers)
     remote.sudo(
         "set -euo pipefail; "
         "if command -v resolvectl >/dev/null 2>&1 && systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then "
         "install -d -m 755 /etc/systemd/resolved.conf.d; "
         "cat > /etc/systemd/resolved.conf.d/luma.conf <<'EOF'\n"
         "[Resolve]\n"
-        "DNS=223.5.5.5 119.29.29.29 1.1.1.1\n"
+        f"DNS={dns_line}\n"
         "FallbackDNS=8.8.8.8 9.9.9.9\n"
         "Domains=~.\n"
         "EOF\n"
         "systemctl restart systemd-resolved || true; "
         "iface=$(ip route show default | awk '{print $5; exit}'); "
         "if [ -n \"$iface\" ]; then "
-        "resolvectl dns \"$iface\" 223.5.5.5 119.29.29.29 1.1.1.1 || true; "
+        f"resolvectl dns \"$iface\" {dns_line} || true; "
         "resolvectl domain \"$iface\" '~.' || true; "
         "fi; "
         "fi"
@@ -925,7 +928,7 @@ def configure_journald_limit(remote: Executor) -> str:
     return f"journald limit already {max_use}"
 
 
-def install_docker(remote: Executor) -> str:
+def install_docker(remote: Executor, *, apt_mirror: str | None = None) -> str:
     if _is_darwin(remote):
         result = remote.run_result("command -v docker >/dev/null 2>&1")
         if result.code != 0:
@@ -942,6 +945,20 @@ def install_docker(remote: Executor) -> str:
         return "Docker available"
     if remote.sudo_result("command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1").code == 0:
         return "Docker available"
+    selected_mirror = str(apt_mirror if apt_mirror is not None else os.environ.get("LUMA_APT_MIRROR") or "").strip().lower()
+    mirror_rewrite = ""
+    if selected_mirror == "aliyun":
+        mirror_rewrite = (
+            "for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do "
+            "[ -f \"$file\" ] || continue; "
+            "sed -i "
+            "-e 's#http://mirrors.ivolces.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
+            "-e 's#https://mirrors.ivolces.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
+            "-e 's#http://mirrors.cloud.aliyuncs.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
+            "-e 's#https://mirrors.cloud.aliyuncs.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
+            "\"$file\"; "
+            "done; "
+        )
     remote.sudo(
         "set -euo pipefail; "
         "export DEBIAN_FRONTEND=noninteractive; "
@@ -949,16 +966,8 @@ def install_docker(remote: Executor) -> str:
         "echo 'automatic Docker installation currently supports apt-based Linux only; install Docker manually and rerun luma node join' >&2; "
         "exit 1; "
         "}; "
-        "for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do "
-        "[ -f \"$file\" ] || continue; "
-        "sed -i "
-        "-e 's#http://mirrors.ivolces.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
-        "-e 's#https://mirrors.ivolces.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
-        "-e 's#http://mirrors.cloud.aliyuncs.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
-        "-e 's#https://mirrors.cloud.aliyuncs.com/ubuntu#https://mirrors.aliyun.com/ubuntu#g' "
-        "\"$file\"; "
-        "done; "
-        "apt-get update; "
+        + mirror_rewrite
+        + "apt-get update; "
         "apt-get install -y docker.io docker-compose-v2 curl ca-certificates ufw python3-yaml; "
         "systemctl enable --now containerd || true; "
         "systemctl enable --now docker.socket || true; "
@@ -1057,6 +1066,7 @@ def configure_firewall(remote: Executor, *, http_port: int = 80, https_port: int
         "ufw allow OpenSSH",
         f"ufw allow {int(http_port)}/tcp",
         f"ufw allow {int(https_port)}/tcp",
+        "ufw allow in on tailscale0 to any port 17443 proto tcp",
         "ufw deny 7890/tcp", "ufw deny 7890/udp",
     ]
     # Retire the old Anywhere exceptions. Absence is harmless: the independent
@@ -1984,10 +1994,13 @@ def install_nomad_node(
         def _install_cni() -> str:
             # Bridge mode (Linux) requires CNI plugins + bridge netfilter.
             cni_url = nomad_node.cni_plugins_url(arch)
+            cni_sha256 = nomad_node.cni_plugins_sha256(arch)
             remote.sudo(
                 "set -e; if [ ! -f /opt/cni/bin/bridge ]; then mkdir -p /opt/cni/bin; "
                 "work=$(mktemp -d /tmp/luma-cni-install.XXXXXX); trap 'rm -rf \"$work\"' EXIT; "
-                f"{proxy}curl --proto '=https' --tlsv1.2 -fsSL {shlex.quote(cni_url)} -o \"$work/cni.tgz\"; tar -C /opt/cni/bin -xzf \"$work/cni.tgz\"; fi; "
+                f"{proxy}curl --proto '=https' --tlsv1.2 -fsSL {shlex.quote(cni_url)} -o \"$work/cni.tgz\"; "
+                f"printf '%s  %s\\n' {shlex.quote(cni_sha256)} \"$work/cni.tgz\" | sha256sum -c -; "
+                "tar -C /opt/cni/bin -xzf \"$work/cni.tgz\"; fi; "
                 "modprobe bridge; modprobe br_netfilter; "
                 "printf '%s\\n' bridge br_netfilter > /etc/modules-load.d/luma-nomad-cni.conf; "
                 "printf '%s\\n' 'net.bridge.bridge-nf-call-iptables=1' 'net.bridge.bridge-nf-call-ip6tables=1' > /etc/sysctl.d/99-luma-nomad-cni.conf; "

@@ -16,6 +16,17 @@ from .service import VALID_EXPOSURES, parse_redirect_from, slugify, tcp_entrypoi
 
 
 VALID_ACCESS_MODES = {"ReadWriteOnce"}
+UNIMPLEMENTED_COMPOSE_DIRECTIVES = (
+    "depends_on",
+    "tmpfs",
+    "cap_add",
+    "devices",
+    "ulimits",
+    "logging",
+    "env_file",
+    "networks",
+    "labels",
+)
 
 
 @dataclass(frozen=True)
@@ -261,6 +272,13 @@ def validate_compose_deployment_data(
                 raise LumaError(
                     f"compose service {service_name} requires image; direct compose deploy does not build images. "
                     "Use luma compose validate --import-mode for repository import checks."
+                )
+        for directive in UNIMPLEMENTED_COMPOSE_DIRECTIVES:
+            value = service.get(directive)
+            if value is not None and value != [] and value != {} and value != "":
+                warnings.append(
+                    f"compose service {service_name} declares unsupported directive '{directive}'; "
+                    "it is not applied by Luma Nomad rendering"
                 )
     for service_name in services:
         if service_name not in compose_services:

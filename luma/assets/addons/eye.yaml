@@ -15,6 +15,7 @@ auth:
   cliAuth: control-token
   controlUrlEnv: LUMA_CONTROL_URL
   publicUrlEnv: LUMA_EYE_PUBLIC_URL
+  urlOverrideEnv: LUMA_EYE_URL
 ui:
   icon: eye
   openMode: external
@@ -22,6 +23,23 @@ ui:
   healthPath: /healthz
 uiCapabilities:
   - eye.rum
+capabilityMeta:
+  eye.rum:
+    en: Product analytics, Sentry-compatible crash tracking, SourceMaps, and per-app RUM cards in the Dashboard.
+    zh: 提供前端埋点分析、兼容 Sentry 的异常监控、SourceMap 还原与控制台应用级 RUM 卡片。
+placement:
+  subdomainPrefix: eye
+  regionStrategy: any
+  nodeStrategy: max-memory
+  pinReason:
+    en: ClickHouse and Eye use local stateful volumes (eye-data, clickhouse-data) and must stay pinned to one node.
+    zh: ClickHouse 与 Eye 使用本地有状态数据卷（eye-data、clickhouse-data），必须固定到单台节点。
+  byPreset:
+    node-edge:
+      regionStrategy: public-ingress
+      nodeStrategy: public-ingress
+sourceBuild:
+  useSourceCompose: false
 requirements:
   minMemoryMb: 2048
   recommendedMemoryMb: 3584
@@ -36,8 +54,8 @@ requirements:
     en: Runs Eye + ClickHouse with local stateful volumes (eye-data, clickhouse-data) and must be pinned to a single node (~1.5 GiB RAM in node-edge mode, ~3.5 GiB in all-in-one mode).
     zh: 包含 Eye 与 ClickHouse 本地有状态卷（eye-data、clickhouse-data），必须固定到单台节点（node-edge 模式约需 1.5 GiB，单机一体模式建议 3.5 GiB）。
 defaultImages:
-  eye: ghcr.io/liutianjie/luma-eye:latest
-  clickhouse: ghcr.io/liutianjie/luma-eye-clickhouse:latest
+  eye: ghcr.io/liutianjie/luma-eye:v0.3.0
+  clickhouse: ghcr.io/liutianjie/luma-eye-clickhouse:v0.3.0
 presets:
   - id: all-in-one
     label:
@@ -59,6 +77,8 @@ presets:
     defaultRegion: global
     defaultExposure: node-edge
     defaultNode: ""
+    inferWhen:
+      exposure: node-edge
 configSchema:
   - key: domain
     type: domain
@@ -132,6 +152,7 @@ configSchema:
     tier: advanced
     required: false
     default: ""
+    defaultFrom: originSuffixes
     env: LUMA_EYE_AUTO_ORIGIN_SUFFIXES
     placeholder: .example.com,localhost,127.0.0.1
     label:
@@ -196,3 +217,138 @@ autoSecrets:
     format: hex
     prefix: eye_auto_
     description: Shared key for auto-provisioning new projects from trusted origin suffixes.
+render:
+  mode: declarative
+  composeFilename: docker-compose.yml
+  requiredConfig:
+    - domain
+    - node
+  derivedVars:
+    publicUrl: publicUrl
+    controlUrl: controlUrl
+    originSuffixes: originSuffixes
+  volumes:
+    eye-data:
+      initialize: empty
+    clickhouse-data:
+      initialize: empty
+  services:
+    eye:
+      sidecar:
+        node: "{node}"
+        exposure: "{exposure}"
+        domain: "{domain}"
+        port: 8090
+        replicas: 1
+        cdn: "{cdn}"
+      image:
+        localFallback: luma-eye:local
+        requirePinned: true
+      restart: unless-stopped
+      depends_on:
+        clickhouse:
+          condition: service_healthy
+      env:
+        LUMA_EYE_MODE: all
+        LUMA_EYE_LISTEN: ":8090"
+        LUMA_EYE_DATA_DIR: /var/lib/luma-eye
+        LUMA_EYE_PUBLIC_URL: "{publicUrl}"
+        LUMA_CONTROL_URL: "{controlUrl}"
+        LUMA_ADDON_ID: "{addonId}"
+        LUMA_EYE_ADMIN_TOKEN:
+          secret: LUMA_EYE_ADMIN_TOKEN
+        LUMA_EYE_RELAY_SECRET:
+          secret: LUMA_EYE_RELAY_SECRET
+        LUMA_EYE_AUTO_KEY:
+          secret: LUMA_EYE_AUTO_KEY
+        LUMA_EYE_AUTO_ORIGIN_SUFFIXES: "{originSuffixes}"
+        LUMA_EYE_FEISHU_WEBHOOK:
+          secret: LUMA_EYE_FEISHU_WEBHOOK
+        LUMA_EYE_RETENTION_DAYS: "{retentionDays}"
+        LUMA_EYE_MAX_STORAGE_GB: "{maxStorageGb}"
+        LUMA_EYE_QUEUE_CAP: "32768"
+        LUMA_EYE_CLICKHOUSE_URL: http://clickhouse:8123
+        LUMA_EYE_CLICKHOUSE_DB: luma_eye
+        LUMA_EYE_CLICKHOUSE_USER: default
+        LUMA_EYE_CLICKHOUSE_PASSWORD: ""
+        GOMEMLIMIT: 512MiB
+      volumes:
+        - eye-data:/var/lib/luma-eye
+      healthcheck:
+        test:
+          - CMD
+          - luma-eye
+          - healthcheck
+          - --url
+          - http://127.0.0.1:8090/healthz
+        interval: 15s
+        timeout: 5s
+        start_period: 20s
+        retries: 5
+      deploy:
+        resources:
+          reservations:
+            cpus: "0.20"
+            memory: 128M
+          limits:
+            memory: 768M
+      sourceBuild:
+        context: "."
+        dockerfile: Dockerfile
+      presetOverrides:
+        node-edge:
+          env:
+            LUMA_EYE_QUEUE_CAP: "8192"
+            GOMEMLIMIT: 280MiB
+          deploy:
+            resources:
+              reservations:
+                cpus: "0.15"
+                memory: 128M
+              limits:
+                memory: 384M
+    clickhouse:
+      sidecar:
+        node: "{node}"
+        exposure: none
+        replicas: 1
+      image:
+        fallback: clickhouse/clickhouse-server:24.8-alpine
+        requirePinned: false
+      restart: unless-stopped
+      env:
+        CLICKHOUSE_DB: luma_eye
+        CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      volumes:
+        - clickhouse-data:/var/lib/clickhouse
+      healthcheck:
+        test:
+          - CMD
+          - wget
+          - -qO-
+          - http://127.0.0.1:8123/ping
+        interval: 10s
+        timeout: 5s
+        start_period: 20s
+        retries: 10
+      deploy:
+        resources:
+          reservations:
+            cpus: "0.25"
+            memory: 512M
+          limits:
+            memory: 2560M
+      sourceBuild:
+        context: deploy/node-edge
+        dockerfile: Dockerfile.clickhouse
+      presetOverrides:
+        node-edge:
+          image:
+            localFallback: luma-eye-clickhouse:local
+          deploy:
+            resources:
+              reservations:
+                cpus: "0.25"
+                memory: 384M
+              limits:
+                memory: 1024M

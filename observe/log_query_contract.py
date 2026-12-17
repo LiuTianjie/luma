@@ -1,3 +1,5 @@
+# AUTO-GENERATED FROM luma/contracts/log_query_contract.py — DO NOT EDIT
+# Run `python scripts/sync-contracts.py --write` to regenerate.
 """Version 1 log search wire format. Observe, not Control, defines the modes."""
 from __future__ import annotations
 

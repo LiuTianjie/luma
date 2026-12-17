@@ -105,7 +105,7 @@ docker run -d --name luma-runner --restart=on-failure --network=host \
   -v luma-runner-state:/var/lib/luma-runner \
   -e LUMA_BUILD_URL=https://build.example.com \
   -e LUMA_RUNNER_TOKEN=lbr_xxx \
-  ghcr.io/liutianjie/luma-build-runner:v0.2.76
+  ghcr.io/liutianjie/luma-build-runner:v0.2.77
 ```
 
 Docker 的 `on-failure` 策略不会在 Docker 引擎或主机重启后自动启动容器。需要主机开机自启时使用 `luma runner join`。如果要求删除后进程保持停止，不要使用 `--restart=always`。

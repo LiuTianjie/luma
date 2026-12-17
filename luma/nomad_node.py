@@ -20,6 +20,10 @@ from .nomad_security import NOMAD_VERSION, NOMAD_SHA256, mesh_ip, rpc_host
 from .nomad_firewall import GUARD
 
 CNI_PLUGINS_VERSION = "1.6.2"
+CNI_PLUGINS_SHA256 = {
+    "linux_amd64": "b8e811578fb66023f90d2e238d80cec3bdfca4b44049af74c374d4fae0f9c090",
+    "linux_arm64": "01e0e22acc7f7004e4588c1fe1871cc86d7ab562cd858e1761c4641d89ebfaa4",
+}
 
 # Heuristic clock for Apple Silicon. Nomad's CPU fingerprint reports a garbage
 # total (~28 MHz) on M-series because it misreads the perf/efficiency core
@@ -242,6 +246,14 @@ def cni_plugins_url(arch: str) -> str:
         "https://github.com/containernetworking/plugins/releases/download/"
         f"v{CNI_PLUGINS_VERSION}/cni-plugins-{plat}-v{CNI_PLUGINS_VERSION}.tgz"
     )
+
+
+def cni_plugins_sha256(arch: str) -> str:
+    plat = f"linux_{_nomad_arch(arch)}"
+    digest = CNI_PLUGINS_SHA256.get(plat)
+    if not digest:
+        raise LumaError(f"unsupported architecture for CNI plugins checksum: {arch!r}")
+    return digest
 
 
 def _nomad_arch(arch: str) -> str:

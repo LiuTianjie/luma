@@ -4,7 +4,31 @@ export type AlertTab = "alerts" | "rules" | "notifications";
 export type AlertPreset = { metric: string; name: string; description: string; threshold: number; forSeconds: number; unit: string; requiresCapability?: string };
 export type LogQuery = { mode?: "lines" | "task_failures"; windowSeconds: number; task?: string; contains?: string; exclude?: string; field?: string; equals?: string };
 export type AlertRule = { taskQuery?: { service: string; taskName?: string; framework?: "taskiq" | "celery"; windowSeconds?: number }; logQuery?: LogQuery; id: string; name: string; metric: string; target: string; threshold: number; forSeconds: number; severity: "warning" | "critical"; channelIds: string[]; enabled: boolean; repeatSeconds: number; noData: "keep" | "alert"; silencedUntil?: number };
-export type AlertChannel = { id: string; name: string; type: "feishu"; enabled: boolean; appId: string; chatId: string; appSecretConfigured: boolean; cardActionsEnabled?: boolean; callbackPath?: string };
+export type AlertChannelType = "feishu" | "webhook";
+export type FeishuAlertChannel = {
+  id: string;
+  name: string;
+  type: "feishu";
+  enabled: boolean;
+  appId: string;
+  chatId: string;
+  appSecretConfigured: boolean;
+  cardActionsEnabled?: boolean;
+  callbackPath?: string;
+  createdAt?: number;
+  updatedAt?: number;
+};
+export type WebhookAlertChannel = {
+  id: string;
+  name: string;
+  type: "webhook";
+  enabled: boolean;
+  webhookUrl: string;
+  webhookSecretConfigured: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+};
+export type AlertChannel = FeishuAlertChannel | WebhookAlertChannel;
 export type AlertSource = { key: string; kind: "task" | "service" | "target"; name: string; count: number };
 export type AlertSourceSilence = { ruleId: string; ruleName: string; target: string; sourceKey: string; kind: AlertSource["kind"]; name: string; until: number };
 export type AlertIncidentDetail = { incident: AlertIncident; events: AlertEvent[]; sources?: AlertSource[]; sourceSilences?: Record<string, number> };
@@ -66,6 +90,33 @@ export function channelRequest(id: string, name: string, enabled: boolean, appId
   if (!appId.trim() || !chatId.trim()) throw new Error("App ID and chat ID are required / 请填写 App ID 和群聊 ID");
   if (!id && !appSecret.trim()) throw new Error("App Secret is required / 请填写 App Secret");
   return { id: id || undefined, name: name.trim() || "飞书告警", type: "feishu" as const, enabled, appId: appId.trim(), chatId: chatId.trim(), ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}) };
+}
+
+export function webhookChannelRequest(id: string, name: string, enabled: boolean, webhookUrl: string, webhookSecret: string) {
+  const url = webhookUrl.trim();
+  if (!url) throw new Error("Webhook URL is required / 请填写 Webhook URL");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Webhook URL must be a valid https:// URL / Webhook URL 须为有效的 https:// 地址");
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error("Webhook URL must use https:// / Webhook URL 须使用 https://");
+  }
+  return {
+    id: id || undefined,
+    name: name.trim() || "Webhook 告警",
+    type: "webhook" as const,
+    enabled,
+    webhookUrl: url,
+    ...(webhookSecret.trim() ? { webhookSecret: webhookSecret.trim() } : {}),
+  };
+}
+
+export function alertChannelTypeLabel(type: string, zh: boolean): string {
+  if (type === "webhook") return zh ? "通用 Webhook" : "Webhook";
+  return zh ? "飞书应用机器人" : "Feishu Bot";
 }
 
 export function mergeAlertPages<T extends { id: string | number }>(previous: T[], next: T[]): T[] {

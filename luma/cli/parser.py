@@ -905,6 +905,19 @@ def _add_cluster_commands(sub: argparse._SubParsersAction) -> None:
     manager_ip.add_argument("--new", dest="new_ip", required=True, help="New public IPv4 address")
     manager_ip.add_argument("--domain", required=True, help="Control hostname, without scheme")
     manager_ip.add_argument("--dry-run", action="store_true", help="Show the recovery plan without changing anything")
+    manager_backup = _command(manager_sub, "backup", "Create a consistent local backup archive of Control SQLite state")
+    manager_backup.add_argument("output", type=Path, help="Destination .tar.gz path outside the Control state directory")
+    _add_output_arguments(manager_backup)
+    manager_restore = _command(manager_sub, "restore", "Restore a Control backup archive into a new directory")
+    manager_restore.add_argument("archive", type=Path, help="Backup .tar.gz archive created by 'luma manager backup'")
+    manager_restore.add_argument("--destination", type=Path, required=True, help="New non-existent target directory for restored state")
+    _add_output_arguments(manager_restore)
+    manager_db_check = _command(manager_sub, "db-check", "Run SQLite integrity check on the local Control database")
+    manager_db_check.add_argument("--database", type=Path, default=None, help="Optional alternate SQLite database file to check")
+    _add_output_arguments(manager_db_check)
+    manager_db_status = _command(manager_sub, "db-status", "Inspect local Control SQLite schema, size, and table counts")
+    manager_db_status.add_argument("--database", type=Path, default=None, help="Optional alternate SQLite database file to inspect")
+    _add_output_arguments(manager_db_status)
 
 
 def _add_legacy_engine_argument(parser: argparse.ArgumentParser) -> None:

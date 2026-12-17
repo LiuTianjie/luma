@@ -8,13 +8,14 @@ import urllib.request
 from ..log_alert_rules import MAX_AGE, MAX_RULES, bounded_samples, fingerprint, normalize
 from ..errors import LumaError
 from ..alert_sources import MAX_EXCHANGE_BYTES, bounded_sources
+from .observe_endpoints import log_alerts_url
 
 
 def request(path, body):
     raw = json.dumps(body, ensure_ascii=False).encode()
     if len(raw) > MAX_EXCHANGE_BYTES:
         return {}
-    req = urllib.request.Request('http://127.0.0.1:9109/'+path, data=raw,
+    req = urllib.request.Request(log_alerts_url() + '/' + path, data=raw,
                                  headers={'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=0.5) as response:

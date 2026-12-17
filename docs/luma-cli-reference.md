@@ -2126,16 +2126,18 @@ Manage official and custom Luma addons with unified Luma Control SSO, automatic 
 generation, hot-swappable Dashboard bundles, and schema-driven configuration.
 
 arguments:
-  -h, --help   show this help message and exit
+  -h, --help    show this help message and exit
 
 arguments:
   <command>
-    list       List available addons, install status and SSO endpoints
-    show       Show detailed configuration, secrets status and schema for an addon
-    configure  Configure addon settings and auto-generate missing internal secrets
-    install    Configure and deploy an addon (or hot-swap a static-bundle addon)
-    rollback   Roll back a static-bundle addon (such as dashboard) to a previous release
-    uninstall  Remove an optional addon deployment and revoke its Control SSO sessions
+    list        List available addons, install status and SSO endpoints
+    show        Show detailed configuration, secrets status and schema for an addon
+    configure   Configure addon settings and auto-generate missing internal secrets
+    install     Configure and deploy an addon (or hot-swap a static-bundle addon)
+    rollback    Roll back a static-bundle addon (such as dashboard) to a previous release
+    uninstall   Remove an optional addon deployment and revoke its Control SSO sessions
+    register    Register a custom luma.addon/v1 plugin manifest on Control
+    unregister  Unregister a custom plugin from Control (must be uninstalled first)
 
 Examples:
   luma addon list
@@ -2321,6 +2323,57 @@ arguments:
   -h, --help                  show this help message and exit
   --purge-secrets             Also delete scoped secrets stored for this addon
   --delete-storage            Also delete removable storage volumes (data loss)
+  --yes, -y                   Confirm without prompting
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma addon register`
+
+```text
+usage: luma addon register [-h] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] manifest
+
+Register a custom luma.addon/v1 plugin manifest on Control
+
+arguments:
+  manifest                    Path to a luma.addon/v1 YAML file (or '-' for stdin)
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+
+arguments:
+  --control-context CONTROL_CONTEXT
+                              Use this saved login without switching to it
+  --control-url CONTROL_URL   Control URL to use instead of the current login
+  --token TOKEN               Management token for --control-url (or set LUMA_DEPLOY_TOKEN)
+  --insecure                  Skip TLS verification for Control
+  --resolve-ip RESOLVE_IP     Connect to this IP while keeping the Control hostname as Host
+```
+
+## `luma addon unregister`
+
+```text
+usage: luma addon unregister [-h] [--yes] [--control-context CONTROL_CONTEXT] [--control-url CONTROL_URL] [--token TOKEN] [--insecure] [--resolve-ip RESOLVE_IP] [--format {text,json,ndjson}] [--quiet] addon
+
+Unregister a custom plugin from Control (must be uninstalled first)
+
+arguments:
+  addon                       Custom addon identifier
+
+arguments:
+  -h, --help                  show this help message and exit
   --yes, -y                   Confirm without prompting
   --format {text,json,ndjson}
                               Output format (default: text)
@@ -4266,6 +4319,10 @@ arguments:
     egress      Install or refresh the egress proxy (needs EGRESS_SUBSCRIPTION_URL)
     cloudflare  Point the cluster config at a Cloudflare zone
     ip-change   Recover Control after the manager's public IPv4 address changes
+    backup      Create a consistent local backup archive of Control SQLite state
+    restore     Restore a Control backup archive into a new directory
+    db-check    Run SQLite integrity check on the local Control database
+    db-status   Inspect local Control SQLite schema, size, and table counts
 ```
 
 ## `luma manager egress`
@@ -4306,13 +4363,78 @@ arguments:
   --dry-run        Show the recovery plan without changing anything
 ```
 
+## `luma manager backup`
+
+```text
+usage: luma manager backup [-h] [--format {text,json,ndjson}] [--quiet] output
+
+Create a consistent local backup archive of Control SQLite state
+
+arguments:
+  output                      Destination .tar.gz path outside the Control state directory
+
+arguments:
+  -h, --help                  show this help message and exit
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+```
+
+## `luma manager restore`
+
+```text
+usage: luma manager restore [-h] --destination DESTINATION [--format {text,json,ndjson}] [--quiet] archive
+
+Restore a Control backup archive into a new directory
+
+arguments:
+  archive                     Backup .tar.gz archive created by 'luma manager backup'
+
+arguments:
+  -h, --help                  show this help message and exit
+  --destination DESTINATION   New non-existent target directory for restored state
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+```
+
+## `luma manager db-check`
+
+```text
+usage: luma manager db-check [-h] [--database DATABASE] [--format {text,json,ndjson}] [--quiet]
+
+Run SQLite integrity check on the local Control database
+
+arguments:
+  -h, --help                  show this help message and exit
+  --database DATABASE         Optional alternate SQLite database file to check
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+```
+
+## `luma manager db-status`
+
+```text
+usage: luma manager db-status [-h] [--database DATABASE] [--format {text,json,ndjson}] [--quiet]
+
+Inspect local Control SQLite schema, size, and table counts
+
+arguments:
+  -h, --help                  show this help message and exit
+  --database DATABASE         Optional alternate SQLite database file to inspect
+  --format {text,json,ndjson}
+                              Output format (default: text)
+  --quiet                     Only print the final result or error
+```
+
 ## `luma security`
 
 ```text
-usage: luma security [-h] {plan,review-job,prepare-acl,activate-acl,verify-acl,rotate,revoke,prepare-node,apply-node} ...
+usage: luma security [-h] {plan,review-job,prepare-acl,activate-acl,verify-acl,rotate,revoke,prepare-node,apply-node,rotate-storage-key} ...
 
 arguments:
-  {plan,review-job,prepare-acl,activate-acl,verify-acl,rotate,revoke,prepare-node,apply-node}
+  {plan,review-job,prepare-acl,activate-acl,verify-acl,rotate,revoke,prepare-node,apply-node,rotate-storage-key}
     plan                Read Nomad versions, ACL state, peers and host-access requirements
     review-job          Create a grant for one exact, reviewed Nomad job specification
     prepare-acl         Create private credentials and policies offline; does not enable ACL
@@ -4323,6 +4445,8 @@ arguments:
     prepare-node        Write a reviewable node config/firewall bundle without changing the host
     apply-node          Apply a reviewed node bundle, preserving backups and restarting only this
                         node
+    rotate-storage-key  Rotate the encrypted Control storage key while retaining retired keys for
+                        decryption
 
 arguments:
   -h, --help            show this help message and exit
@@ -4475,4 +4599,13 @@ arguments:
   --bundle BUNDLE       Reviewed private node bundle to apply
   --expected-sha256 EXPECTED_SHA256
                         SHA-256 of the exact reviewed bundle
+```
+
+## `luma security rotate-storage-key`
+
+```text
+usage: luma security rotate-storage-key [-h]
+
+arguments:
+  -h, --help  show this help message and exit
 ```

@@ -24,6 +24,104 @@ from .command_session import CommandSession
 
 DIRECT_PORT = 17443
 TICKET_SECONDS = 20
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _cgnat_ipv4(value: str) -> str | None:
+    try:
+        addr = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT:
+        return str(addr)
+    return None
+
+
+def _tailscale_cli_ipv4() -> str | None:
+    """Ask the local Tailscale daemon directly for its canonical IPv4 address."""
+    try:
+        output = subprocess.check_output(
+            ["tailscale", "ip", "-4"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in output.splitlines():
+        found = _cgnat_ipv4(line)
+        if found:
+            return found
+    return None
+
+
+def _tailscale_interface_ipv4() -> str | None:
+    """Prefer interfaces explicitly named ``tailscale*`` or ``utun*`` carrying a 100.64.0.0/10 IPv4."""
+    tailscale_hits: list[str] = []
+    utun_hits: list[str] = []
+    try:
+        if platform.system() == "Darwin":
+            output = subprocess.check_output(["/sbin/ifconfig"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+            current_iface = ""
+            for line in output.splitlines():
+                if line and not line[0].isspace():
+                    current_iface = line.split(":", 1)[0].strip().lower()
+                    continue
+                if current_iface.startswith(("tailscale", "utun")):
+                    match = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)\b", line)
+                    if match:
+                        found = _cgnat_ipv4(match.group(1))
+                        if found:
+                            if current_iface.startswith("tailscale"):
+                                tailscale_hits.append(found)
+                            else:
+                                utun_hits.append(found)
+        else:
+            output = subprocess.check_output(
+                ["ip", "-j", "address", "show"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            for item in json.loads(output):
+                ifname = str(item.get("ifname") or "").strip().lower()
+                if not ifname.startswith(("tailscale", "utun")):
+                    continue
+                for entry in item.get("addr_info", []):
+                    if entry.get("family") == "inet":
+                        found = _cgnat_ipv4(str(entry.get("local") or ""))
+                        if found:
+                            if ifname.startswith("tailscale"):
+                                tailscale_hits.append(found)
+                            else:
+                                utun_hits.append(found)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    if tailscale_hits:
+        return tailscale_hits[0]
+    if utun_hits:
+        return utun_hits[0]
+    return None
+
+
+def _tailscale_ipv4() -> str | None:
+    return _tailscale_cli_ipv4() or _tailscale_interface_ipv4()
+
+
+def default_listen_host(addresses: list[str] | None = None) -> str:
+    """Prefer the local Tailscale CGNAT IPv4 address so direct terminals stay on the mesh."""
+    if addresses is None:
+        explicit = _tailscale_ipv4()
+        if explicit:
+            return explicit
+        candidates = local_addresses()
+    else:
+        candidates = addresses
+    for host in candidates:
+        found = _cgnat_ipv4(host)
+        if found:
+            return found
+    return "0.0.0.0"
 
 
 def direct_url(host: str, port: int) -> str:
@@ -101,7 +199,11 @@ class DirectTerminals:
         if self.config.get("enabled", True) is False:
             return
         self.port = int(self.config.get("port", DIRECT_PORT))
-        host = str(self.config.get("listenHost", "0.0.0.0"))
+        configured_host = self.config.get("listenHost")
+        if configured_host is not None and str(configured_host).strip():
+            host = str(configured_host).strip()
+        else:
+            host = await asyncio.to_thread(default_listen_host)
         self.directory = tempfile.TemporaryDirectory(prefix="luma-terminal-tls-")
         try:
             tls, self.fingerprint = await asyncio.to_thread(_server_tls, Path(self.directory.name))

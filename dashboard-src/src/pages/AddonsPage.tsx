@@ -12,6 +12,7 @@ import {
   KeyRound,
   LayoutDashboard,
   Package,
+  Plus,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -50,7 +51,8 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { apiGet, apiPost, authHeaders, consumeNdjson } from "../apiClient";
+import { Textarea } from "@/components/ui/textarea";
+import { ApiError, apiGet, apiPost, authHeaders, consumeNdjson } from "../apiClient";
 import { BuilderRunnerOnboardingCard } from "../components/BuilderRunnerOnboardingCard";
 import { fetchBuilderStatus, type BuilderStatus } from "../deploy/deployApi";
 import { useRouter, useSearchParams } from "../router";
@@ -101,7 +103,19 @@ type AddonRequirements = {
   byPreset?: Record<string, { minMemoryMb?: number; recommendedMemoryMb?: number; minCpu?: number }>;
 };
 
-type AddonNodeDetail = {
+export type AddonPlacement = {
+  subdomainPrefix?: string;
+  regionStrategy?: "manager" | "public-ingress" | "any" | string;
+  nodeStrategy?: "manager" | "public-ingress" | "max-memory" | string;
+  pinReason?: LocalizedText;
+  byPreset?: Record<string, { regionStrategy?: string; nodeStrategy?: string }>;
+};
+
+export type AddonIntegrations = {
+  credentialReuse?: string[];
+};
+
+export type AddonNodeDetail = {
   name: string;
   displayName: string;
   region: string;
@@ -112,6 +126,14 @@ type AddonNodeDetail = {
   memoryAvailableMb: number;
   cpuCount: number;
   publicIngressReady: boolean;
+  diskUsedPercent?: number;
+};
+
+type RecommendPlacementResponse = {
+  recommendedNode?: string;
+  recommendedRegion?: string;
+  nodes?: AddonNodeDetail[];
+  requirements?: AddonRequirements;
 };
 
 type DashboardBundleRelease = {
@@ -134,10 +156,11 @@ type DashboardBundleStatus = {
   releases: DashboardBundleRelease[];
 };
 
-type AddonItem = {
+export type AddonItem = {
   id: string;
   name: string;
   kind?: "compose" | "static-bundle" | string;
+  source?: "official" | "local" | "custom";
   required?: boolean;
   category: string;
   description: LocalizedText;
@@ -154,6 +177,7 @@ type AddonItem = {
   auth: {
     mode: "control-sso" | "forward-auth" | "builtin" | "none" | string;
     cliAuth?: string;
+    consolePath?: string;
     controlUrlEnv?: string;
     needsControlDeployToken?: boolean;
   };
@@ -164,6 +188,9 @@ type AddonItem = {
     dashboardPath?: string;
   };
   uiCapabilities?: string[];
+  capabilityMeta?: Record<string, LocalizedText>;
+  placement?: AddonPlacement;
+  integrations?: AddonIntegrations;
   requirements?: AddonRequirements;
   effectiveRequirements?: AddonRequirements;
   defaultImages?: Record<string, string>;
@@ -233,29 +260,141 @@ export function resolveEffectiveRequirements(addon: AddonItem, presetId: string)
   };
 }
 
+const DISK_PRESSURE_THRESHOLD = 85;
+
+export function resolveNodeStrategy(opts: {
+  presetId?: string;
+  exposure?: string;
+  placement?: AddonPlacement;
+  pinPolicy?: string;
+}): "public-ingress" | "manager" | "max-memory" {
+  const presetStrategy = opts.presetId ? opts.placement?.byPreset?.[opts.presetId]?.nodeStrategy : undefined;
+  const declared = presetStrategy || opts.placement?.nodeStrategy;
+  if (declared === "public-ingress" || declared === "manager") {
+    return declared;
+  }
+  if (opts.exposure === "node-edge") return "public-ingress";
+  if (declared === "max-memory") return "max-memory";
+  if (opts.pinPolicy === "manager") return "manager";
+  return "max-memory";
+}
+
+export function resolveRegionStrategy(opts: {
+  presetId?: string;
+  exposure?: string;
+  placement?: AddonPlacement;
+}): "public-ingress" | "manager" | "any" {
+  const presetStrategy = opts.presetId ? opts.placement?.byPreset?.[opts.presetId]?.regionStrategy : undefined;
+  const declared = presetStrategy || opts.placement?.regionStrategy;
+  if (declared === "public-ingress" || declared === "manager" || declared === "any") {
+    return declared;
+  }
+  if (opts.exposure === "node-edge") return "public-ingress";
+  return "any";
+}
+
+function isDiskPressured(node: AddonNodeDetail): boolean {
+  return typeof node.diskUsedPercent === "number" && Number.isFinite(node.diskUsedPercent) && node.diskUsedPercent >= DISK_PRESSURE_THRESHOLD;
+}
+
 export function sortNodesForAddon(
   nodes: AddonNodeDetail[],
-  opts: { addonId: string; presetId: string; exposure: string; managerNode: string },
+  opts: {
+    addonId?: string;
+    presetId?: string;
+    exposure?: string;
+    managerNode?: string;
+    placement?: AddonPlacement;
+    pinPolicy?: string;
+  },
 ): AddonNodeDetail[] {
-  const preferIngress = opts.addonId === "eye" && (opts.presetId === "node-edge" || opts.exposure === "node-edge");
+  const strategy = resolveNodeStrategy(opts);
+  const preferIngress = strategy === "public-ingress";
+  const preferManager = strategy === "manager";
+  const isMgr = (n: AddonNodeDetail) => Boolean(n.isManager || (opts.managerNode && n.name === opts.managerNode));
   return [...nodes].sort((a, b) => {
     if (a.ready !== b.ready) return a.ready ? -1 : 1;
+    const aDiskHigh = isDiskPressured(a);
+    const bDiskHigh = isDiskPressured(b);
+    if (aDiskHigh !== bDiskHigh) return aDiskHigh ? 1 : -1;
     if (preferIngress && a.publicIngressReady !== b.publicIngressReady) {
       return a.publicIngressReady ? -1 : 1;
     }
-    if (opts.addonId === "builder" && opts.managerNode) {
-      if (a.name === opts.managerNode && b.name !== opts.managerNode) return -1;
-      if (b.name === opts.managerNode && a.name !== opts.managerNode) return 1;
+    if (preferManager) {
+      const aMgr = isMgr(a);
+      const bMgr = isMgr(b);
+      if (aMgr !== bMgr) return aMgr ? -1 : 1;
     }
     if (a.memoryAvailableMb !== b.memoryAvailableMb) return b.memoryAvailableMb - a.memoryAvailableMb;
     if (a.memoryTotalMb !== b.memoryTotalMb) return b.memoryTotalMb - a.memoryTotalMb;
+    if (aDiskHigh && bDiskHigh) {
+      const aPct = a.diskUsedPercent ?? 0;
+      const bPct = b.diskUsedPercent ?? 0;
+      if (aPct !== bPct) return aPct - bPct;
+    }
     return a.name.localeCompare(b.name);
   });
 }
 
+export function resolveOrderedRegionNodes(
+  baseNodeDetails: AddonNodeDetail[],
+  serverRecommendedNodes: AddonNodeDetail[] | null | undefined,
+  opts: {
+    region?: string;
+    addonId?: string;
+    presetId?: string;
+    exposure?: string;
+    managerNode?: string;
+    placement?: AddonPlacement;
+    pinPolicy?: string;
+  },
+): AddonNodeDetail[] {
+  const region = opts.region || "";
+  const baseInRegion = region
+    ? baseNodeDetails.filter((n) => n.region === region)
+    : baseNodeDetails;
+  if (serverRecommendedNodes && serverRecommendedNodes.length > 0) {
+    const serverInRegion = region
+      ? serverRecommendedNodes.filter((n) => n.region === region)
+      : serverRecommendedNodes;
+    if (serverInRegion.length > 0) {
+      const baseByName = new Map(baseNodeDetails.map((n) => [n.name, n]));
+      const ordered: AddonNodeDetail[] = [];
+      const seen = new Set<string>();
+      for (const node of serverInRegion) {
+        ordered.push({ ...(baseByName.get(node.name) || {}), ...node });
+        seen.add(node.name);
+      }
+      const extras = baseInRegion.filter((n) => !seen.has(n.name));
+      if (extras.length > 0) {
+        ordered.push(...sortNodesForAddon(extras, opts));
+      }
+      return ordered;
+    }
+  }
+  return sortNodesForAddon(baseInRegion, opts);
+}
+
+export function resolveAutoInstallAddon(
+  addons: readonly AddonItem[] | undefined,
+  installParam: string,
+  canManageAddons: boolean,
+): AddonItem | null {
+  if (!canManageAddons || !installParam || !addons?.length) return null;
+  return addons.find((item) => item.id === installParam) || null;
+}
+
 export function pickBestNode(
   nodeDetails: AddonNodeDetail[],
-  opts: { region: string; addonId: string; presetId: string; exposure: string; managerNode: string },
+  opts: {
+    region: string;
+    addonId?: string;
+    presetId?: string;
+    exposure?: string;
+    managerNode?: string;
+    placement?: AddonPlacement;
+    pinPolicy?: string;
+  },
 ): string {
   const inRegion = nodeDetails.filter((n) => n.region === opts.region);
   if (inRegion.length === 0) return "";
@@ -276,6 +415,114 @@ const CAPABILITY_LABELS: Record<string, [string, string]> = {
   "observe.settings": ["看板分享", "Dashboard sharing"],
   "eye.rum": ["前端埋点与崩溃", "Frontend RUM & crashes"],
 };
+
+export function resolveCapabilityLabel(
+  addon: Pick<AddonItem, "capabilityMeta">,
+  cap: string,
+  lang: Lang,
+): string {
+  const fromMeta = loc(addon.capabilityMeta?.[cap], lang);
+  if (fromMeta) return fromMeta;
+  const fallback = CAPABILITY_LABELS[cap]?.[lang === "zh" ? 0 : 1];
+  if (fallback) return fallback;
+  return cap;
+}
+
+export function addonSupportsCredentialReuse(
+  addon: Pick<AddonItem, "integrations" | "configSchema">,
+  kind: "registry" | "git-provider",
+): boolean {
+  if (addon.integrations && Array.isArray(addon.integrations.credentialReuse)) {
+    return addon.integrations.credentialReuse.includes(kind);
+  }
+  // Safe fallback when talking to an older Control that omits `integrations`.
+  const fields = addon.configSchema || [];
+  if (kind === "registry") {
+    return fields.some((f) => f.key === "registryHost" || f.key === "registryPassword");
+  }
+  return fields.some(
+    (f) => f.key === "githubToken" || f.key === "giteaToken" || f.env === "GITHUB_TOKEN" || f.env === "GITEA_TOKEN",
+  );
+}
+
+export function hasBuilderRunsCapability(addon: Pick<AddonItem, "uiCapabilities">): boolean {
+  return Boolean(addon.uiCapabilities?.includes("builder.runs"));
+}
+
+export const CUSTOM_ADDON_YAML_TEMPLATE = `apiVersion: luma.addon/v1
+id: my-plugin
+name: My Custom Plugin
+kind: compose
+category: tools
+stack: luma-my-plugin
+primaryService: app
+description:
+  en: Custom third-party service plugin.
+  zh: 自定义第三方扩展插件。
+auth:
+  mode: none
+ui:
+  icon: package
+  openMode: external
+placement:
+  subdomainPrefix: plugin
+  regionStrategy: any
+  nodeStrategy: max-memory
+defaultImages:
+  app: traefik/whoami:v1.10.3
+presets:
+  - id: default
+    label:
+      en: Standard
+      zh: 标准部署
+    defaultRegion: cn
+    defaultExposure: cn-edge
+configSchema:
+  - key: domain
+    type: domain
+    group: placement
+    tier: basic
+    required: true
+    placeholder: plugin.example.com
+    label:
+      en: Domain
+      zh: 访问域名
+  - key: region
+    type: region
+    group: placement
+    tier: basic
+    required: true
+    default: cn
+    label:
+      en: Region
+      zh: 调度区域
+  - key: exposure
+    type: select
+    group: placement
+    tier: basic
+    required: true
+    default: cn-edge
+    options:
+      - cn-edge
+      - node-edge
+      - external-edge
+      - tailscale-relay
+      - cloudflare-tunnel
+    label:
+      en: Exposure Mode
+      zh: 流量入口模式
+render:
+  mode: declarative
+  requiredConfig:
+    - domain
+  services:
+    app:
+      sidecar:
+        exposure: "{exposure}"
+        domain: "{domain}"
+        port: 80
+        replicas: 1
+      restart: unless-stopped`;
 
 export function loc(text: LocalizedText | undefined, lang: Lang, fallback = ""): string {
   if (!text) return fallback;
@@ -324,6 +571,7 @@ export function AddonsPage({
   const zh = lang === "zh";
   const principal = usePrincipal();
   const canManageAddons = hasPermission(principal, "cluster:addons:write");
+  const canManageCustomPlugins = hasPermission(principal, "cluster:security:write");
   const { path, navigate } = useRouter();
   const searchParams = useSearchParams();
   const [data, setData] = useState<AddonsPayload | null>(null);
@@ -369,6 +617,98 @@ export function AddonsPage({
   const bundleResetTimerRef = useRef<number | null>(null);
   const bundleFileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadTargetAddon, setUploadTargetAddon] = useState<AddonItem | null>(null);
+
+  // Declarative placement recommendation sync & custom plugin management state
+  // (Kept after slot 24 to preserve state hook ordering.)
+  const [placementNodeDetails, setPlacementNodeDetails] = useState<AddonNodeDetail[] | null>(null);
+  const [placementRequirements, setPlacementRequirements] = useState<AddonRequirements | null>(null);
+  const recommendSeqRef = useRef(0);
+  const recommendAbortRef = useRef<AbortController | null>(null);
+
+  // Custom plugin register / unregister state
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [registerManifest, setRegisterManifest] = useState("");
+  const [registering, setRegistering] = useState(false);
+  const [registerError, setRegisterError] = useState("");
+  const [unregistering, setUnregistering] = useState<AddonItem | null>(null);
+  const [unregisterBusy, setUnregisterBusy] = useState(false);
+
+  const effectiveNodeDetails = useMemo(() => {
+    const base = data?.nodeDetails || [];
+    if (!placementNodeDetails || placementNodeDetails.length === 0) return base;
+    const baseByName = new Map(base.map((n) => [n.name, n]));
+    const merged: AddonNodeDetail[] = [];
+    const seen = new Set<string>();
+    for (const n of placementNodeDetails) {
+      merged.push({ ...(baseByName.get(n.name) || {}), ...n });
+      seen.add(n.name);
+    }
+    for (const n of base) {
+      if (!seen.has(n.name)) merged.push(n);
+    }
+    return merged;
+  }, [data?.nodeDetails, placementNodeDetails]);
+
+  useEffect(() => () => {
+    recommendAbortRef.current?.abort();
+  }, []);
+
+  const syncPlacementRecommendation = useCallback(
+    async (
+      addon: AddonItem,
+      params: { region: string; preset?: string; exposure?: string },
+      allowAutoSelectNode: boolean,
+    ) => {
+      if (!canManageAddons || !params.region || !addon.configSchema.some((f) => f.type === "node")) return;
+      recommendAbortRef.current?.abort();
+      setPlacementNodeDetails(null);
+      const controller = new AbortController();
+      recommendAbortRef.current = controller;
+      const seq = ++recommendSeqRef.current;
+      try {
+        const res = await apiPost<RecommendPlacementResponse>(
+          `/v1/addons/${encodeURIComponent(addon.id)}/recommend-placement`,
+          token,
+          {
+            region: params.region,
+            ...(params.preset ? { preset: params.preset } : {}),
+            ...(params.exposure ? { exposure: params.exposure } : {}),
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || seq !== recommendSeqRef.current) return;
+        if (Array.isArray(res?.nodes) && res.nodes.length > 0) {
+          setPlacementNodeDetails(res.nodes);
+        }
+        if (res?.requirements) {
+          setPlacementRequirements(res.requirements);
+        }
+        if (allowAutoSelectNode && (res?.recommendedNode || res?.recommendedRegion)) {
+          setFormConfig((prev) => {
+            const next = { ...prev };
+            if (res.recommendedRegion && !next.region) {
+              next.region = res.recommendedRegion;
+            }
+            if (res.recommendedNode) {
+              next.node = res.recommendedNode;
+            }
+            return next;
+          });
+        }
+      } catch (err) {
+        // Older Control does not expose /recommend-placement (404); silently stay on local declarative strategy.
+        if (err instanceof ApiError && err.status === 404) return;
+      }
+    },
+    [canManageAddons, token],
+  );
+
+  const closeEditor = useCallback(() => {
+    recommendAbortRef.current?.abort();
+    setEditing(null);
+    setPlacementNodeDetails(null);
+    setPlacementRequirements(null);
+  }, []);
 
   const checkStaticBundleUpdates = useCallback(async (items: AddonItem[]) => {
     const targets = items.filter((item) => item.kind === "static-bundle");
@@ -426,8 +766,8 @@ export function AddonsPage({
       const payload = await apiGet<AddonsPayload>("/v1/addons", token);
       setData(payload);
       void checkStaticBundleUpdates(payload.addons);
-      const builderItem = payload.addons.find((item) => item.id === "builder");
-      if (builderItem?.installed) {
+      const runnerAddon = payload.addons.find((item) => hasBuilderRunsCapability(item) && item.installed);
+      if (runnerAddon) {
         void loadBuilderStatus();
       } else {
         setBuilderStatus(null);
@@ -448,6 +788,10 @@ export function AddonsPage({
   }, [loadAddons]);
 
   const openEditor = useCallback((addon: AddonItem, payload?: AddonsPayload | null) => {
+    if (!canManageAddons) return;
+    recommendAbortRef.current?.abort();
+    setPlacementNodeDetails(null);
+    setPlacementRequirements(null);
     const creds = payload?.availableCredentials;
     const nodeDetails = payload?.nodeDetails || [];
     const managerNode = payload?.managerNode || "";
@@ -465,6 +809,7 @@ export function AddonsPage({
     }
     // Smart stateful node pre-selection when installing fresh or when current node does not match region.
     const hasNodeField = addon.configSchema.some((f) => f.type === "node");
+    let autoSelectedNode = false;
     if (hasNodeField && nodeDetails.length > 0 && nextCfg.region) {
       const nodeInRegion = nodeDetails.some((n) => n.name === nextCfg.node && n.region === nextCfg.region);
       if (!nextCfg.node || (!addon.installed && !nodeInRegion)) {
@@ -474,13 +819,18 @@ export function AddonsPage({
           presetId: initialPreset,
           exposure: nextCfg.exposure || "",
           managerNode,
+          placement: addon.placement,
+          pinPolicy: addon.requirements?.pinPolicy,
         });
-        if (picked) nextCfg.node = picked;
+        if (picked) {
+          nextCfg.node = picked;
+          autoSelectedNode = true;
+        }
       }
     }
-    // For fresh builder setup, pre-select Control's default saved registry if available.
+    // For fresh setup of registry-capable plugins, pre-select Control's default saved registry if available.
     let initialInheritReg = "";
-    if (addon.id === "builder" && !nextCfg.registryHost && creds?.registries?.length) {
+    if (addonSupportsCredentialReuse(addon, "registry") && !nextCfg.registryHost && creds?.registries?.length) {
       const defaultHost = creds.defaultBuildRegistry?.registryHost;
       const match = creds.registries.find((r) => r.configured && r.host === defaultHost) || creds.registries.find((r) => r.configured);
       if (match) {
@@ -497,67 +847,100 @@ export function AddonsPage({
     setSaveError("");
     setDeployLogs([]);
     setJustDeployedAddonId("");
-  }, []);
+    if (hasNodeField && nextCfg.region) {
+      void syncPlacementRecommendation(
+        addon,
+        { region: nextCfg.region, preset: initialPreset, exposure: nextCfg.exposure || "" },
+        autoSelectedNode || !addon.installed,
+      );
+    }
+  }, [canManageAddons, syncPlacementRecommendation]);
 
   // Auto-open the install modal when navigated via /addons?install=<id>
   const installParam = searchParams.get("install") || "";
   useEffect(() => {
     if (!installParam || !data?.addons.length || handledInstallParam.current === installParam) return;
-    const found = data.addons.find((item) => item.id === installParam);
+    if (!canManageAddons) {
+      handledInstallParam.current = installParam;
+      navigate(path, { replace: true });
+      return;
+    }
+    const found = resolveAutoInstallAddon(data.addons, installParam, canManageAddons);
     if (found) {
       handledInstallParam.current = installParam;
       openEditor(found, data);
       navigate(path, { replace: true });
     }
-  }, [installParam, data, openEditor, navigate, path]);
+  }, [installParam, data, canManageAddons, openEditor, navigate, path]);
 
   const handlePresetChange = (nextPreset: string) => {
     setPreset(nextPreset);
     if (!editing) return;
     const found = editing.presets.find((item) => item.id === nextPreset);
     if (!found) return;
-    const nodeDetails = data?.nodeDetails || [];
+    const nodeDetails = effectiveNodeDetails;
     const managerNode = data?.managerNode || "";
-    setFormConfig((prev) => {
-      let nextRegion = found.defaultRegion || prev.region || "";
-      let nextExposure = found.defaultExposure || prev.exposure || "";
-      if (nodeDetails.length > 0 && nextRegion) {
-        const hasNodesInDefault = nodeDetails.some((n) => n.region === nextRegion);
-        if (!hasNodesInDefault) {
-          if (editing.id === "eye" && nextPreset === "node-edge") {
-            const pubNode = nodeDetails.find((n) => n.publicIngressReady && n.region);
-            if (pubNode) nextRegion = pubNode.region;
-          }
-          if (!nodeDetails.some((n) => n.region === nextRegion)) {
-            const mgr = nodeDetails.find((n) => n.isManager && n.region);
-            nextRegion = mgr?.region || nodeDetails[0]?.region || nextRegion;
-          }
-        }
-        if (nextRegion !== "cn" && nextExposure === "cn-edge") {
-          nextExposure = "external-edge";
-        }
-      }
-      let nextNode = prev.node || found.defaultNode || "";
-      const hasNodeField = editing.configSchema.some((f) => f.type === "node");
-      if (hasNodeField && nodeDetails.length > 0 && nextRegion) {
-        const stillValid = nodeDetails.some((n) => n.name === nextNode && n.region === nextRegion);
-        if (!nextNode || !stillValid) {
-          nextNode = pickBestNode(nodeDetails, {
-            region: nextRegion,
-            addonId: editing.id,
-            presetId: nextPreset,
-            exposure: nextExposure,
-            managerNode,
-          });
-        }
-      }
-      return {
-        ...prev,
-        ...(nextRegion ? { region: nextRegion } : {}),
-        ...(nextExposure ? { exposure: nextExposure } : {}),
-        ...(hasNodeField ? { node: nextNode } : {}),
-      };
+    let nextRegion = found.defaultRegion || formConfig.region || "";
+    let nextExposure = found.defaultExposure || formConfig.exposure || "";
+    const regionStrategy = resolveRegionStrategy({
+      presetId: nextPreset,
+      exposure: nextExposure,
+      placement: editing.placement,
     });
+    const hasRegionField = editing.configSchema.some((f) => f.type === "region");
+    if (hasRegionField && nodeDetails.length > 0) {
+      const hasNodesInDefault = Boolean(nextRegion) && nodeDetails.some((n) => n.region === nextRegion);
+      const needsPublicRegion =
+        regionStrategy === "public-ingress" &&
+        !nodeDetails.some((n) => n.region === nextRegion && n.publicIngressReady);
+      if (!hasNodesInDefault || needsPublicRegion) {
+        if (regionStrategy === "public-ingress") {
+          const pubNode =
+            nodeDetails.find((n) => n.ready && n.publicIngressReady && n.region) ||
+            nodeDetails.find((n) => n.publicIngressReady && n.region);
+          if (pubNode) nextRegion = pubNode.region;
+        } else if (regionStrategy === "manager") {
+          const mgr = nodeDetails.find((n) => n.isManager && n.region);
+          if (mgr) nextRegion = mgr.region;
+        }
+        if (!nodeDetails.some((n) => n.region === nextRegion)) {
+          const mgr = nodeDetails.find((n) => n.isManager && n.region);
+          nextRegion = mgr?.region || nodeDetails[0]?.region || nextRegion;
+        }
+      }
+      if (nextRegion !== "cn" && nextExposure === "cn-edge") {
+        nextExposure = "external-edge";
+      }
+    }
+    let nextNode = formConfig.node || found.defaultNode || "";
+    const hasNodeField = editing.configSchema.some((f) => f.type === "node");
+    if (hasNodeField && nodeDetails.length > 0 && nextRegion) {
+      const stillValid = nodeDetails.some((n) => n.name === nextNode && n.region === nextRegion);
+      if (!nextNode || !stillValid || !editing.installed) {
+        nextNode = pickBestNode(nodeDetails, {
+          region: nextRegion,
+          addonId: editing.id,
+          presetId: nextPreset,
+          exposure: nextExposure,
+          managerNode,
+          placement: editing.placement,
+          pinPolicy: editing.requirements?.pinPolicy,
+        });
+      }
+    }
+    setFormConfig((prev) => ({
+      ...prev,
+      ...(nextRegion ? { region: nextRegion } : {}),
+      ...(nextExposure ? { exposure: nextExposure } : {}),
+      ...(hasNodeField ? { node: nextNode } : {}),
+    }));
+    if (hasNodeField && nextRegion) {
+      void syncPlacementRecommendation(
+        editing,
+        { region: nextRegion, preset: nextPreset, exposure: nextExposure },
+        !editing.installed || !nodeDetails.some((n) => n.name === formConfig.node && n.region === nextRegion),
+      );
+    }
   };
 
   const handleSelectInheritedRegistry = (host: string) => {
@@ -598,10 +981,10 @@ export function AddonsPage({
       if (val.trim()) secrets[envName] = val.trim();
     }
     const inherit: { registryHost?: string; gitProviderIds?: string[] } = {};
-    if (editing.id === "builder" && inheritRegistryHost) {
+    if (addonSupportsCredentialReuse(editing, "registry") && inheritRegistryHost) {
       inherit.registryHost = inheritRegistryHost;
     }
-    if (editing.id === "builder" && inheritGitIds.length) {
+    if (addonSupportsCredentialReuse(editing, "git-provider") && inheritGitIds.length) {
       inherit.gitProviderIds = inheritGitIds;
     }
     return {
@@ -653,7 +1036,7 @@ export function AddonsPage({
       }
       await loadAddons();
       onAddonsChange?.();
-      if (!applyNow) setEditing(null);
+      if (!applyNow) closeEditor();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -841,6 +1224,52 @@ export function AddonsPage({
     }
   };
 
+  const handleRegisterCustomPlugin = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!canManageCustomPlugins) return;
+    const manifest = registerManifest.trim();
+    if (!manifest) {
+      setRegisterError(zh ? "请输入 luma.addon/v1 插件清单 YAML。" : "Please enter a luma.addon/v1 plugin manifest YAML.");
+      return;
+    }
+    setRegistering(true);
+    setRegisterError("");
+    try {
+      const res = await apiPost<{ addon?: AddonItem }>("/v1/addons/register", token, { manifest });
+      const createdName = res?.addon?.name || res?.addon?.id || (zh ? "自定义插件" : "custom plugin");
+      setRegisterOpen(false);
+      setRegisterManifest("");
+      setNotice(zh ? `已注册自定义插件「${createdName}」。` : `Registered custom plugin "${createdName}".`);
+      await loadAddons();
+      onAddonsChange?.();
+    } catch (err) {
+      setRegisterError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRegistering(false);
+    }
+  };
+
+  const handleUnregisterCustomPlugin = async () => {
+    if (!canManageCustomPlugins || !unregistering) return;
+    setUnregisterBusy(true);
+    setError("");
+    try {
+      await apiPost<{ unregistered?: boolean; id?: string }>(
+        `/v1/addons/${encodeURIComponent(unregistering.id)}/unregister`,
+        token,
+        {},
+      );
+      setNotice(zh ? `已移除自定义插件定义「${unregistering.name}」。` : `Unregistered custom plugin "${unregistering.name}".`);
+      setUnregistering(null);
+      await loadAddons();
+      onAddonsChange?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnregisterBusy(false);
+    }
+  };
+
   const copyCommand = async (id: string, cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd);
@@ -857,7 +1286,10 @@ export function AddonsPage({
     const desc = loc(field.description, lang);
     if (field.type === "secret") {
       const envName = field.env || "";
-      const isInheritedRegPwd = editing.id === "builder" && envName === "LUMA_BUILD_REGISTRY_PASSWORD" && Boolean(inheritRegistryHost);
+      const isInheritedRegPwd =
+        addonSupportsCredentialReuse(editing, "registry") &&
+        (field.key === "registryPassword" || envName === "LUMA_BUILD_REGISTRY_PASSWORD") &&
+        Boolean(inheritRegistryHost);
       const isSet = Boolean(editing.secretsStatus?.[envName]) || isInheritedRegPwd;
       return (
         <Field key={field.key}>
@@ -891,22 +1323,26 @@ export function AddonsPage({
     }
 
     if (field.type === "node") {
-      const nodeDetails = data?.nodeDetails || [];
+      const nodeDetails = effectiveNodeDetails;
       const selectedRegion = formConfig.region || "";
       const managerNode = data?.managerNode || "";
-      const rawInRegion = selectedRegion
-        ? nodeDetails.filter((n) => n.region === selectedRegion)
-        : nodeDetails;
-      const sortedRegionNodes = sortNodesForAddon(rawInRegion, {
+      const sortedRegionNodes = resolveOrderedRegionNodes(data?.nodeDetails || [], placementNodeDetails, {
+        region: selectedRegion,
         addonId: editing.id,
         presetId: preset,
         exposure: formConfig.exposure || "",
         managerNode,
+        placement: editing.placement,
+        pinPolicy: editing.requirements?.pinPolicy,
       });
       const currentVal = formConfig[field.key] ?? "";
-      const reqs = resolveEffectiveRequirements(editing, preset);
+      const reqs = resolveEffectiveRequirements(
+        placementRequirements ? { ...editing, requirements: placementRequirements } : editing,
+        preset,
+      );
       const isRequiredPin = Boolean(field.required || reqs.pinPolicy === "required");
       const isRecommendedPin = !isRequiredPin && Boolean(reqs.stateful || reqs.pinPolicy === "recommended");
+      const pinReasonText = loc(editing.placement?.pinReason, lang);
       const currentOutsideRegion = Boolean(
         currentVal && nodeDetails.length > 0 && !sortedRegionNodes.some((n) => n.name === currentVal),
       );
@@ -945,8 +1381,14 @@ export function AddonsPage({
                 ? `${fmtMemory(n.memoryAvailableMb)} / ${fmtMemory(n.memoryTotalMb)} 可用`
                 : `${fmtMemory(n.memoryAvailableMb)} / ${fmtMemory(n.memoryTotalMb)} free`
               : "";
+          const diskTag = isDiskPressured(n)
+            ? zh
+              ? `磁盘 ${Math.round(n.diskUsedPercent!)}%`
+              : `Disk ${Math.round(n.diskUsedPercent!)}%`
+            : "";
           const tags = [
             memText,
+            diskTag,
             n.isManager ? "Manager" : "",
             n.publicIngressReady ? (zh ? "公网直连就绪" : "node-edge ready") : "",
             !n.ready ? (zh ? "离线" : "offline") : "",
@@ -1009,12 +1451,16 @@ export function AddonsPage({
             </FieldDescription>
           ) : sortedRegionNodes.length > 1 && (isRequiredPin || isRecommendedPin) ? (
             <FieldDescription>
-              {zh
-                ? `目标区域有 ${sortedRegionNodes.length} 台节点。${isRequiredPin ? "该插件包含本地有状态卷，必须固定节点；已按资源与入口自动预选最合适节点。" : "该插件含本地有状态卷，建议固定节点；已自动预选最合适节点。"}`
-                : `${sortedRegionNodes.length} nodes in target region. ${isRequiredPin ? "Stateful local volumes require a pinned node; best candidate pre-selected." : "Pinning is recommended for local volumes; best candidate pre-selected."}`}
+              {pinReasonText
+                ? zh
+                  ? `目标区域有 ${sortedRegionNodes.length} 台节点。${pinReasonText}`
+                  : `${sortedRegionNodes.length} nodes in target region. ${pinReasonText}`
+                : zh
+                  ? `目标区域有 ${sortedRegionNodes.length} 台节点。${isRequiredPin ? "该插件包含本地有状态卷，必须固定节点；已按资源与入口自动预选最合适节点。" : "该插件含本地有状态卷，建议固定节点；已自动预选最合适节点。"}`
+                  : `${sortedRegionNodes.length} nodes in target region. ${isRequiredPin ? "Stateful local volumes require a pinned node; best candidate pre-selected." : "Pinning is recommended for local volumes; best candidate pre-selected."}`}
             </FieldDescription>
-          ) : desc ? (
-            <FieldDescription>{desc}</FieldDescription>
+          ) : pinReasonText || desc ? (
+            <FieldDescription>{pinReasonText || desc}</FieldDescription>
           ) : null}
           {movingStatefulNode ? (
             <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
@@ -1041,26 +1487,55 @@ export function AddonsPage({
             value={formConfig[field.key] ?? ""}
             onValueChange={(nextVal) => {
               if (nextVal === null) return;
-              setFormConfig((prev) => {
-                const updated = { ...prev, [field.key]: nextVal };
+              const hasNodeField = editing.configSchema.some((f) => f.type === "node");
+              const nodeDetails = effectiveNodeDetails;
+              const nextRegion = field.type === "region" ? nextVal : formConfig.region || "";
+              const nextExposure = field.key === "exposure" ? nextVal : formConfig.exposure || "";
+              let autoNodeUpdate = false;
+              let nextNode = formConfig.node || "";
+              if (hasNodeField && nodeDetails.length > 0 && nextRegion) {
                 if (field.type === "region") {
-                  const hasNodeField = editing.configSchema.some((f) => f.type === "node");
-                  const nodeDetails = data?.nodeDetails || [];
-                  if (hasNodeField && nodeDetails.length > 0) {
-                    const stillInRegion = nodeDetails.some((n) => n.name === prev.node && n.region === nextVal);
-                    if (!prev.node || !stillInRegion) {
-                      updated.node = pickBestNode(nodeDetails, {
-                        region: nextVal,
-                        addonId: editing.id,
-                        presetId: preset,
-                        exposure: prev.exposure || "",
-                        managerNode: data?.managerNode || "",
-                      });
-                    }
+                  const stillInRegion = nodeDetails.some((n) => n.name === formConfig.node && n.region === nextRegion);
+                  if (!formConfig.node || !stillInRegion) {
+                    nextNode = pickBestNode(nodeDetails, {
+                      region: nextRegion,
+                      addonId: editing.id,
+                      presetId: preset,
+                      exposure: nextExposure,
+                      managerNode: data?.managerNode || "",
+                      placement: editing.placement,
+                      pinPolicy: editing.requirements?.pinPolicy,
+                    });
+                    autoNodeUpdate = true;
+                  }
+                } else if (field.key === "exposure" && (!editing.installed || nextExposure === "node-edge")) {
+                  const currentNodeObj = nodeDetails.find((n) => n.name === formConfig.node && n.region === nextRegion);
+                  if (!currentNodeObj || (nextExposure === "node-edge" && !currentNodeObj.publicIngressReady)) {
+                    nextNode = pickBestNode(nodeDetails, {
+                      region: nextRegion,
+                      addonId: editing.id,
+                      presetId: preset,
+                      exposure: nextExposure,
+                      managerNode: data?.managerNode || "",
+                      placement: editing.placement,
+                      pinPolicy: editing.requirements?.pinPolicy,
+                    });
+                    autoNodeUpdate = true;
                   }
                 }
-                return updated;
-              });
+              }
+              setFormConfig((prev) => ({
+                ...prev,
+                [field.key]: nextVal,
+                ...(autoNodeUpdate ? { node: nextNode } : {}),
+              }));
+              if (hasNodeField && (field.type === "region" || field.key === "exposure") && nextRegion) {
+                void syncPlacementRecommendation(
+                  editing,
+                  { region: nextRegion, preset, exposure: nextExposure },
+                  autoNodeUpdate || !editing.installed,
+                );
+              }
             }}
           >
             <SelectTrigger id={`field-${field.key}`} className="w-full min-w-0">
@@ -1142,9 +1617,12 @@ export function AddonsPage({
 
   const resourcePrecheck = useMemo(() => {
     if (!editing) return null;
-    const reqs = resolveEffectiveRequirements(editing, preset);
+    const reqs = resolveEffectiveRequirements(
+      placementRequirements ? { ...editing, requirements: placementRequirements } : editing,
+      preset,
+    );
     if (!reqs.minMemoryMb && !reqs.recommendedMemoryMb) return null;
-    const nodeDetails = data?.nodeDetails || [];
+    const nodeDetails = effectiveNodeDetails;
     const targetNode =
       reqs.pinPolicy === "manager"
         ? nodeDetails.find((n) => n.isManager) || nodeDetails.find((n) => n.name === data?.managerNode)
@@ -1176,7 +1654,7 @@ export function AddonsPage({
       }
     }
     return { level, reqs, targetNode, sameNodeRedeploy };
-  }, [editing, preset, data, formConfig.node]);
+  }, [editing, placementRequirements, preset, effectiveNodeDetails, data?.managerNode, formConfig.node]);
 
   const missingRequiredNode = Boolean(
     editing &&
@@ -1198,10 +1676,24 @@ export function AddonsPage({
             { label: zh ? "统一认证就绪" : "Unified SSO", value: ssoCount },
           ],
           action: (
-            <Button variant="outline" size="sm" disabled={loading} onClick={() => void loadAddons()}>
-              <RefreshCw className="size-3.5" />
-              {zh ? "刷新" : "Refresh"}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {canManageCustomPlugins ? (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setRegisterError("");
+                    setRegisterOpen(true);
+                  }}
+                >
+                  <Plus className="size-3.5" />
+                  {zh ? "注册自定义插件" : "Register Plugin"}
+                </Button>
+              ) : null}
+              <Button variant="outline" size="sm" disabled={loading} onClick={() => void loadAddons()}>
+                <RefreshCw className="size-3.5" />
+                {zh ? "刷新" : "Refresh"}
+              </Button>
+            </div>
           ),
         }}
       />
@@ -1289,8 +1781,15 @@ export function AddonsPage({
                   ? "未安装"
                   : "Not installed";
             const capLabels = (addon.uiCapabilities || [])
-              .map((cap) => CAPABILITY_LABELS[cap]?.[zh ? 0 : 1])
+              .map((cap) => resolveCapabilityLabel(addon, cap, lang))
               .filter(Boolean);
+            const supportsRunnerOnboarding = hasBuilderRunsCapability(addon);
+            const sourceBadgeLabel =
+              addon.source === "custom"
+                ? zh ? "自定义" : "Custom"
+                : addon.source === "local"
+                  ? zh ? "本地" : "Local"
+                  : "";
             const cardReqs = resolveEffectiveRequirements(addon, addon.preset);
             const pinBadgeText =
               cardReqs.pinPolicy === "required"
@@ -1326,6 +1825,14 @@ export function AddonsPage({
                           title={latestLabel ? (zh ? `最新远端版本：${latestLabel}` : `Latest remote release: ${latestLabel}`) : undefined}
                         >
                           {zh ? "有新版本" : "Update available"}
+                        </Badge>
+                      ) : null}
+                      {sourceBadgeLabel ? (
+                        <Badge
+                          variant={addon.source === "custom" ? "outline" : "secondary"}
+                          className="text-[0.6875rem]"
+                        >
+                          {sourceBadgeLabel}
                         </Badge>
                       ) : null}
                       {isRequired ? (
@@ -1417,7 +1924,7 @@ export function AddonsPage({
                         ) : null}
                       </>
                     )}
-                    {addon.id === "builder" && addon.installed && builderStatus ? (
+                    {supportsRunnerOnboarding && addon.installed && builderStatus ? (
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-muted-foreground">{zh ? "在线 Runner" : "Online runners"}</span>
                         <span
@@ -1445,7 +1952,7 @@ export function AddonsPage({
                     </div>
                   </div>
 
-                  {addon.id === "builder" && addon.installed && builderStatus && onlineBuilderRunners.length === 0 ? (
+                  {supportsRunnerOnboarding && addon.installed && builderStatus && onlineBuilderRunners.length === 0 ? (
                     <BuilderRunnerOnboardingCard
                       compact
                       lang={lang}
@@ -1636,6 +2143,18 @@ export function AddonsPage({
                             <Trash2 className="size-3.5" />
                           </Button>
                         ) : null}
+                        {canManageCustomPlugins && !addon.installed && addon.source === "custom" ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="ml-auto text-destructive hover:text-destructive"
+                            aria-label={zh ? `移除插件定义 ${addon.name}` : `Unregister ${addon.name}`}
+                            onClick={() => setUnregistering(addon)}
+                          >
+                            <Trash2 className="mr-1 size-3.5" />
+                            {zh ? "移除插件定义" : "Unregister"}
+                          </Button>
+                        ) : null}
                       </>
                     )}
                   </div>
@@ -1647,7 +2166,7 @@ export function AddonsPage({
       )}
 
       {/* 3-tier Schema-driven Configuration Dialog */}
-      <Dialog open={Boolean(editing)} onOpenChange={(open) => { if (!open && !saving) setEditing(null); }}>
+      <Dialog open={canManageAddons && Boolean(editing)} onOpenChange={(open) => { if (!open && !saving) closeEditor(); }}>
         <DialogContent className="flex max-h-[86dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
           {editing ? (
             <form
@@ -1788,14 +2307,18 @@ export function AddonsPage({
                   )
                 ) : null}
 
-                {/* Zone 2: Recommended + Control Credential Inheritance (Builder) */}
-                {(tieredFields.recommended.length > 0 || (editing.id === "builder" && (savedRegistries.length > 0 || savedGitProviders.length > 0))) ? (
+                {/* Zone 2: Recommended + Declarative Control Credential Reuse */}
+                {(() => {
+                  const canReuseRegistry = addonSupportsCredentialReuse(editing, "registry") && savedRegistries.length > 0;
+                  const canReuseGit = addonSupportsCredentialReuse(editing, "git-provider") && savedGitProviders.length > 0;
+                  if (tieredFields.recommended.length === 0 && !canReuseRegistry && !canReuseGit) return null;
+                  return (
                   <div className="flex min-w-0 flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3.5">
                     <div className="text-xs font-medium text-foreground">
                       {zh ? "推荐配置（镜像仓库与凭据复用）" : "Recommended (Registry & credential reuse)"}
                     </div>
 
-                    {editing.id === "builder" && savedRegistries.length > 0 ? (() => {
+                    {canReuseRegistry ? (() => {
                       const registryOptions = [
                         {
                           value: "__manual__",
@@ -1840,7 +2363,7 @@ export function AddonsPage({
                       );
                     })() : null}
 
-                    {editing.id === "builder" && savedGitProviders.length > 0 ? (
+                    {canReuseGit ? (
                       <div className="flex min-w-0 flex-col gap-1.5">
                         <span className="text-xs font-medium text-foreground">
                           {zh ? "复用 Control 已保存的 Git 凭据（可选）" : "Reuse saved Control Git credentials (optional)"}
@@ -1869,7 +2392,8 @@ export function AddonsPage({
                       {tieredFields.recommended.map(renderField)}
                     </FieldGroup>
                   </div>
-                ) : null}
+                  );
+                })()}
 
                 {/* Zone 3: Auto-managed SSO & Internal Secrets */}
                 <div className="rounded-lg border border-border bg-muted/35 p-3 text-xs">
@@ -1890,7 +2414,7 @@ export function AddonsPage({
                     ) : null}
                     {editing.auth.mode === "forward-auth" ? (
                       <Badge variant="secondary" className="font-mono text-[0.6875rem]">
-                        /grafana ForwardAuth: {zh ? "自动保护" : "auto-protected"}
+                        {editing.auth.consolePath ? `${editing.auth.consolePath} ForwardAuth` : "ForwardAuth"}: {zh ? "自动保护" : "auto-protected"}
                       </Badge>
                     ) : null}
                     {editing.autoSecrets.map((s) => (
@@ -1933,7 +2457,7 @@ export function AddonsPage({
                   </pre>
                 ) : null}
 
-                {justDeployedAddonId === "builder" && (!builderStatus || onlineBuilderRunners.length === 0) ? (
+                {justDeployedAddonId === editing.id && hasBuilderRunsCapability(editing) && (!builderStatus || onlineBuilderRunners.length === 0) ? (
                   <BuilderRunnerOnboardingCard
                     compact
                     lang={lang}
@@ -1945,7 +2469,7 @@ export function AddonsPage({
               </div>
 
               <DialogFooter className="m-0 shrink-0 gap-2 rounded-b-xl border-t border-border/60 bg-muted/40 px-5 py-3.5">
-                <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={() => setEditing(null)}>
+                <Button type="button" variant="outline" disabled={Boolean(saving)} onClick={closeEditor}>
                   {zh ? "关闭" : "Close"}
                 </Button>
                 <Button
@@ -2065,6 +2589,122 @@ export function AddonsPage({
             <AlertDialogAction variant="destructive" disabled={uninstalling} onClick={() => void handleUninstall()}>
               {uninstalling ? <Spinner className="mr-1.5 size-3.5" /> : null}
               {zh ? "确认卸载" : "Uninstall"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Register custom plugin dialog */}
+      <Dialog
+        open={canManageCustomPlugins && registerOpen}
+        onOpenChange={(open) => {
+          if (!open && !registering) {
+            setRegisterOpen(false);
+            setRegisterError("");
+          }
+        }}
+      >
+        <DialogContent className="flex max-h-[86dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
+          <form className="flex min-h-0 min-w-0 flex-1 flex-col" onSubmit={(ev) => void handleRegisterCustomPlugin(ev)}>
+            <DialogHeader className="shrink-0 border-b border-border/60 px-5 py-4 pr-12">
+              <DialogTitle>{zh ? "注册自定义插件" : "Register Custom Plugin"}</DialogTitle>
+              <DialogDescription>
+                {zh
+                  ? "粘贴符合 luma.addon/v1 规范的插件清单 YAML，注册后即可在插件中心按需配置与部署。"
+                  : "Paste a luma.addon/v1 plugin manifest YAML. Once registered, it can be configured and deployed from Addons."}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-4">
+              {registerError ? (
+                <Alert variant="destructive">
+                  <TriangleAlert className="size-4" />
+                  <AlertTitle>{zh ? "注册失败" : "Registration failed"}</AlertTitle>
+                  <AlertDescription className="wrap-anywhere text-xs">{registerError}</AlertDescription>
+                </Alert>
+              ) : null}
+              <Field className="min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel htmlFor="custom-addon-manifest">
+                    {zh ? "插件清单 (luma.addon/v1 YAML)" : "Plugin manifest (luma.addon/v1 YAML)"}
+                  </FieldLabel>
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    className="h-auto px-0 text-xs"
+                    disabled={registering}
+                    onClick={() => {
+                      setRegisterManifest(CUSTOM_ADDON_YAML_TEMPLATE);
+                      setRegisterError("");
+                    }}
+                  >
+                    {zh ? "填入示例模板" : "Insert starter template"}
+                  </Button>
+                </div>
+                <Textarea
+                  id="custom-addon-manifest"
+                  className="min-h-64 font-mono text-xs"
+                  spellCheck={false}
+                  disabled={registering}
+                  value={registerManifest}
+                  placeholder={CUSTOM_ADDON_YAML_TEMPLATE}
+                  onChange={(ev) => setRegisterManifest(ev.target.value)}
+                />
+                <FieldDescription>
+                  {zh
+                    ? "支持声明 placement（节点/区域策略）、integrations.credentialReuse 与 capabilityMeta 等扩展字段。"
+                    : "Supports declarative placement strategies, integrations.credentialReuse, and localized capabilityMeta."}
+                </FieldDescription>
+              </Field>
+            </div>
+            <DialogFooter className="m-0 shrink-0 gap-2 rounded-b-xl border-t border-border/60 bg-muted/40 px-5 py-3.5">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={registering}
+                onClick={() => {
+                  setRegisterOpen(false);
+                  setRegisterError("");
+                }}
+              >
+                {zh ? "取消" : "Cancel"}
+              </Button>
+              <Button type="submit" disabled={registering || !registerManifest.trim()}>
+                {registering ? <Spinner className="mr-1.5 size-3.5" /> : null}
+                {zh ? "注册插件" : "Register Plugin"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Unregister custom plugin confirmation */}
+      <AlertDialog
+        open={canManageCustomPlugins && Boolean(unregistering)}
+        onOpenChange={(open) => {
+          if (!open && !unregisterBusy) setUnregistering(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {zh ? `移除插件定义「${unregistering?.name}」？` : `Unregister ${unregistering?.name}?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {zh
+                ? "将从插件中心移除该自定义插件定义，不会影响其他插件或已有持久化数据卷。之后可随时重新注册。"
+                : "Removes this custom plugin definition from the catalog without affecting other addons or existing volumes. You can re-register it anytime."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={unregisterBusy}>{zh ? "取消" : "Cancel"}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={unregisterBusy}
+              onClick={() => void handleUnregisterCustomPlugin()}
+            >
+              {unregisterBusy ? <Spinner className="mr-1.5 size-3.5" /> : null}
+              {zh ? "确认移除" : "Unregister"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

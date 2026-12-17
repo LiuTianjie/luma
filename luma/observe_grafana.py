@@ -15,10 +15,12 @@ import tempfile
 
 import yaml
 
+from .control.observe_endpoints import DEFAULT_GRAFANA_URL, grafana_url
+
 GRAFANA_PATH = "/grafana"
 GRAFANA_ROUTE_NAME = "luma-observe-grafana.yml"
 GRAFANA_PUBLIC_ROUTE_NAME = "luma-observe-grafana-public.yml"
-GRAFANA_UPSTREAM = "http://127.0.0.1:3100"
+GRAFANA_UPSTREAM = DEFAULT_GRAFANA_URL
 # Control and Traefik both use the manager host network; Control listens on :8080.
 GRAFANA_AUTH_ADDRESS = "http://127.0.0.1:8080/v1/auth/forward"
 GRAFANA_PUBLIC_AUTH_ADDRESS = "http://127.0.0.1:8080/v1/auth/grafana-public/forward"
@@ -29,7 +31,7 @@ def grafana_route_yaml(
     *,
     entrypoint: str = "websecure",
     cert_resolver: str = "letsencrypt",
-    upstream: str = GRAFANA_UPSTREAM,
+    upstream: str | None = None,
     auth_address: str = GRAFANA_AUTH_ADDRESS,
 ) -> str:
     """Traefik route for `/grafana`, gated by a dashboard session or the token.
@@ -39,6 +41,7 @@ def grafana_route_yaml(
     Authorization header is dropped after the check so a management token
     never reaches Grafana, which would also reject it as an unknown API key.
     """
+    resolved_upstream = upstream if upstream is not None else grafana_url()
     host = domain.strip().rstrip(".")
     if not host:
         raise ValueError("domain is required")
@@ -70,7 +73,7 @@ def grafana_route_yaml(
         "    luma-observe-grafana:\n"
         "      loadBalancer:\n"
         "        servers:\n"
-        f"        - url: {upstream}\n"
+        f"        - url: {resolved_upstream}\n"
     )
 
 
@@ -99,13 +102,14 @@ def write_route_file(path: Path, content: str) -> None:
 
 
 def grafana_public_route_yaml(domain: str, *, entrypoint: str = "websecure",
-                              cert_resolver: str = "letsencrypt", upstream: str = GRAFANA_UPSTREAM,
+                              cert_resolver: str = "letsencrypt", upstream: str | None = None,
                               auth_address: str = GRAFANA_PUBLIC_AUTH_ADDRESS) -> str:
     """Password-protect Grafana's native public endpoints and static assets.
 
     Grafana validates the share token and loads saved panel queries itself. This
     route does not grant access to dashboard search, datasource proxies or edits.
     """
+    resolved_upstream = upstream if upstream is not None else grafana_url()
     host = domain.strip().rstrip(".")
     if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
         raise ValueError("a valid Control domain is required")
@@ -116,7 +120,7 @@ def grafana_public_route_yaml(domain: str, *, entrypoint: str = "websecure",
         router["rule"] = router["rule"].replace("luma.example.com", host)
         router["entryPoints"] = [entrypoint]
         router["tls"]["certResolver"] = cert_resolver
-    http["services"]["luma-observe-grafana-public"]["loadBalancer"]["servers"] = [{"url": upstream}]
+    http["services"]["luma-observe-grafana-public"]["loadBalancer"]["servers"] = [{"url": resolved_upstream}]
     http["middlewares"]["luma-observe-grafana-public-auth"]["forwardAuth"]["address"] = auth_address
     return yaml.safe_dump(document, sort_keys=False)
 

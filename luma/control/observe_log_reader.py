@@ -10,13 +10,21 @@ import urllib.request
 from ..errors import LumaError
 from ..log_query_contract import MAX_RESPONSE
 from .logs import LogUnavailable
+from .observe_endpoints import DEFAULT_LOG_ALERTS_URL, log_alerts_url
 
-READER_URL = 'http://127.0.0.1:9109/v1/logs/'
+_DEFAULT_READER_URL = DEFAULT_LOG_ALERTS_URL + '/v1/logs/'
+READER_URL = _DEFAULT_READER_URL
 SLOTS = threading.BoundedSemaphore(4)
 
 
+def _reader_base_url() -> str:
+    if READER_URL != _DEFAULT_READER_URL:
+        return READER_URL
+    return log_alerts_url() + '/v1/logs/'
+
+
 def _read(path, body, maximum, content_type):
-    req = urllib.request.Request(READER_URL + path, data=json.dumps(body).encode(),
+    req = urllib.request.Request(_reader_base_url() + path, data=json.dumps(body).encode(),
                                  headers={'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=9) as response:

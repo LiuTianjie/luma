@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import yaml
 
-from ..addons import default_preset_id, get_preset
+from ..addons import default_preset_id, get_preset, recommend_addon_placement
 from ..errors import LumaError
 from . import common
 
@@ -92,6 +92,17 @@ def add_parser(
     _add_control_arguments(p_uninst)
     _add_output_arguments(p_uninst)
 
+    p_reg = _command(addon_sub, "register", "Register a custom luma.addon/v1 plugin manifest on Control")
+    p_reg.add_argument("manifest", metavar="manifest", help="Path to a luma.addon/v1 YAML file (or '-' for stdin)")
+    _add_control_arguments(p_reg)
+    _add_output_arguments(p_reg)
+
+    p_unreg = _command(addon_sub, "unregister", "Unregister a custom plugin from Control (must be uninstalled first)")
+    p_unreg.add_argument("addon_id", metavar="addon", help="Custom addon identifier")
+    p_unreg.add_argument("--yes", "-y", action="store_true", help="Confirm without prompting")
+    _add_control_arguments(p_unreg)
+    _add_output_arguments(p_unreg)
+
 
 def _add_config_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--preset", default="", help="Deployment topology preset (see 'luma addon show <addon>')")
@@ -153,37 +164,6 @@ def _fmt_gb(mb: int) -> str:
         return "0 GiB"
     gb = mb / 1024.0
     return f"{gb:.1f} GiB" if gb >= 1.0 else f"{mb} MiB"
-
-
-def _pick_cli_default_node(
-    node_details: List[Mapping[str, Any]],
-    *,
-    region: str,
-    addon_id: str,
-    preset_id: str,
-    exposure: str,
-    manager_node: str,
-) -> str:
-    in_region = [n for n in node_details if str(n.get("region") or "") == region]
-    if not in_region:
-        return ""
-    if len(in_region) == 1:
-        return str(in_region[0].get("name") or "")
-    ready = [n for n in in_region if n.get("ready")]
-    pool = ready if ready else in_region
-    if addon_id == "eye" and (preset_id == "node-edge" or exposure == "node-edge"):
-        best = sorted(
-            pool,
-            key=lambda n: (1 if n.get("publicIngressReady") else 0, int(n.get("memoryAvailableMb") or 0), int(n.get("memoryTotalMb") or 0)),
-            reverse=True,
-        )[0]
-        return str(best.get("name") or "")
-    if addon_id == "builder" and manager_node:
-        for n in pool:
-            if str(n.get("name") or "") == manager_node:
-                return manager_node
-    best = sorted(pool, key=lambda n: (int(n.get("memoryAvailableMb") or 0), int(n.get("memoryTotalMb") or 0)), reverse=True)[0]
-    return str(best.get("name") or "")
 
 
 def _resource_warning_text(
@@ -307,14 +287,15 @@ def _interactive_wizard(
             chosen_exposure = str(config.get("exposure") or merged_cfg.get("exposure") or "").strip()
             node_in_region = any(str(n.get("name")) == default_val and str(n.get("region")) == chosen_region for n in details)
             if not default_val or not node_in_region:
-                default_val = _pick_cli_default_node(
+                rec = recommend_addon_placement(
+                    addon,
                     details,
                     region=chosen_region,
-                    addon_id=str(addon.get("id") or ""),
                     preset_id=current_preset,
                     exposure=chosen_exposure,
                     manager_node=manager_node,
                 )
+                default_val = str(rec.get("recommendedNode") or "")
             if field.get("required"):
                 label = f"{label} (required, stateful volumes)"
         entered = _prompt_line(label, default_val)
@@ -386,8 +367,9 @@ def _deploy_from_source(
     sidecar_path = source_dir / sidecar_name
     compose_path = source_dir / compose_name
 
-    # Point the temporary sidecar at the temporary compose file (except observe which uses its own compose dir)
-    if addon_id == "observe":
+    # Point the temporary sidecar at the temporary compose file (unless the addon uses its own source compose dir)
+    source_build_cfg = addon.get("sourceBuild") if isinstance(addon.get("sourceBuild"), Mapping) else {}
+    if bool(source_build_cfg.get("useSourceCompose", False)):
         sidecar_doc = yaml.safe_load((source_dir / "luma.compose.yml").read_text(encoding="utf-8"))
         if isinstance(sidecar_doc, dict):
             sidecar_doc["name"] = stack
@@ -746,18 +728,24 @@ def cmd_addon(args: argparse.Namespace) -> int:
             print("  Sign-in: Unified Luma Control SSO (reuses your Control Passkey/session and `luma login` token)")
         elif auth_mode == "forward-auth":
             print("  Sign-in: Luma Control forwardAuth (reuses your Control session)")
-        if str(final_addon.get("id") or "") == "builder":
-            online_runners = -1
+        post_check = (final_addon.get("integrations") or {}).get("postInstallCheck")
+        if isinstance(post_check, Mapping) and str(post_check.get("endpoint") or "").strip():
+            online_count = -1
             try:
-                bstatus = client.request("GET", "/v1/builder/status")
-                online_runners = sum(1 for r in (bstatus.get("runners") or []) if isinstance(r, dict) and r.get("online") and not r.get("revoked"))
+                status_data = client.request("GET", str(post_check["endpoint"]))
+                items_key = str(post_check.get("itemsKey") or "items")
+                online_count = sum(
+                    1
+                    for r in (status_data.get(items_key) or [])
+                    if isinstance(r, dict) and r.get("online") and not r.get("revoked")
+                )
             except Exception:
-                online_runners = 0
-            if online_runners == 0:
-                builder_origin = str(final_addon.get("url") or "https://build.example.com").rstrip("/")
+                online_count = 0
+            if online_count == 0:
+                origin = str(final_addon.get("url") or "https://build.example.com").rstrip("/")
                 print("\nNext step: enroll at least one build runner (0 currently online):")
-                print("  1. luma builder token create my-runner")
-                print(f"  2. luma runner join --url {builder_origin} --token <RUNNER_TOKEN>")
+                for idx, step in enumerate(post_check.get("nextSteps") or [], start=1):
+                    print(f"  {idx}. {str(step).replace('{url}', origin)}")
         return 0
 
     if cmd == "rollback":
@@ -792,4 +780,61 @@ def cmd_addon(args: argparse.Namespace) -> int:
         print(f"[ok] Uninstalled addon {result.get('addonId')} (SSO sessions revoked).")
         return 0
 
+    if cmd == "register":
+        return cmd_addon_register(args)
+
+    if cmd == "unregister":
+        return cmd_addon_unregister(args)
+
     raise LumaError(f"unknown addon command: {cmd}")
+
+
+def cmd_addon_register(args: argparse.Namespace) -> int:
+    """Register a custom ``luma.addon/v1`` plugin YAML manifest with Luma Control."""
+    endpoint, token, insecure, resolve_ip = common._control_context(args, require_token=True)
+    client = common.ControlClient(endpoint, token, insecure=insecure, resolve_ip=resolve_ip)
+    output_format = common._output_format(args)
+
+    manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    if not manifest_arg:
+        raise LumaError("register requires a manifest file path (or '-' for stdin)")
+    if manifest_arg == "-":
+        raw_text = sys.stdin.read()
+    else:
+        path = Path(manifest_arg).expanduser().resolve()
+        if not path.is_file():
+            raise LumaError(f"addon manifest file not found: {path}")
+        raw_text = path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        raise LumaError("addon manifest is empty")
+
+    result = client.request("POST", "/v1/addons/register", {"manifest": raw_text})
+    if output_format != "text":
+        common._print_success(args, result)
+        return 0
+    item = result.get("addon") or {}
+    print(f"[ok] Registered custom addon {item.get('name')} ({item.get('id')}) [source={item.get('source') or 'custom'}].")
+    return 0
+
+
+def cmd_addon_unregister(args: argparse.Namespace) -> int:
+    """Unregister a custom plugin from Luma Control (must be uninstalled first)."""
+    endpoint, token, insecure, resolve_ip = common._control_context(args, require_token=True)
+    client = common.ControlClient(endpoint, token, insecure=insecure, resolve_ip=resolve_ip)
+    output_format = common._output_format(args)
+
+    addon_id = str(getattr(args, "addon_id", "") or "").strip()
+    if not addon_id:
+        raise LumaError("unregister requires an addon identifier")
+    if not getattr(args, "yes", False) and sys.stdin.isatty():
+        answer = input(f"Unregister custom addon {addon_id!r} from Control? [y/N]: ").strip().lower()
+        if answer not in {"y", "yes"}:
+            print("Cancelled.")
+            return 0
+
+    result = client.request("POST", f"/v1/addons/{addon_id}/unregister", {})
+    if output_format != "text":
+        common._print_success(args, result)
+        return 0
+    print(f"[ok] Unregistered custom addon {result.get('id') or addon_id}.")
+    return 0

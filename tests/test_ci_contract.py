@@ -74,12 +74,11 @@ class SourceGateTests(unittest.TestCase):
         self.assertEqual(addon["jobs"]["build"].get("needs"), "verify-addons")
 
         check_script = (ROOT / "scripts/check-luma.sh").read_text()
-        for pair in (
-            "cmp -s luma/alert_sources.py observe/alert_sources.py",
-            "cmp -s luma/log_alert_rules.py observe/log_alert_rules.py",
-            "cmp -s luma/task_results.py observe/task_results.py",
-        ):
-            self.assertIn(pair, check_script)
+        self.assertIn("python scripts/sync-contracts.py --check", check_script)
+        addon_verify = "\n".join(
+            step.get("run", "") for step in addon["jobs"]["verify-addons"].get("steps", [])
+        )
+        self.assertIn("python scripts/sync-contracts.py --check", addon_verify)
 
     def test_ghcr_image_workflows_have_single_owner_and_cover_all_addon_defaults(self):
         # Retired duplicate log-alerts workflow must not reappear
@@ -118,15 +117,50 @@ class SourceGateTests(unittest.TestCase):
         self.assertIn('"$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
         self.assertIn('"$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
 
-        # Every GHCR defaultImage in luma/assets/addons/*.yaml is published by exactly one workflow
+        # Every defaultImage in luma/assets/addons/*.yaml must be pinned (zero :latest)
+        # and every GHCR image must be published by exactly one workflow.
         published = addon_images | builder_images | control_images
         for spec_path in sorted((ROOT / "luma/assets/addons").glob("*.yaml")):
             spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
-            for image in (spec.get("defaultImages") or {}).values():
-                if not str(image).startswith("ghcr.io/liutianjie/"):
+            for svc_name, image in (spec.get("defaultImages") or {}).items():
+                img_str = str(image).strip()
+                self.assertTrue(img_str, f"{spec_path.name} defaultImages.{svc_name} must not be empty")
+                self.assertFalse(
+                    img_str.endswith(":latest"),
+                    f"{spec_path.name} defaultImages.{svc_name} must be pinned, not floating :latest ({img_str!r})",
+                )
+                self.assertTrue(
+                    ":" in img_str or "@sha256:" in img_str,
+                    f"{spec_path.name} defaultImages.{svc_name} must specify an explicit tag or digest ({img_str!r})",
+                )
+                if not img_str.startswith("ghcr.io/liutianjie/"):
                     continue
-                repo = str(image).split(":", 1)[0]
+                repo = img_str.split(":", 1)[0]
                 self.assertIn(repo, published, f"{spec_path.name} references unpublished GHCR image {image!r}")
+
+        # Bundled observe compose template must also have zero floating :latest tags
+        observe_bundle = yaml.safe_load(
+            (ROOT / "luma/assets/addons/observe/docker-compose.yml").read_text(encoding="utf-8")
+        ) or {}
+        for svc_name, svc_cfg in (observe_bundle.get("services") or {}).items():
+            img_str = str((svc_cfg or {}).get("image") or "").strip()
+            self.assertFalse(
+                img_str.endswith(":latest"),
+                f"bundled observe/docker-compose.yml service {svc_name} must not use :latest ({img_str!r})",
+            )
+
+    def test_centralized_image_versions_have_no_floating_latest(self):
+        from luma import __version__, image_versions
+
+        control_img = image_versions.default_control_image()
+        self.assertEqual(control_img, f"ghcr.io/liutianjie/luma-control:v{__version__}")
+        for img in (
+            image_versions.DEFAULT_EGRESS_IMAGE,
+            image_versions.DEFAULT_CLOUDFLARED_IMAGE,
+            control_img,
+        ):
+            self.assertFalse(img.endswith(":latest"), f"floating :latest not allowed: {img!r}")
+            self.assertIn(":", img)
 
 
 class CliReferenceTests(unittest.TestCase):

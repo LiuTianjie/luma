@@ -260,6 +260,24 @@ class EgressDirectDomainRulesTests(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(again, updated)
 
+    def test_dns_servers_configurable_via_luma_dns_servers_env(self):
+        import os
+        from luma.egress import DEFAULT_DNS_SERVERS, configured_dns_servers
+
+        with patch.dict(os.environ, {"LUMA_DNS_SERVERS": ""}, clear=False):
+            self.assertEqual(configured_dns_servers(), list(DEFAULT_DNS_SERVERS))
+            cfg_default = yaml.safe_load(minimal_mihomo_provider_config("https://sub.example.com/clash"))
+            self.assertEqual(cfg_default["dns"]["nameserver"], list(DEFAULT_DNS_SERVERS))
+
+        with patch.dict(os.environ, {"LUMA_DNS_SERVERS": "1.1.1.1, 9.9.9.9 8.8.8.8"}, clear=False):
+            self.assertEqual(configured_dns_servers(), ["1.1.1.1", "9.9.9.9", "8.8.8.8"])
+            cfg_custom = yaml.safe_load(minimal_mihomo_provider_config("https://sub.example.com/clash"))
+            self.assertEqual(cfg_custom["dns"]["nameserver"], ["1.1.1.1", "9.9.9.9", "8.8.8.8"])
+
+        with patch.dict(os.environ, {"LUMA_DNS_SERVERS": "bad-host;rm -rf /"}, clear=False):
+            with self.assertRaises(LumaError):
+                configured_dns_servers()
+
 
 if __name__ == "__main__":
     unittest.main()

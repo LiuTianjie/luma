@@ -25,6 +25,37 @@ uiCapabilities:
   - observe.dashboards
   - observe.alerts
   - observe.settings
+capabilityMeta:
+  observe.status:
+    en: Cluster observability stack health and component status overview.
+    zh: 集群可观测栈健康度与各组件运行状态总览。
+  observe.apps:
+    en: Per-application CPU, memory, latency, and error-rate telemetry views.
+    zh: 应用级 CPU、内存、请求延迟与错误率指标视图。
+  observe.logs:
+    en: Full-text structured log search powered by VictoriaLogs.
+    zh: 基于 VictoriaLogs 的结构化日志全文检索。
+  observe.traces:
+    en: Distributed OpenTelemetry trace waterfall powered by Tempo.
+    zh: 基于 Tempo 的分布式 OpenTelemetry 链路追踪瀑布流。
+  observe.dashboards:
+    en: Embedded Grafana dashboards via zero-config Control forwardAuth SSO.
+    zh: 通过 Control forwardAuth 免密直达的内置 Grafana 仪表盘。
+  observe.alerts:
+    en: Unified metric and log alerting rules with Feishu/Webhook delivery.
+    zh: 统一指标与日志告警规则及飞书/Webhook 通知。
+  observe.settings:
+    en: Observability retention, OTLP ingestion tokens, and extension rule management.
+    zh: 可观测数据保留策略、OTLP 上报令牌与扩展规则管理。
+placement:
+  subdomainPrefix: ""
+  regionStrategy: manager
+  nodeStrategy: manager
+  pinReason:
+    en: Runs host-network observability stack pinned to the Manager node.
+    zh: 运行宿主网络可观测栈，必须固定在 Manager 节点。
+sourceBuild:
+  useSourceCompose: true
 requirements:
   minMemoryMb: 6144
   recommendedMemoryMb: 8192
@@ -35,19 +66,19 @@ requirements:
     en: Runs 13 observability components (VictoriaMetrics, VictoriaLogs, Tempo, Grafana, OTel Collector) pinned to the Manager node; >= 8 GiB RAM on Manager is recommended.
     zh: 包含 13 个可观测组件（VictoriaMetrics、VictoriaLogs、Tempo、Grafana、OTel Collector），固定运行在 Manager 节点，建议 Manager 至少 8 GiB 可用/总内存。
 defaultImages:
-  log-alerts: ghcr.io/liutianjie/luma-observe-log-alerts:latest
-  collector: ghcr.io/liutianjie/luma-observe-collector:latest
-  tempo: ghcr.io/liutianjie/luma-observe-tempo:latest
+  log-alerts: ghcr.io/liutianjie/luma-observe-log-alerts:v0.3.0
+  collector: ghcr.io/liutianjie/luma-observe-collector:v0.3.0
+  tempo: ghcr.io/liutianjie/luma-observe-tempo:v0.3.0
   victoria: victoriametrics/victoria-metrics:v1.114.0
-  vmalert: ghcr.io/liutianjie/luma-observe-vmalert:latest
-  alertmanager: ghcr.io/liutianjie/luma-observe-alertmanager:latest
+  vmalert: ghcr.io/liutianjie/luma-observe-vmalert:v0.3.0
+  alertmanager: ghcr.io/liutianjie/luma-observe-alertmanager:v0.3.0
   victoria-logs: victoriametrics/victoria-logs:v1.25.0
-  log-shipper: ghcr.io/liutianjie/luma-observe-python:latest
-  nomad-exporter: ghcr.io/liutianjie/luma-observe-python:latest
-  feishu-webhook: ghcr.io/liutianjie/luma-observe-python:latest
-  host-gateway: ghcr.io/liutianjie/luma-observe-python:latest
-  observe-access: ghcr.io/liutianjie/luma-observe-access:latest
-  grafana: ghcr.io/liutianjie/luma-observe-grafana:latest
+  log-shipper: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+  nomad-exporter: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+  feishu-webhook: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+  host-gateway: ghcr.io/liutianjie/luma-observe-python:v0.3.0
+  observe-access: ghcr.io/liutianjie/luma-observe-access:v0.3.0
+  grafana: ghcr.io/liutianjie/luma-observe-grafana:v0.3.0
 presets:
   - id: manager
     label:
@@ -93,3 +124,13 @@ autoSecrets:
     bytes: 32
     format: urlsafe
     description: Bearer token for external OTLP metrics/traces ingestion via observe-access.
+render:
+  mode: compose-bundle
+  bundleDir: observe
+  pinImages: true
+  secretBindings:
+    feishu-webhook:
+      - FEISHU_WEBHOOK_URL
+    observe-access:
+      - LUMA_OBSERVE_READ_TOKEN
+      - LUMA_OBSERVE_INGEST_TOKEN

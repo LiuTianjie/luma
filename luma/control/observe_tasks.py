@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..errors import LumaError
 from .observe import observe_base_url
+from .observe_endpoints import logs_url, traces_url
 from .state import load_state, require_token
 
 READ_SLOTS = asyncio.Semaphore(6)
@@ -126,8 +127,8 @@ async def _read(view: str, query: dict) -> dict:
     # Control-only optional dependency; importing the CLI remains Python 3.9 safe.
     from luma_observe.query import ObserveClient, QueryUnavailable, ReadEndpoints
 
-    endpoints = ReadEndpoints(metrics=observe_base_url(), logs="http://127.0.0.1:9428",
-                              traces="http://127.0.0.1:3200")
+    endpoints = ReadEndpoints(metrics=observe_base_url(), logs=logs_url(),
+                              traces=traces_url())
     class ScopedClient(ObserveClient):
         async def request(self, kind, path, params=None):
             params = dict(params or {})
