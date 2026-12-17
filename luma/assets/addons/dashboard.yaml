@@ -20,6 +20,15 @@ ui:
   dashboardPath: /
   healthPath: /dashboard/
 uiCapabilities: []
+placement:
+  subdomainPrefix: ""
+  regionStrategy: manager
+  nodeStrategy: manager
+  pinReason:
+    en: Served directly from Luma Control on the Manager node.
+    zh: 由 Manager 节点上的 Luma Control 直接提供静态资源服务。
+sourceBuild:
+  useSourceCompose: false
 requirements:
   minMemoryMb: 0
   recommendedMemoryMb: 0

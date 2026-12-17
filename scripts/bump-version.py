@@ -34,6 +34,12 @@ VERSION_REFERENCE_PATTERNS = [
     re.compile(r"(luma-control:v)\d+\.\d+\.\d+"),
     re.compile(r"(--install-ref v)\d+\.\d+\.\d+"),
 ]
+ADDON_SPEC_FILES = sorted((ROOT / "luma" / "assets" / "addons").glob("*.yaml"))
+ADDON_IMAGE_PATTERNS = [
+    re.compile(r"(luma-eye:v)\d+\.\d+\.\d+"),
+    re.compile(r"(luma-eye-clickhouse:v)\d+\.\d+\.\d+"),
+    re.compile(r"(luma-observe-[a-z0-9-]+:v)\d+\.\d+\.\d+"),
+]
 
 
 def main() -> int:
@@ -70,6 +76,9 @@ def main() -> int:
     for path in VERSION_REFERENCE_FILES:
         text = path.read_text(encoding="utf-8")
         path.write_text(replace_reference_versions(text, next_version), encoding="utf-8")
+    for path in ADDON_SPEC_FILES:
+        text = path.read_text(encoding="utf-8")
+        path.write_text(replace_reference_versions(text, next_version, ADDON_IMAGE_PATTERNS), encoding="utf-8")
     print(f"{current} -> {next_version}")
     return 0
 
@@ -102,22 +111,31 @@ def replace_version(text: str, current: str, next_version: str, path: Path) -> s
     return re.sub(r'^__version__ = "[^"]+"$', f'__version__ = "{next_version}"', text, count=1, flags=re.MULTILINE)
 
 
-def replace_reference_versions(text: str, next_version: str) -> str:
-    for pattern in VERSION_REFERENCE_PATTERNS:
+def replace_reference_versions(
+    text: str,
+    next_version: str,
+    patterns: list[re.Pattern[str]] | None = None,
+) -> str:
+    for pattern in (VERSION_REFERENCE_PATTERNS if patterns is None else patterns):
         text = pattern.sub(rf"\g<1>{next_version}", text)
     return text
 
 
 def check_reference_versions(current: str) -> None:
     mismatches: list[str] = []
-    for path in VERSION_REFERENCE_FILES:
-        text = path.read_text(encoding="utf-8")
-        for pattern in VERSION_REFERENCE_PATTERNS:
-            for match in pattern.finditer(text):
-                prefix = match.group(1)
-                version = match.group(0).removeprefix(prefix).removeprefix("v")
-                if version != current:
-                    mismatches.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
+    checks = [
+        (VERSION_REFERENCE_FILES, VERSION_REFERENCE_PATTERNS),
+        (ADDON_SPEC_FILES, ADDON_IMAGE_PATTERNS),
+    ]
+    for files, patterns in checks:
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for pattern in patterns:
+                for match in pattern.finditer(text):
+                    prefix = match.group(1)
+                    version = match.group(0).removeprefix(prefix).removeprefix("v")
+                    if version != current:
+                        mismatches.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
     if mismatches:
         details = "\n".join(mismatches)
         raise SystemExit(f"version references disagree with {current}:\n{details}")

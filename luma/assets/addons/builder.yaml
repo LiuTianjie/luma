@@ -14,6 +14,7 @@ auth:
   consolePath: /
   cliAuth: control-token
   controlUrlEnv: LUMA_CONTROL_URL
+  urlOverrideEnv: LUMA_BUILD_URL
   needsControlDeployToken: true
 ui:
   icon: builder
@@ -23,6 +24,33 @@ ui:
 uiCapabilities:
   - builder.git_import
   - builder.runs
+capabilityMeta:
+  builder.git_import:
+    en: Import Git repositories and trigger remote container builds directly from the Dashboard.
+    zh: 在控制台直接导入 Git 仓库并触发远程容器构建部署。
+  builder.runs:
+    en: Inspect distributed build runs, runner pool status, and BuildKit build logs.
+    zh: 查看分布式构建历史、Runner 构建池状态与 BuildKit 构建日志。
+placement:
+  subdomainPrefix: build
+  regionStrategy: manager
+  nodeStrategy: manager
+  pinReason:
+    en: Pinning one node keeps the local SQLite build queue volume persistent.
+    zh: 固定单台节点可保持本地 SQLite 构建队列数据卷持久化。
+sourceBuild:
+  useSourceCompose: false
+integrations:
+  credentialReuse:
+    - registry
+    - git-provider
+  mirrorConfigEnvToSecrets: true
+  postInstallCheck:
+    endpoint: /v1/builder/status
+    itemsKey: runners
+    nextSteps:
+      - luma builder token create my-runner
+      - luma runner join --url {url} --token <RUNNER_TOKEN>
 requirements:
   minMemoryMb: 256
   recommendedMemoryMb: 512
@@ -33,7 +61,7 @@ requirements:
     en: Lightweight SQLite build queue (~0.5 GiB RAM). Container builds run on enrolled Runners rather than this server; pinning one node keeps build history persistent.
     zh: 轻量级 SQLite 构建队列服务（约需 0.5 GiB 内存，实际构建由外部 Runner 执行）。因含本地有状态数据卷，建议固定到单台节点。
 defaultImages:
-  server: ghcr.io/liutianjie/luma-build-server:latest
+  server: ghcr.io/liutianjie/luma-build-server:v0.2.76
 presets:
   - id: default
     label:
@@ -219,3 +247,81 @@ configSchema:
       en: Brief wait before falling back from a warm cache runner to another runner.
       zh: 优先等待命中缓存的构建机空闲的秒数。
 autoSecrets: []
+render:
+  mode: declarative
+  composeFilename: docker-compose.yml
+  requiredConfig:
+    - domain
+  derivedVars:
+    controlUrl: controlUrl
+    pushHostOrRegistryHost: pushHostOrRegistryHost
+  volumes:
+    luma-build-data:
+      initialize: empty
+  services:
+    server:
+      sidecar:
+        node: "{node}"
+        exposure: "{exposure}"
+        domain: "{domain}"
+        port: 8090
+        replicas: 1
+      image:
+        localFallback: luma-build-server:local
+        requirePinned: true
+      restart: unless-stopped
+      ports:
+        - "8090:8090"
+      env:
+        LUMA_CONTROL_URL:
+          value: "{controlUrl}"
+          secretFallback: LUMA_CONTROL_URL
+        LUMA_ADDON_ID: "{addonId}"
+        LUMA_DEPLOY_TOKEN:
+          secret: LUMA_DEPLOY_TOKEN
+        LUMA_BUILD_REGISTRY_HOST:
+          value: "{registryHost}"
+          secretFallback: LUMA_BUILD_REGISTRY_HOST
+        LUMA_BUILD_PUSH_HOST:
+          value: "{pushHostOrRegistryHost}"
+          secretFallback: LUMA_BUILD_PUSH_HOST
+        LUMA_BUILD_REGISTRY_NAMESPACE:
+          value: "{registryNamespace}"
+          secretFallback: LUMA_BUILD_REGISTRY_NAMESPACE
+        LUMA_BUILD_REGISTRY_USERNAME:
+          value: "{registryUsername}"
+          secretFallback: LUMA_BUILD_REGISTRY_USERNAME
+        LUMA_BUILD_REGISTRY_PASSWORD:
+          secret: LUMA_BUILD_REGISTRY_PASSWORD
+        GITHUB_TOKEN:
+          secret: GITHUB_TOKEN
+        GITEA_HOST:
+          value: "{giteaHost}"
+          secretFallback: GITEA_HOST
+        GITEA_USERNAME:
+          value: "{giteaUsername}"
+          secretFallback: GITEA_USERNAME
+        GITEA_TOKEN:
+          secret: GITEA_TOKEN
+        LUMA_BUILD_AFFINITY_SECONDS: "{affinitySeconds}"
+      volumes:
+        - luma-build-data:/var/lib/luma-build
+      healthcheck:
+        test:
+          - CMD
+          - python3
+          - -c
+          - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"
+        interval: 15s
+        timeout: 5s
+        retries: 3
+      deploy:
+        resources:
+          reservations:
+            cpus: "0.10"
+            memory: 128M
+          limits:
+            memory: 512M
+      sourceBuild:
+        context: "."
+        dockerfile: Dockerfile.server

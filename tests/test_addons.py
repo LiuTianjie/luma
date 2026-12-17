@@ -1,6 +1,8 @@
 """Tests for the unified Luma Addon catalog, lifecycle API, and generalized Control SSO."""
+import ast
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 from pathlib import Path
@@ -10,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 from luma import addons as addon_specs
-from luma.control import addons as control_addons, dashboard_auth, database, state as control_state
+from luma.control import addons as control_addons, dashboard_auth, database, rbac, state as control_state
 from tests.test_dashboard_auth import DashboardAuthBase, ORIGIN, b64url
 
 EYE_DOMAIN = "eye.example.com"
@@ -639,3 +641,507 @@ class AddonPlatformTests(DashboardAuthBase):
         )
         self.assertEqual(solo_cfg.status_code, 200, solo_cfg.text)
         self.assertEqual(solo_cfg.json()["addon"]["config"]["node"], "solo-home")
+
+    def test_zero_hardcoded_addon_id_branches_ast(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        forbidden_ids = {"eye", "builder", "observe"}
+        text_pattern = re.compile(r"""addon_id\s*==\s*["'](eye|builder|observe)["']""")
+
+        for rel_path in ("luma/addons.py", "luma/control/addons.py", "luma/cli/addons.py"):
+            source = (repo_root / rel_path).read_text(encoding="utf-8")
+            self.assertIsNone(
+                text_pattern.search(source),
+                f"{rel_path} must not branch on hardcoded addon_id == eye|builder|observe",
+            )
+            tree = ast.parse(source, filename=rel_path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Compare):
+                    continue
+                for operand in [node.left, *node.comparators]:
+                    if isinstance(operand, ast.Constant) and operand.value in forbidden_ids:
+                        self.fail(
+                            f"{rel_path}:{node.lineno} contains hardcoded addon comparison against {operand.value!r}"
+                        )
+                    if isinstance(operand, (ast.Set, ast.Tuple, ast.List)):
+                        consts = {
+                            elt.value
+                            for elt in operand.elts
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        }
+                        hit = consts & forbidden_ids
+                        if hit:
+                            self.fail(
+                                f"{rel_path}:{node.lineno} contains hardcoded addon membership check against {sorted(hit)}"
+                            )
+
+    def test_infer_config_preserves_eye_cdn_and_declarative_preset(self):
+        eye_spec = addon_specs.load_addon_catalog()["eye"]
+        sidecar = (
+            "name: luma-eye\n"
+            "compose: docker-compose.yml\n"
+            "region: global\n"
+            "services:\n"
+            "  eye:\n"
+            "    node: edge-1\n"
+            "    exposure: node-edge\n"
+            "    domain: eye.example.com\n"
+            "    port: 8090\n"
+            "    cdn: esa\n"
+        )
+        preset, cfg = addon_specs.infer_config_from_deployment(eye_spec, sidecar)
+        self.assertEqual(preset, "node-edge")
+        self.assertEqual(cfg["cdn"], "esa")
+        self.assertEqual(cfg["node"], "edge-1")
+
+    def test_open_plugin_catalog_dropin_dir_and_official_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dropin = Path(tmp)
+            # Valid local drop-in custom addon
+            (dropin / "acme-notes.yaml").write_text(
+                "apiVersion: luma.addon/v1\n"
+                "id: acme-notes\n"
+                "name: Acme Notes\n"
+                "stack: acme-notes\n"
+                "primaryService: notes\n"
+                "defaultImages:\n"
+                "  notes: ghcr.io/acme/notes:v1.2.0\n"
+                "render:\n"
+                "  mode: declarative\n"
+                "  services:\n"
+                "    notes:\n"
+                "      sidecar:\n"
+                "        exposure: '{exposure}'\n"
+                "        domain: '{domain}'\n"
+                "        port: 8080\n",
+                encoding="utf-8",
+            )
+            # Attempt to overwrite official eye addon -> MUST be ignored
+            (dropin / "eye-hijack.yaml").write_text(
+                "apiVersion: luma.addon/v1\n"
+                "id: eye\n"
+                "name: Fake Eye\n"
+                "stack: fake-eye\n",
+                encoding="utf-8",
+            )
+            # Attempt to hijack official stack -> MUST be ignored
+            (dropin / "stack-hijack.yaml").write_text(
+                "apiVersion: luma.addon/v1\n"
+                "id: stack-hijack\n"
+                "name: Stack Hijack\n"
+                "stack: luma-eye\n",
+                encoding="utf-8",
+            )
+
+            catalog = addon_specs.load_addon_catalog(extra_dir=dropin)
+            self.assertEqual(catalog["eye"]["source"], "official")
+            self.assertEqual(catalog["eye"]["name"], "Luma Eye")
+            self.assertNotIn("stack-hijack", catalog)
+            self.assertIn("acme-notes", catalog)
+            self.assertEqual(catalog["acme-notes"]["source"], "local")
+
+            # Also verify LUMA_ADDONS_DIR env discovery
+            with patch.dict(os.environ, {"LUMA_ADDONS_DIR": str(dropin)}):
+                env_catalog = addon_specs.load_addon_catalog()
+            self.assertIn("acme-notes", env_catalog)
+            self.assertEqual(env_catalog["acme-notes"]["source"], "local")
+
+    def test_parse_addon_spec_yaml_strict_validation_and_traversal_guards(self):
+        # Rejects missing render block on compose addons
+        with self.assertRaises(addon_specs.LumaError):
+            addon_specs.parse_addon_spec_yaml(
+                "apiVersion: luma.addon/v1\nid: no-render\nname: No Render\nstack: no-render\n"
+            )
+        # Rejects path traversal in sourceDir
+        with self.assertRaises(addon_specs.LumaError):
+            addon_specs.parse_addon_spec_yaml(
+                "apiVersion: luma.addon/v1\nid: bad-src\nkind: static-bundle\nsourceDir: ../../etc\n"
+            )
+        # Rejects path traversal in sourceBuild.dockerfile
+        with self.assertRaises(addon_specs.LumaError):
+            addon_specs.parse_addon_spec_yaml(
+                "apiVersion: luma.addon/v1\n"
+                "id: bad-df\n"
+                "stack: bad-df\n"
+                "render:\n"
+                "  mode: declarative\n"
+                "  services:\n"
+                "    app:\n"
+                "      sourceBuild:\n"
+                "        context: .\n"
+                "        dockerfile: ../secret.Dockerfile\n"
+            )
+        # Rejects custom compose-bundle referencing server bundleDir
+        with self.assertRaises(addon_specs.LumaError):
+            addon_specs.parse_addon_spec_yaml(
+                "apiVersion: luma.addon/v1\n"
+                "id: bad-bundle\n"
+                "stack: bad-bundle\n"
+                "render:\n"
+                "  mode: compose-bundle\n"
+                "  bundleDir: observe\n"
+            )
+        # Rejects reserved addon IDs and unsafe stack names
+        for bad_yaml in (
+            "apiVersion: luma.addon/v1\nid: register\nkind: static-bundle\n",
+            "apiVersion: luma.addon/v1\nid: summary\nkind: static-bundle\n",
+            "apiVersion: luma.addon/v1\nid: good-id\nstack: ../evil\nkind: static-bundle\n",
+        ):
+            with self.assertRaises(addon_specs.LumaError):
+                addon_specs.parse_addon_spec_yaml(bad_yaml)
+
+    def test_custom_plugin_register_lifecycle_sso_rbac_and_unregister(self):
+        custom_yaml = (
+            "apiVersion: luma.addon/v1\n"
+            "id: acme-wiki\n"
+            "name: Acme Wiki\n"
+            "category: docs\n"
+            "stack: acme-wiki\n"
+            "primaryService: wiki\n"
+            "auth:\n"
+            "  mode: control-sso\n"
+            "  callbackPath: /auth/callback\n"
+            "  consolePath: /\n"
+            "  controlUrlEnv: LUMA_CONTROL_URL\n"
+            "  publicUrlEnv: WIKI_PUBLIC_URL\n"
+            "uiCapabilities:\n"
+            "  - wiki.docs\n"
+            "capabilityMeta:\n"
+            "  wiki.docs:\n"
+            "    en: Team wiki documentation portal.\n"
+            "    zh: 团队文档知识库入口。\n"
+            "placement:\n"
+            "  subdomainPrefix: wiki\n"
+            "  regionStrategy: any\n"
+            "  nodeStrategy: max-memory\n"
+            "defaultImages:\n"
+            "  wiki: ghcr.io/acme/wiki:v1.0.0\n"
+            "configSchema:\n"
+            "  - key: domain\n"
+            "    type: domain\n"
+            "    required: true\n"
+            "  - key: region\n"
+            "    type: region\n"
+            "    required: true\n"
+            "    default: cn\n"
+            "  - key: exposure\n"
+            "    type: select\n"
+            "    required: true\n"
+            "    default: cn-edge\n"
+            "    options: [cn-edge, external-edge]\n"
+            "  - key: node\n"
+            "    type: node\n"
+            "    required: false\n"
+            "    default: ''\n"
+            "autoSecrets:\n"
+            "  - name: WIKI_SESSION_SECRET\n"
+            "    bytes: 24\n"
+            "    format: hex\n"
+            "render:\n"
+            "  mode: declarative\n"
+            "  requiredConfig: [domain]\n"
+            "  volumes:\n"
+            "    wiki-data:\n"
+            "      initialize: empty\n"
+            "  services:\n"
+            "    wiki:\n"
+            "      sidecar:\n"
+            "        node: '{node}'\n"
+            "        exposure: '{exposure}'\n"
+            "        domain: '{domain}'\n"
+            "        port: 3000\n"
+            "        replicas: 1\n"
+            "      restart: unless-stopped\n"
+            "      env:\n"
+            "        LUMA_CONTROL_URL: '{controlUrl}'\n"
+            "        WIKI_PUBLIC_URL: '{publicUrl}'\n"
+            "      secretEnv:\n"
+            "        - WIKI_SESSION_SECRET\n"
+            "      volumes:\n"
+            "        - wiki-data:/data\n"
+        )
+
+        # Register via YAML manifest
+        reg = self.client.post(
+            "/v1/addons/register",
+            headers=self.bearer(),
+            json={"manifest": custom_yaml},
+        )
+        self.assertEqual(reg.status_code, 200, reg.text)
+        reg_addon = reg.json()["addon"]
+        self.assertEqual(reg_addon["id"], "acme-wiki")
+        self.assertEqual(reg_addon["source"], "custom")
+        self.assertEqual(reg_addon["suggestedDomain"], "wiki.example.com")
+        self.assertEqual(reg_addon["placement"]["subdomainPrefix"], "wiki")
+        self.assertIn("wiki.docs", reg_addon["capabilityMeta"])
+
+        # Registering an inline compose-bundle spec via `spec` object also works
+        bundle_spec = {
+            "apiVersion": "luma.addon/v1",
+            "id": "acme-bundle",
+            "name": "Acme Bundle",
+            "stack": "acme-bundle",
+            "primaryService": "web",
+            "defaultImages": {"web": "ghcr.io/acme/web:v2.0.0"},
+            "configSchema": [{"key": "region", "type": "region", "required": True, "default": "cn"}],
+            "autoSecrets": [{"name": "ACME_BUNDLE_TOKEN", "bytes": 16, "format": "hex"}],
+            "render": {
+                "mode": "compose-bundle",
+                "sidecarYaml": "name: acme-bundle\ncompose: docker-compose.yml\nregion: cn\nservices:\n  web:\n    exposure: none\n",
+                "composeYaml": "services:\n  web:\n    image: placeholder:v0\n",
+                "pinImages": True,
+                "secretBindings": {"web": ["ACME_BUNDLE_TOKEN"]},
+            },
+        }
+        reg_bundle = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": bundle_spec})
+        self.assertEqual(reg_bundle.status_code, 200, reg_bundle.text)
+        self.assertEqual(
+            self.client.post("/v1/addons/acme-bundle/configure", headers=self.bearer(), json={"config": {"region": "global"}}).status_code,
+            200,
+        )
+        bundle_rendered = self.client.post("/v1/addons/acme-bundle/render", headers=self.bearer(), json={})
+        self.assertEqual(bundle_rendered.status_code, 200, bundle_rendered.text)
+        bundle_cp = yaml.safe_load(bundle_rendered.json()["rendered"]["composeYaml"])
+        self.assertEqual(bundle_cp["services"]["web"]["image"], "ghcr.io/acme/web:v2.0.0")
+        self.assertEqual(bundle_cp["services"]["web"]["environment"]["ACME_BUNDLE_TOKEN"], "${ACME_BUNDLE_TOKEN}")
+
+        # Refuses overwriting official addon ID or official stack
+        for bad_payload in (
+            {"manifest": custom_yaml.replace("id: acme-wiki", "id: eye")},
+            {"manifest": custom_yaml.replace("stack: acme-wiki", "stack: luma-eye")},
+        ):
+            bad = self.client.post("/v1/addons/register", headers=self.bearer(), json=bad_payload)
+            self.assertEqual(bad.status_code, 400, bad.text)
+
+        # Configure + render custom declarative addon
+        cfg = self.client.post(
+            "/v1/addons/acme-wiki/configure",
+            headers=self.bearer(),
+            json={"config": {"domain": "wiki.example.com", "region": "cn", "exposure": "cn-edge"}, "requireComplete": True},
+        )
+        self.assertEqual(cfg.status_code, 200, cfg.text)
+        self.assertEqual(cfg.json()["generatedSecrets"], ["WIKI_SESSION_SECRET"])
+
+        ren = self.client.post("/v1/addons/acme-wiki/render", headers=self.bearer(), json={})
+        self.assertEqual(ren.status_code, 200, ren.text)
+        sc = yaml.safe_load(ren.json()["rendered"]["sidecarYaml"])
+        cp = yaml.safe_load(ren.json()["rendered"]["composeYaml"])
+        self.assertEqual(sc["services"]["wiki"]["domain"], "wiki.example.com")
+        self.assertEqual(cp["services"]["wiki"]["image"], "ghcr.io/acme/wiki:v1.0.0")
+        self.assertEqual(cp["services"]["wiki"]["environment"]["WIKI_SESSION_SECRET"], "${WIKI_SESSION_SECRET}")
+        self.assertEqual(cp["services"]["wiki"]["environment"]["WIKI_PUBLIC_URL"], "https://wiki.example.com")
+
+        # Unified Control SSO works out of the box for custom plugins
+        info = self.client.get("/v1/auth/addon/acme-wiki/info")
+        self.assertEqual(info.status_code, 200, info.text)
+        self.assertEqual(info.json(), {"addonId": "acme-wiki", "name": "Acme Wiki"})
+
+        # RBAC: viewer token is rejected on register / unregister / recommend-placement
+        owner = rbac.owner_principal()
+        viewer = rbac.create_user(owner, {"username": "alice", "role": "viewer"})["user"]
+        viewer_tok = rbac.create_api_token(
+            owner,
+            {"name": "alice-read", "userId": viewer["id"], "role": "viewer"},
+        )["token"]
+        v_headers = {"Authorization": f"Bearer {viewer_tok}"}
+        self.assertEqual(self.client.post("/v1/addons/register", headers=v_headers, json={"manifest": custom_yaml}).status_code, 403)
+        self.assertEqual(self.client.post("/v1/addons/acme-wiki/unregister", headers=v_headers, json={}).status_code, 403)
+        self.assertEqual(self.client.post("/v1/addons/acme-wiki/recommend-placement", headers=v_headers, json={}).status_code, 403)
+
+        # Cannot unregister while deployment is active
+        control_state.mutate_state(
+            lambda s: s.setdefault("deployments", {}).setdefault("compose", {}).update(
+                {"acme-wiki": {"name": "acme-wiki", "status": "active", "manifest": "name: acme-wiki\nregion: cn\n"}}
+            )
+        )
+        blocked = self.client.post("/v1/addons/acme-wiki/unregister", headers=self.bearer(), json={})
+        self.assertEqual(blocked.status_code, 400, blocked.text)
+        self.assertIn("uninstall", blocked.text.lower())
+
+        # Refuses unregistering official addons
+        off_unreg = self.client.post("/v1/addons/eye/unregister", headers=self.bearer(), json={})
+        self.assertEqual(off_unreg.status_code, 400, off_unreg.text)
+
+        # Mark deployment removed, then unregister succeeds
+        control_state.mutate_state(
+            lambda s: s["deployments"]["compose"]["acme-wiki"].update({"status": "removed"})
+        )
+        ok_unreg = self.client.post("/v1/addons/acme-wiki/unregister", headers=self.bearer(), json={})
+        self.assertEqual(ok_unreg.status_code, 200, ok_unreg.text)
+        self.assertEqual(ok_unreg.json(), {"unregistered": True, "id": "acme-wiki"})
+        listed_ids = [a["id"] for a in self.client.get("/v1/addons", headers=self.bearer()).json()["addons"]]
+        self.assertNotIn("acme-wiki", listed_ids)
+        self.assertIn("acme-bundle", listed_ids)
+
+    def test_canonical_placement_engine_disk_aware_scoring_and_additive_api_metadata(self):
+        gib = 1024 * 1024 * 1024
+        control_state.mutate_state(lambda s: s.update({
+            "nodes": {
+                "big-disk-full": {
+                    "name": "big-disk-full",
+                    "region": "global",
+                    "status": "manager",
+                    "agent": {
+                        "status": "ready",
+                        "metrics": {
+                            "memoryTotalBytes": 16 * gib,
+                            "memoryAvailableBytes": 12 * gib,
+                            "cpuCount": 8,
+                            "diskUsedPercent": 91.5,
+                        },
+                    },
+                },
+                "healthy-worker": {
+                    "name": "healthy-worker",
+                    "region": "global",
+                    "agent": {
+                        "status": "ready",
+                        "metrics": {
+                            "memoryTotalBytes": 8 * gib,
+                            "memoryAvailableBytes": 6 * gib,
+                            "cpuCount": 4,
+                            "diskUsedPercent": 42.0,
+                        },
+                    },
+                },
+                "edge-pub": {
+                    "name": "edge-pub",
+                    "region": "global",
+                    "publicIngress": {"enabled": True},
+                    "agent": {
+                        "status": "ready",
+                        "metrics": {
+                            "memoryTotalBytes": 4 * gib,
+                            "memoryAvailableBytes": 3 * gib,
+                            "cpuCount": 2,
+                            "diskUsedPercent": 30.0,
+                        },
+                    },
+                },
+            },
+        }))
+
+        listed = self.client.get("/v1/addons", headers=self.bearer())
+        self.assertEqual(listed.status_code, 200, listed.text)
+        body = listed.json()
+        node_by_name = {n["name"]: n for n in body["nodeDetails"]}
+        self.assertEqual(node_by_name["big-disk-full"]["diskUsedPercent"], 91.5)
+        self.assertEqual(node_by_name["healthy-worker"]["diskUsedPercent"], 42.0)
+
+        by_id = {item["id"]: item for item in body["addons"]}
+        for aid in ("dashboard", "builder", "eye", "observe"):
+            item = by_id[aid]
+            self.assertEqual(item["source"], "official")
+            self.assertIn("placement", item)
+            self.assertIn("integrations", item)
+            self.assertIn("capabilityMeta", item)
+            self.assertIn("sourceBuild", item)
+        self.assertTrue(by_id["observe"]["sourceBuild"]["useSourceCompose"])
+        self.assertFalse(by_id["eye"]["sourceBuild"]["useSourceCompose"])
+        self.assertEqual(by_id["builder"]["integrations"]["credentialReuse"], ["registry", "git-provider"])
+
+        # Eye all-in-one penalizes big-disk-full (91.5% >= 85%) and picks healthy-worker!
+        rec_eye = self.client.post(
+            "/v1/addons/eye/recommend-placement",
+            headers=self.bearer(),
+            json={"region": "global", "preset": "all-in-one"},
+        )
+        self.assertEqual(rec_eye.status_code, 200, rec_eye.text)
+        rec_eye_data = rec_eye.json()
+        self.assertEqual(rec_eye_data["recommendedRegion"], "global")
+        self.assertEqual(rec_eye_data["recommendedNode"], "healthy-worker")
+        self.assertIn("requirements", rec_eye_data)
+        scored_by_name = {n["name"]: n for n in rec_eye_data["nodes"]}
+        self.assertTrue(scored_by_name["big-disk-full"]["diskWarning"])
+        self.assertFalse(scored_by_name["healthy-worker"]["diskWarning"])
+
+        # Eye node-edge prefers public-ingress node with healthy disk
+        rec_edge = self.client.post(
+            "/v1/addons/eye/recommend-placement",
+            headers=self.bearer(),
+            json={"preset": "node-edge"},
+        )
+        self.assertEqual(rec_edge.status_code, 200, rec_edge.text)
+        self.assertEqual(rec_edge.json()["recommendedNode"], "edge-pub")
+
+        # Observe has pinPolicy=manager, so it stays pinned to Manager node
+        rec_obs = self.client.post(
+            "/v1/addons/observe/recommend-placement",
+            headers=self.bearer(),
+            json={},
+        )
+        self.assertEqual(rec_obs.status_code, 200, rec_obs.text)
+        self.assertEqual(rec_obs.json()["recommendedNode"], "big-disk-full")
+
+    def test_cli_register_unregister_and_declarative_source_build(self):
+        from luma.cli import addons as cli_addons, parser as cli_parser
+
+        p = cli_parser.build_parser()
+        reg_args = p.parse_args(["addon", "register", "my-plugin.yaml", "--format", "json"])
+        self.assertEqual(reg_args.addon_command, "register")
+        self.assertEqual(reg_args.manifest, "my-plugin.yaml")
+
+        unreg_args = p.parse_args(["addon", "unregister", "acme-wiki", "--yes", "--format", "json"])
+        self.assertEqual(unreg_args.addon_command, "unregister")
+        self.assertEqual(unreg_args.addon_id, "acme-wiki")
+        self.assertTrue(unreg_args.yes)
+
+        calls = []
+
+        class FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            def request(self, method, path, body=None, timeout=None):
+                calls.append((method, path, body))
+                if path == "/v1/addons/register":
+                    return {"addon": {"id": "acme-wiki", "name": "Acme Wiki", "source": "custom"}, "registered": True}
+                if path.endswith("/unregister"):
+                    return {"unregistered": True, "id": "acme-wiki"}
+                return {"rendered": {"sidecarYaml": "name: custom-obs\nregion: global\n", "composeYaml": ""}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_file = Path(tmp) / "plugin.yaml"
+            manifest_file.write_text("apiVersion: luma.addon/v1\nid: acme-wiki\n", encoding="utf-8")
+            reg_args.manifest = str(manifest_file)
+            with (
+                patch("luma.cli.common._control_context", return_value=("https://ctl", "tok", False, None)),
+                patch("luma.cli.common.ControlClient", FakeClient),
+                patch("luma.cli.common._print_success"),
+            ):
+                self.assertEqual(cli_addons.cmd_addon_register(reg_args), 0)
+                self.assertEqual(cli_addons.cmd_addon_unregister(unreg_args), 0)
+        self.assertEqual(calls[0][0], "POST")
+        self.assertEqual(calls[0][1], "/v1/addons/register")
+        self.assertIn("acme-wiki", calls[0][2]["manifest"])
+        self.assertEqual(calls[1], ("POST", "/v1/addons/acme-wiki/unregister", {}))
+
+        # Verify _deploy_from_source honors declarative sourceBuild.useSourceCompose for any addon ID
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "custom-bundle-src"
+            src.mkdir()
+            (src / "luma.compose.yml").write_text("name: orig\ncompose: docker-compose.yml\nregion: cn\n", encoding="utf-8")
+            inst_args = p.parse_args(["addon", "install", "custom-obs", "--yes"])
+
+            def fake_build(ns):
+                captured["sidecar"] = (src / ".luma.addon.compose.yml").read_text(encoding="utf-8")
+                captured["has_compose"] = (src / ".luma.addon.docker-compose.yml").exists()
+                return 0
+
+            with patch("luma.cli.builds.cmd_build", side_effect=fake_build):
+                cli_addons._deploy_from_source(
+                    inst_args,
+                    FakeClient(),
+                    {
+                        "id": "custom-obs",
+                        "stack": "luma-custom-obs",
+                        "config": {"region": "global"},
+                        "sourceBuild": {"useSourceCompose": True},
+                    },
+                    src,
+                    quiet=True,
+                )
+            self.assertFalse(captured["has_compose"])
+            sc = yaml.safe_load(captured["sidecar"])
+            self.assertEqual(sc["name"], "luma-custom-obs")
+            self.assertEqual(sc["region"], "global")

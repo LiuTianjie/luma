@@ -6,7 +6,11 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [ROOT / "builder/pyproject.toml", ROOT / "builder/luma_build/__init__.py"]
-REFERENCES = [ROOT / "builder/README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+REFERENCES = [
+    ROOT / "builder/README.md",
+    ROOT / "luma/assets/addons/builder.yaml",
+    *sorted((ROOT / "docs").rglob("*.md")),
+]
 PATTERN = re.compile(r'(builder-v|luma-build-(?:server|runner):v)(\d+\.\d+\.\d+)')
 
 

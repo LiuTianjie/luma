@@ -118,15 +118,39 @@ class SourceGateTests(unittest.TestCase):
         self.assertIn('"$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
         self.assertIn('"$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "tag"', tag_step["run"])
 
-        # Every GHCR defaultImage in luma/assets/addons/*.yaml is published by exactly one workflow
+        # Every defaultImage in luma/assets/addons/*.yaml must be pinned (zero :latest)
+        # and every GHCR image must be published by exactly one workflow.
         published = addon_images | builder_images | control_images
         for spec_path in sorted((ROOT / "luma/assets/addons").glob("*.yaml")):
             spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
-            for image in (spec.get("defaultImages") or {}).values():
-                if not str(image).startswith("ghcr.io/liutianjie/"):
+            for svc_name, image in (spec.get("defaultImages") or {}).items():
+                img_str = str(image).strip()
+                self.assertTrue(img_str, f"{spec_path.name} defaultImages.{svc_name} must not be empty")
+                self.assertFalse(
+                    img_str.endswith(":latest"),
+                    f"{spec_path.name} defaultImages.{svc_name} must be pinned, not floating :latest ({img_str!r})",
+                )
+                self.assertTrue(
+                    ":" in img_str or "@sha256:" in img_str,
+                    f"{spec_path.name} defaultImages.{svc_name} must specify an explicit tag or digest ({img_str!r})",
+                )
+                if not img_str.startswith("ghcr.io/liutianjie/"):
                     continue
-                repo = str(image).split(":", 1)[0]
+                repo = img_str.split(":", 1)[0]
                 self.assertIn(repo, published, f"{spec_path.name} references unpublished GHCR image {image!r}")
+
+    def test_centralized_image_versions_have_no_floating_latest(self):
+        from luma import __version__, image_versions
+
+        control_img = image_versions.default_control_image()
+        self.assertEqual(control_img, f"ghcr.io/liutianjie/luma-control:v{__version__}")
+        for img in (
+            image_versions.DEFAULT_EGRESS_IMAGE,
+            image_versions.DEFAULT_CLOUDFLARED_IMAGE,
+            control_img,
+        ):
+            self.assertFalse(img.endswith(":latest"), f"floating :latest not allowed: {img!r}")
+            self.assertIn(":", img)
 
 
 class CliReferenceTests(unittest.TestCase):
