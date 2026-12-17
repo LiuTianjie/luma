@@ -367,6 +367,50 @@ class RolePermissionMatrixTests(RbacTestBase):
             self.assertEqual(res.status_code, 403)
             self.assertEqual(res.json()["errorInfo"]["code"], "forbidden")
 
+        # Addon register/unregister are owner-only (cluster:security:write); other addon writes stay cluster:addons:write.
+        self.assertEqual(rbac.required_permissions("POST", "/v1/addons/register"), ("cluster:security:write",))
+        self.assertEqual(rbac.required_permissions("POST", "/v1/addons/custom-x/unregister"), ("cluster:security:write",))
+        for addon_op in (
+            "/v1/addons/eye/recommend-placement",
+            "/v1/addons/eye/configure",
+            "/v1/addons/eye/apply",
+            "/v1/addons/eye/uninstall",
+            "/v1/addons/dashboard/rollback",
+        ):
+            self.assertEqual(rbac.required_permissions("POST", addon_op), ("cluster:addons:write",))
+
+        custom_spec = {
+            "apiVersion": "luma.addon/v1",
+            "id": "rbac-addon",
+            "name": "RBAC Addon",
+            "stack": "rbac-addon",
+            "primaryService": "app",
+            "render": {
+                "mode": "declarative",
+                "services": {"app": {"image": "nginx:alpine", "sidecar": {"exposure": "none"}}},
+            },
+        }
+        for tok in (self.admin_tok, self.deployer_tok, self.viewer_tok):
+            r_reg = self.client.post("/v1/addons/register", headers=self.bearer(tok), json={"spec": custom_spec})
+            self.assertEqual(r_reg.status_code, 403, (tok[:12], r_reg.text))
+            self.assertEqual(r_reg.json()["errorInfo"]["code"], "forbidden")
+        self.assertEqual(
+            self.client.post("/v1/addons/register", headers=self.bearer(self.owner_tok), json={"spec": custom_spec}).status_code,
+            200,
+        )
+        for tok in (self.admin_tok, self.deployer_tok, self.viewer_tok):
+            r_unreg = self.client.post("/v1/addons/rbac-addon/unregister", headers=self.bearer(tok), json={})
+            self.assertEqual(r_unreg.status_code, 403, (tok[:12], r_unreg.text))
+        # Admin retains cluster:addons:write for placement/configure.
+        self.assertEqual(
+            self.client.post("/v1/addons/eye/recommend-placement", headers=self.bearer(self.admin_tok), json={}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/v1/addons/rbac-addon/unregister", headers=self.bearer(self.owner_tok), json={}).status_code,
+            200,
+        )
+
         # Cluster settings / nodes / addons / observe:write / RBAC:
         # admin succeeds, deployer & viewer get 403.
         self.assertEqual(self.client.get("/v1/rbac/users", headers=self.bearer(self.admin_tok)).status_code, 200)

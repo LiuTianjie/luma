@@ -33,6 +33,32 @@ def _node_is_mac(record: Mapping[str, Any]) -> bool:
     )
 
 
+def region_has_mac_node(deployment: ComposeDeploymentSpec, node_records: Mapping[str, Any] | None) -> bool:
+    """Return True if the deployment targets a Mac node or an unpinned region containing any Mac node."""
+    records = node_records or {}
+    if not records:
+        return False
+    pins = {service.node for service in deployment.services.values() if service.node}
+    pins.update(
+        volume.local_node
+        for volume in deployment.volumes.values()
+        if volume.kind == "local" and volume.local_node
+    )
+    regions = {service.region for service in deployment.services.values() if service.region}
+    region = next(iter(regions), deployment.region)
+    for name, record in records.items():
+        if not isinstance(record, Mapping) or not _node_is_mac(record):
+            continue
+        if pins:
+            if pins.intersection({name, record.get("name"), record.get("displayName")}):
+                return True
+        else:
+            node_region = record.get("region") or (record.get("labels") or {}).get("region")
+            if node_region == region:
+                return True
+    return False
+
+
 def uses_macos_compose_network(deployment: ComposeDeploymentSpec, node_records: Mapping[str, Any] | None) -> bool:
     services = deployment.compose.get("services") or {}
     if services and all(str(body.get("network_mode") or "") == "host" for body in services.values()):

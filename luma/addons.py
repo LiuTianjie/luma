@@ -30,15 +30,51 @@ ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _TEMPLATE_TOKEN_RE = re.compile(r"(?<!\$)\{([a-zA-Z][a-zA-Z0-9_]*)\}")
 
 OFFICIAL_ORDER = ("dashboard", "builder", "eye", "observe")
+RESERVED_STACK_NAMES = frozenset({"luma-control", "traefik", "egress"})
+RESERVED_STACK_PREFIXES = ("traefik-node-", "luma-storage")
+RESERVED_VOLUME_NAMES = frozenset({
+    "eye-data",
+    "clickhouse-data",
+    "collector-data",
+    "log-shipper-data",
+    "victoria-data",
+    "victorialogs-data",
+    "tempo-data",
+    "observe-extensions",
+    "luma-build-data",
+})
+RESERVED_VOLUME_PREFIXES = (
+    "traefik_",
+    "traefik-node-",
+    "luma-",
+    "victoria-",
+    "victorialogs-",
+    "grafana-",
+    "tempo-",
+    "alertmanager-",
+    "log-shipper",
+)
+_FORBIDDEN_CUSTOM_VOLUME_KEYS = frozenset({"local", "localPath", "localNode", "local_path", "local_node"})
 VALID_EXPOSURES = frozenset({"cn-edge", "node-edge", "external-edge", "tailscale-relay", "cloudflare-tunnel", "none"})
 VALID_ADDON_KINDS = frozenset({"compose", "static-bundle"})
 VALID_AUTH_MODES = frozenset({"none", "control-sso", "forward-auth", "builtin"})
+NON_OFFICIAL_AUTH_MODES = frozenset({"none", "control-sso"})
 VALID_REGION_STRATEGIES = frozenset({"manager", "public-ingress", "any"})
 VALID_NODE_STRATEGIES = frozenset({"manager", "public-ingress", "max-memory"})
 VALID_RENDER_MODES = frozenset({"declarative", "compose-bundle"})
 VALID_DERIVED_VARS = frozenset({"publicUrl", "controlUrl", "originSuffixes", "pushHostOrRegistryHost"})
 DEFAULT_DROPIN_ADDONS_DIR = Path("/opt/luma/addons")
 DISK_WARNING_THRESHOLD_PERCENT = 85.0
+
+
+def is_reserved_stack_name(stack: str) -> bool:
+    clean = str(stack or "").strip().lower()
+    return clean in RESERVED_STACK_NAMES or any(clean.startswith(prefix) for prefix in RESERVED_STACK_PREFIXES)
+
+
+def is_reserved_volume_name(volume_name: str) -> bool:
+    clean = str(volume_name or "").strip().lower()
+    return clean in RESERVED_VOLUME_NAMES or any(clean.startswith(prefix) for prefix in RESERVED_VOLUME_PREFIXES)
 
 
 def addons_assets_dir() -> Path:
@@ -149,6 +185,116 @@ def _validate_source_build_block(block: Any, *, field_name: str, source: str) ->
     return {"context": ctx, "dockerfile": dockerfile}
 
 
+def _validate_custom_volume_declaration(
+    vol_name: Any,
+    vol_cfg: Any,
+    *,
+    field_prefix: str,
+    source: str,
+) -> str:
+    clean_vol = str(vol_name or "").strip()
+    if not VOLUME_NAME_RE.fullmatch(clean_vol) or ".." in clean_vol:
+        raise LumaError(f"invalid volume name {vol_name!r} in {field_prefix} ({source})")
+    if is_reserved_volume_name(clean_vol):
+        raise LumaError(f"reserved volume name {clean_vol!r} is not allowed for custom addons ({field_prefix} in {source})")
+    if isinstance(vol_cfg, Mapping):
+        for forbidden_key in _FORBIDDEN_CUSTOM_VOLUME_KEYS:
+            if forbidden_key in vol_cfg and vol_cfg.get(forbidden_key) not in (None, False, "", {}):
+                raise LumaError(
+                    f"custom addon volume {clean_vol!r} cannot configure host local storage ({forbidden_key!r}) in {source}"
+                )
+        if vol_cfg.get("external"):
+            raise LumaError(f"custom addon volume {clean_vol!r} cannot attach to external volumes in {source}")
+    return clean_vol
+
+
+def _validate_custom_service_spec(
+    svc_cfg: Mapping[str, Any],
+    *,
+    declared_volumes: set[str],
+    field_prefix: str,
+    source: str,
+) -> None:
+    raw_net_mode = svc_cfg.get("network_mode")
+    if raw_net_mode is not None:
+        net_mode = str(raw_net_mode).strip().lower()
+        if net_mode and net_mode != "bridge":
+            raise LumaError(
+                f"custom addon service {field_prefix} cannot use network_mode={net_mode!r} in {source}"
+            )
+    raw_volumes = svc_cfg.get("volumes")
+    if raw_volumes is None:
+        return
+    if not isinstance(raw_volumes, list):
+        raise LumaError(f"invalid volumes list on {field_prefix} in {source}")
+    for entry in raw_volumes:
+        if isinstance(entry, Mapping):
+            vtype = str(entry.get("type") or "").strip().lower()
+            src = str(entry.get("source") or "").strip()
+            if vtype == "bind":
+                raise LumaError(f"host bind mounts are not allowed for custom addons ({field_prefix} in {source})")
+            if vtype and vtype != "volume":
+                raise LumaError(
+                    f"unsupported mount type {vtype!r} for custom addons ({field_prefix} in {source})"
+                )
+            if not src:
+                continue
+            if (
+                src.startswith(("/", ".", "~"))
+                or "/" in src
+                or "\\" in src
+                or ".." in src
+                or "$" in src
+                or "{" in src
+            ):
+                raise LumaError(
+                    f"host bind mounts are not allowed for custom addons ({field_prefix} in {source}: {src!r})"
+                )
+            if not VOLUME_NAME_RE.fullmatch(src):
+                raise LumaError(f"invalid volume name {src!r} on {field_prefix} in {source}")
+            if is_reserved_volume_name(src):
+                raise LumaError(
+                    f"reserved volume name {src!r} is not allowed for custom addons ({field_prefix} in {source})"
+                )
+            if src not in declared_volumes:
+                raise LumaError(
+                    f"undeclared volume {src!r} on {field_prefix} must be declared in the addon's own volumes ({source})"
+                )
+        elif isinstance(entry, str):
+            raw_str = entry.strip()
+            if not raw_str:
+                continue
+            parts = raw_str.split(":")
+            if len(parts) == 1:
+                continue
+            src = parts[0].strip()
+            if not src:
+                raise LumaError(f"invalid volume spec {entry!r} on {field_prefix} in {source}")
+            if (
+                src.startswith(("/", ".", "~"))
+                or "/" in src
+                or "\\" in src
+                or ".." in src
+                or "$" in src
+                or "{" in src
+            ):
+                raise LumaError(
+                    f"host bind mounts are not allowed for custom addons ({field_prefix} in {source}: {entry!r})"
+                )
+            if not VOLUME_NAME_RE.fullmatch(src):
+                raise LumaError(f"invalid volume name {src!r} on {field_prefix} in {source}")
+            if is_reserved_volume_name(src):
+                raise LumaError(
+                    f"reserved volume name {src!r} is not allowed for custom addons ({field_prefix} in {source})"
+                )
+            if src not in declared_volumes:
+                raise LumaError(
+                    f"undeclared volume {src!r} on {field_prefix} must be declared in the addon's own volumes ({source})"
+                )
+        else:
+            raise LumaError(f"invalid volume mount entry on {field_prefix} in {source}")
+
+
 def _normalize_render_spec(
     raw: Any,
     *,
@@ -200,11 +346,19 @@ def _normalize_render_spec(
             clean_vol = str(vol_name or "").strip()
             if not VOLUME_NAME_RE.fullmatch(clean_vol):
                 raise LumaError(f"invalid render.volumes name in {source}: {vol_name!r}")
+            if spec_source == "custom":
+                _validate_custom_volume_declaration(
+                    clean_vol,
+                    vol_cfg,
+                    field_prefix="render.volumes",
+                    source=source,
+                )
             volumes[clean_vol] = copy.deepcopy(dict(vol_cfg)) if isinstance(vol_cfg, Mapping) else {"initialize": "empty"}
 
         raw_services = raw.get("services")
         if not isinstance(raw_services, Mapping) or not raw_services:
             raise LumaError(f"invalid render.services in {source}: declarative mode requires at least one service")
+        declared_volumes = set(volumes.keys())
         services: Dict[str, Dict[str, Any]] = {}
         for svc_name, svc_cfg in raw_services.items():
             clean_svc = str(svc_name or "").strip()
@@ -213,6 +367,13 @@ def _normalize_render_spec(
             if not isinstance(svc_cfg, Mapping):
                 raise LumaError(f"invalid render.services.{clean_svc} in {source}: expected mapping")
             normalized_svc = copy.deepcopy(dict(svc_cfg))
+            if spec_source == "custom":
+                _validate_custom_service_spec(
+                    normalized_svc,
+                    declared_volumes=declared_volumes,
+                    field_prefix=f"render.services.{clean_svc}",
+                    source=source,
+                )
             if "sourceBuild" in normalized_svc and normalized_svc["sourceBuild"] is not None:
                 normalized_svc["sourceBuild"] = _validate_source_build_block(
                     normalized_svc["sourceBuild"],
@@ -225,6 +386,13 @@ def _normalize_render_spec(
                 for pid, pov in normalized_svc["presetOverrides"].items():
                     if not isinstance(pov, Mapping):
                         raise LumaError(f"invalid presetOverride {pid!r} on service {clean_svc!r} in {source}")
+                    if spec_source == "custom":
+                        _validate_custom_service_spec(
+                            pov,
+                            declared_volumes=declared_volumes,
+                            field_prefix=f"render.services.{clean_svc}.presetOverrides.{pid}",
+                            source=source,
+                        )
                     if "sourceBuild" in pov and pov["sourceBuild"] is not None:
                         pov["sourceBuild"] = _validate_source_build_block(
                             pov["sourceBuild"],
@@ -264,20 +432,62 @@ def _normalize_render_spec(
             f"invalid compose-bundle render spec in {source}: "
             "must provide both 'sidecarYaml' and 'composeYaml' (or 'bundleDir' for built-in specs)"
         )
+    parsed_sc: Optional[Dict[str, Any]] = None
+    parsed_cp: Optional[Dict[str, Any]] = None
     if sidecar_yaml.strip():
         try:
-            parsed_sc = yaml.safe_load(sidecar_yaml)
+            loaded_sc = yaml.safe_load(sidecar_yaml)
         except yaml.YAMLError as exc:
             raise LumaError(f"invalid render.sidecarYaml in {source}: {exc}") from exc
-        if not isinstance(parsed_sc, dict):
+        if not isinstance(loaded_sc, dict):
             raise LumaError(f"invalid render.sidecarYaml in {source}: expected YAML mapping")
+        parsed_sc = loaded_sc
     if compose_yaml.strip():
         try:
-            parsed_cp = yaml.safe_load(compose_yaml)
+            loaded_cp = yaml.safe_load(compose_yaml)
         except yaml.YAMLError as exc:
             raise LumaError(f"invalid render.composeYaml in {source}: {exc}") from exc
-        if not isinstance(parsed_cp, dict) or not isinstance(parsed_cp.get("services"), dict):
+        if not isinstance(loaded_cp, dict) or not isinstance(loaded_cp.get("services"), dict):
             raise LumaError(f"invalid render.composeYaml in {source}: expected YAML mapping with 'services'")
+        parsed_cp = loaded_cp
+
+    if spec_source == "custom":
+        if parsed_sc is not None and parsed_sc.get("volumes") is not None:
+            sc_vols = parsed_sc.get("volumes")
+            if not isinstance(sc_vols, Mapping):
+                raise LumaError(f"invalid volumes block in render.sidecarYaml ({source})")
+            for vol_name, vol_cfg in sc_vols.items():
+                _validate_custom_volume_declaration(
+                    vol_name,
+                    vol_cfg,
+                    field_prefix="render.sidecarYaml.volumes",
+                    source=source,
+                )
+        declared_cp_volumes: set[str] = set()
+        if parsed_cp is not None:
+            cp_vols = parsed_cp.get("volumes")
+            if cp_vols is not None:
+                if not isinstance(cp_vols, Mapping):
+                    raise LumaError(f"invalid volumes block in render.composeYaml ({source})")
+                for vol_name, vol_cfg in cp_vols.items():
+                    clean_vol = _validate_custom_volume_declaration(
+                        vol_name,
+                        vol_cfg,
+                        field_prefix="render.composeYaml.volumes",
+                        source=source,
+                    )
+                    declared_cp_volumes.add(clean_vol)
+            for svc_name, svc_cfg in parsed_cp["services"].items():
+                if not isinstance(svc_cfg, Mapping):
+                    raise LumaError(
+                        f"invalid render.composeYaml.services.{svc_name} in {source}: expected mapping"
+                    )
+                _validate_custom_service_spec(
+                    svc_cfg,
+                    declared_volumes=declared_cp_volumes,
+                    field_prefix=f"render.composeYaml.services.{svc_name}",
+                    source=source,
+                )
 
     raw_bindings = raw.get("secretBindings") if isinstance(raw.get("secretBindings"), Mapping) else {}
     secret_bindings: Dict[str, List[str]] = {}
@@ -325,6 +535,11 @@ def _normalize_spec(
     stack = str(raw.get("stack") or f"luma-{addon_id}").strip()
     if not STACK_NAME_RE.fullmatch(stack):
         raise LumaError(f"invalid stack name in {source}: {stack!r}")
+    if spec_source != "official":
+        if is_reserved_stack_name(stack):
+            raise LumaError(f"reserved stack name in {source}: {stack!r}")
+        if stack in official_addon_stacks():
+            raise LumaError(f"stack name {stack!r} in {source} conflicts with an official addon stack")
     primary_service = str(raw.get("primaryService") or addon_id).strip()
     if not SERVICE_NAME_RE.fullmatch(primary_service):
         raise LumaError(f"invalid primaryService in {source}: {primary_service!r}")
@@ -339,6 +554,10 @@ def _normalize_spec(
     auth_mode = str(auth.get("mode") or "none").strip()
     if auth_mode not in VALID_AUTH_MODES:
         raise LumaError(f"unsupported auth.mode in {source}: {auth_mode!r}")
+    if spec_source != "official" and auth_mode not in NON_OFFICIAL_AUTH_MODES:
+        raise LumaError(
+            f"unsupported auth.mode in {source}: non-official addons may only use 'control-sso' or 'none' (got {auth_mode!r})"
+        )
     callback_path = _validate_url_path(
         str(auth.get("callbackPath") or "/auth/callback"),
         field_name="auth.callbackPath",
@@ -354,6 +573,11 @@ def _normalize_spec(
     url_override_env = str(auth.get("urlOverrideEnv") or "").strip()
     if url_override_env and not ENV_NAME_RE.fullmatch(url_override_env):
         raise LumaError(f"invalid auth.urlOverrideEnv in {source}: {url_override_env!r}")
+    if spec_source != "official" and url_override_env:
+        raise LumaError(f"auth.urlOverrideEnv is restricted to official addons in {source}")
+    needs_control_deploy_token = bool(auth.get("needsControlDeployToken", False))
+    if spec_source != "official" and needs_control_deploy_token:
+        raise LumaError(f"auth.needsControlDeployToken is restricted to official addons in {source}")
 
     ui = raw.get("ui") if isinstance(raw.get("ui"), Mapping) else {}
     presets = raw.get("presets") if isinstance(raw.get("presets"), list) else []
@@ -401,6 +625,10 @@ def _normalize_spec(
     kind = str(raw.get("kind") or "compose").strip().lower()
     if kind not in VALID_ADDON_KINDS:
         raise LumaError(f"unsupported addon kind in {source}: {kind!r}")
+    if spec_source != "official" and kind != "compose":
+        raise LumaError(
+            f"unsupported addon kind in {source}: non-official addons must use kind 'compose' (got {kind!r})"
+        )
 
     placement = _normalize_placement(raw.get("placement"), source=source)
 
@@ -410,11 +638,14 @@ def _normalize_spec(
     }
 
     raw_int = raw.get("integrations") if isinstance(raw.get("integrations"), Mapping) else {}
+    raw_cred_reuse = raw_int.get("credentialReuse")
     cred_reuse = [
         str(item).strip().lower()
-        for item in (raw_int.get("credentialReuse") if isinstance(raw_int.get("credentialReuse"), list) else [])
+        for item in (raw_cred_reuse if isinstance(raw_cred_reuse, list) else [])
         if str(item or "").strip()
     ]
+    if spec_source != "official" and (cred_reuse or (raw_cred_reuse not in (None, [], ""))):
+        raise LumaError(f"integrations.credentialReuse is restricted to official addons in {source}")
     integrations: Dict[str, Any] = {
         "credentialReuse": cred_reuse,
     }
@@ -489,7 +720,7 @@ def _normalize_spec(
             "controlUrlEnv": str(auth.get("controlUrlEnv") or "").strip(),
             "publicUrlEnv": str(auth.get("publicUrlEnv") or "").strip(),
             "urlOverrideEnv": url_override_env,
-            "needsControlDeployToken": bool(auth.get("needsControlDeployToken", False)),
+            "needsControlDeployToken": needs_control_deploy_token,
         },
         "ui": {
             "icon": str(ui.get("icon") or addon_id).strip(),
@@ -552,6 +783,16 @@ def official_addon_ids() -> frozenset[str]:
     return frozenset(ids)
 
 
+def official_addon_stacks() -> frozenset[str]:
+    directory = addons_assets_dir()
+    stacks: set[str] = set()
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.yaml")):
+            spec = load_addon_spec(path, spec_source="official")
+            stacks.add(spec["stack"])
+    return frozenset(stacks)
+
+
 def _resolve_dropin_dir(extra_dir: Optional[Path | str]) -> Optional[Path]:
     if extra_dir is not None:
         text = str(extra_dir).strip()
@@ -568,7 +809,8 @@ def load_addon_catalog(
 ) -> Dict[str, Dict[str, Any]]:
     """Load official built-in specs, local drop-in YAML specs, and Control-registered custom specs.
 
-    Local drop-in and Control-registered custom specs can never overwrite official addon IDs.
+    Local drop-in and Control-registered custom specs can never overwrite official addon IDs
+    or collide with reserved/existing stacks.
     """
     directory = addons_assets_dir()
     official: Dict[str, Dict[str, Any]] = {}
@@ -578,6 +820,7 @@ def load_addon_catalog(
             official[spec["id"]] = spec
     official_ids = frozenset(official.keys())
     official_stacks = frozenset(spec["stack"] for spec in official.values())
+    stack_owners: Dict[str, str] = {spec["stack"]: spec["id"] for spec in official.values()}
 
     extras: Dict[str, Dict[str, Any]] = {}
 
@@ -591,9 +834,21 @@ def load_addon_catalog(
                 spec = load_addon_spec(path, spec_source="local")
             except LumaError:
                 continue
-            if spec["id"] in official_ids or spec["stack"] in official_stacks:
+            if (
+                spec["id"] in official_ids
+                or spec["stack"] in official_stacks
+                or is_reserved_stack_name(spec["stack"])
+            ):
                 continue
+            owner = stack_owners.get(spec["stack"])
+            if owner is not None and owner != spec["id"]:
+                continue
+            if spec["id"] in extras:
+                old_stack = extras[spec["id"]]["stack"]
+                if stack_owners.get(old_stack) == spec["id"]:
+                    stack_owners.pop(old_stack, None)
             extras[spec["id"]] = spec
+            stack_owners[spec["stack"]] = spec["id"]
 
     if custom_specs:
         entries: List[Tuple[str, Any]] = []
@@ -621,9 +876,23 @@ def load_addon_catalog(
                     continue
             except LumaError:
                 continue
-            if spec["id"] in official_ids or spec["stack"] in official_stacks:
+            if (
+                spec["id"] in official_ids
+                or spec["stack"] in official_stacks
+                or is_reserved_stack_name(spec["stack"])
+            ):
                 continue
+            owner = stack_owners.get(spec["stack"])
+            if owner is not None and owner != spec["id"]:
+                continue
+            if spec["id"] in extras and extras[spec["id"]].get("source") == "local":
+                continue
+            if spec["id"] in extras:
+                old_stack = extras[spec["id"]]["stack"]
+                if stack_owners.get(old_stack) == spec["id"]:
+                    stack_owners.pop(old_stack, None)
             extras[spec["id"]] = spec
+            stack_owners[spec["stack"]] = spec["id"]
 
     ordered: Dict[str, Dict[str, Any]] = {}
     remaining_official = dict(official)
@@ -1243,20 +1512,25 @@ def infer_config_from_deployment(
                 inferred["exposure"] = str(primary["exposure"]).strip()
             if primary.get("node"):
                 inferred["node"] = str(primary["node"]).strip()
-            if primary.get("cdn"):
-                cdn_raw = str(primary["cdn"]).strip().lower()
-                if "cdn" in schema_by_key:
-                    try:
-                        inferred["cdn"] = _coerce_field_value(
-                            "cdn",
-                            str(schema_by_key["cdn"].get("type") or "string"),
-                            cdn_raw,
-                            schema_by_key["cdn"],
-                        )
-                    except LumaError:
-                        pass
+            raw_cdn_val = primary.get("cdn")
+            if raw_cdn_val:
+                if isinstance(raw_cdn_val, Mapping):
+                    cdn_raw = str(raw_cdn_val.get("provider") or "").strip().lower()
                 else:
-                    inferred["cdn"] = cdn_raw
+                    cdn_raw = str(raw_cdn_val).strip().lower()
+                if cdn_raw:
+                    if "cdn" in schema_by_key:
+                        try:
+                            inferred["cdn"] = _coerce_field_value(
+                                "cdn",
+                                str(schema_by_key["cdn"].get("type") or "string"),
+                                cdn_raw,
+                                schema_by_key["cdn"],
+                            )
+                        except LumaError:
+                            pass
+                    else:
+                        inferred["cdn"] = cdn_raw
 
     # Declaratively infer preset using presets[i].inferWhen
     matched_preset = infer_preset_from_values(spec, inferred)

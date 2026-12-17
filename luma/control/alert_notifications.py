@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
+from typing import Any, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,7 +33,10 @@ _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 _TOKEN_CACHE_MAX_ENTRIES = 128
 _TOKEN_LOCK = threading.Lock()
 _CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_NAT64_WELL_KNOWN = ipaddress.ip_network('64:ff9b::/96')
+_NAT64_LOCAL = ipaddress.ip_network('64:ff9b:1::/48')
 _DISALLOWED_HOST_SUFFIXES = ('.localhost', '.local', '.internal')
+_NUMERIC_LABEL_RE = re.compile(r'^(?:0[xX][0-9a-fA-F]+|[0-9]+)$')
 
 
 class WebhookError(LumaError):
@@ -51,13 +57,43 @@ def _allow_private_webhooks() -> bool:
 
 
 def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        if _is_disallowed_ip(addr.ipv4_mapped):
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_disallowed_ip(addr.ipv4_mapped):
             return True
+        if addr.sixtofour is not None and _is_disallowed_ip(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            server, client = addr.teredo
+            if _is_disallowed_ip(server) or _is_disallowed_ip(client):
+                return True
+        if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+            return True
+    if not addr.is_global:
+        return True
     if (addr.is_loopback or addr.is_private or addr.is_link_local
             or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
         return True
     if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        return True
+    return False
+
+
+def _is_noncanonical_ip_host(host_lower: str) -> bool:
+    """Return True for integer, octal, hex, or shorthand IPv4 hostnames."""
+    if not host_lower or ':' in host_lower:
+        return False
+    try:
+        ipaddress.IPv4Address(host_lower)
+        return False
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host_lower)
+        return True
+    except OSError:
+        pass
+    labels = [lbl for lbl in host_lower.split('.') if lbl]
+    if labels and all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
         return True
     return False
 
@@ -81,8 +117,12 @@ def validate_webhook_url(url: str) -> str:
         raise LumaError('Webhook URL has an invalid port') from exc
     if port is not None and not 1 <= port <= 65535:
         raise LumaError('Webhook URL port must be between 1 and 65535')
+    host_lower = parsed.hostname.lower().rstrip('.')
+    if not host_lower or '%' in host_lower:
+        raise LumaError('Webhook URL must use https:// with a valid host')
+    if _is_noncanonical_ip_host(host_lower):
+        raise LumaError('Webhook URL cannot use non-canonical numeric or shorthand IP hostnames')
     if not _allow_private_webhooks():
-        host_lower = parsed.hostname.lower().rstrip('.')
         if host_lower in {'localhost', 'localhost.localdomain'} or any(host_lower.endswith(s) for s in _DISALLOWED_HOST_SUFFIXES):
             raise LumaError('Webhook URL cannot target loopback or internal hostnames')
         try:
@@ -102,29 +142,114 @@ def validate_webhook_secret(secret: str | None) -> str:
     return secret
 
 
-def _check_webhook_dns(hostname: str, port: int) -> None:
-    if _allow_private_webhooks():
-        return
+def _resolve_and_check_webhook_ips(hostname: str, port: int) -> list[str]:
+    clean_host = hostname.strip().rstrip('.')
+    if not clean_host or '%' in clean_host or _is_noncanonical_ip_host(clean_host.lower()):
+        raise WebhookError('invalid_url', retryable=False)
+    allow_private = _allow_private_webhooks()
     try:
-        literal = ipaddress.ip_address(hostname.rstrip('.'))
+        literal = ipaddress.ip_address(clean_host)
     except ValueError:
         literal = None
     if literal is not None:
-        if _is_disallowed_ip(literal):
+        if not allow_private and _is_disallowed_ip(literal):
             raise WebhookError('invalid_url', retryable=False)
-        return
+        return [str(literal)]
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return
+        # Fail closed on DNS failure so we never fall through to an unvalidated connection.
+        raise WebhookError('unavailable') from None
+    resolved_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         raw_ip = str(info[4][0]).split('%', 1)[0]
         try:
             resolved = ipaddress.ip_address(raw_ip)
         except ValueError:
-            continue
-        if _is_disallowed_ip(resolved):
+            raise WebhookError('invalid_url', retryable=False) from None
+        if not allow_private and _is_disallowed_ip(resolved):
             raise WebhookError('invalid_url', retryable=False)
+        ip_text = str(resolved)
+        if ip_text not in seen:
+            seen.add(ip_text)
+            resolved_ips.append(ip_text)
+    if not resolved_ips:
+        raise WebhookError('unavailable')
+    return resolved_ips
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Open TCP directly to pre-validated IP(s) while verifying TLS against ``server_hostname``."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: Sequence[str],
+        server_hostname: str,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = tuple(pinned_ips)
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        last_error: OSError | None = None
+        for ip in self._pinned_ips:
+            parsed_ip = ipaddress.ip_address(ip)
+            family = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+            target = (ip, self.port, 0, 0) if family == socket.AF_INET6 else (ip, self.port)
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                if self.timeout is not None:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(target)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+                return
+            except OSError as exc:
+                last_error = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        raise OSError('no validated webhook IP addresses available')
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        *,
+        pinned_ips: Sequence[str],
+        server_hostname: str,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(context=context or ssl.create_default_context())
+        self._pinned_ips = tuple(pinned_ips)
+        self._server_hostname = server_hostname
+
+    def https_open(self, req: urllib.request.Request):
+        parsed_req = urllib.parse.urlsplit(req.full_url)
+        req_host = (parsed_req.hostname or '').lower().rstrip('.')
+        if parsed_req.scheme != 'https' or req_host != self._server_hostname.lower().rstrip('.'):
+            raise WebhookError('invalid_url', retryable=False)
+
+        def factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(
+                host,
+                pinned_ips=self._pinned_ips,
+                server_hostname=self._server_hostname,
+                **kwargs,
+            )
+
+        return self.do_open(factory, req, context=self._context)
 
 
 class FeishuError(LumaError):
@@ -395,7 +520,8 @@ def send_webhook(webhook_url: str, webhook_secret: str, text: str, delivery_uuid
     except LumaError:
         raise WebhookError('invalid_url', retryable=False) from None
     parsed = urllib.parse.urlsplit(url)
-    _check_webhook_dns(parsed.hostname or '', parsed.port or 443)
+    hostname = parsed.hostname or ''
+    pinned_ips = _resolve_and_check_webhook_ips(hostname, parsed.port or 443)
     body_bytes, kind = webhook_body_bytes(text, delivery_uuid)
     headers = {
         'Content-Type': 'application/json; charset=utf-8',
@@ -406,8 +532,9 @@ def send_webhook(webhook_url: str, webhook_secret: str, text: str, delivery_uuid
     if secret:
         headers['X-Luma-Signature-256'] = webhook_signature(secret, body_bytes)
     request = urllib.request.Request(url, data=body_bytes, headers=headers, method='POST')
+    handler = _PinnedHTTPSHandler(pinned_ips=pinned_ips, server_hostname=hostname)
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(request, timeout=8) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), handler).open(request, timeout=8) as response:
             response.read(65536)
     except urllib.error.HTTPError as exc:
         try:
@@ -419,7 +546,9 @@ def send_webhook(webhook_url: str, webhook_secret: str, text: str, delivery_uuid
         if exc.code >= 500:
             raise WebhookError('unavailable') from None
         raise WebhookError('rejected', retryable=False) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except WebhookError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
         raise WebhookError('unavailable') from None
 
 

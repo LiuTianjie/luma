@@ -25,6 +25,7 @@ from ..addons import (
     ensure_auto_secrets,
     get_addon_spec,
     infer_config_from_deployment,
+    is_reserved_stack_name,
     load_addon_catalog,
     official_addon_ids,
     parse_addon_spec_dict,
@@ -126,7 +127,8 @@ def resolve_addon_url(state: Mapping[str, Any], addon_id: str) -> str:
     clean_id = validate_addon_id(addon_id)
     catalog = _catalog_for_state(state)
     spec = catalog.get(clean_id)
-    env_var = str((spec.get("auth") or {}).get("urlOverrideEnv") or "").strip() if spec else ""
+    is_official = bool(spec and str(spec.get("source") or "") == "official")
+    env_var = str((spec.get("auth") or {}).get("urlOverrideEnv") or "").strip() if is_official else ""
     if env_var:
         override = str(os.environ.get(env_var) or "").strip().rstrip("/")
         if override:
@@ -137,7 +139,7 @@ def resolve_addon_url(state: Mapping[str, Any], addon_id: str) -> str:
 
     saved = _saved_addon_entry(state, clean_id)
 
-    if spec and spec["auth"]["mode"] in {"forward-auth", "builtin"}:
+    if is_official and spec and spec["auth"]["mode"] in {"forward-auth", "builtin"}:
         ctl = _control_url(state)
         console_path = str(spec["auth"].get("consolePath") or "/")
         return f"{ctl}{console_path}" if ctl else ""
@@ -264,6 +266,53 @@ def _cluster_node_details(state: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]
     return details, manager_node
 
 
+def _spec_has_inline_images(spec: Mapping[str, Any]) -> bool:
+    """Return True when ``spec['render']`` declares runnable service images for every service."""
+    render_spec = spec.get("render") if isinstance(spec.get("render"), Mapping) else {}
+    mode = str(render_spec.get("mode") or "").strip().lower()
+    default_images = spec.get("defaultImages") if isinstance(spec.get("defaultImages"), Mapping) else {}
+    covered_defaults = {
+        str(k).strip() for k, v in default_images.items() if str(k or "").strip() and str(v or "").strip()
+    }
+    if mode == "declarative":
+        services = render_spec.get("services") if isinstance(render_spec.get("services"), Mapping) else {}
+        if not services:
+            return False
+        for svc_name, svc_cfg in services.items():
+            if str(svc_name) in covered_defaults:
+                continue
+            if not isinstance(svc_cfg, Mapping):
+                return False
+            raw_img = svc_cfg.get("image")
+            if isinstance(raw_img, str) and raw_img.strip():
+                continue
+            if isinstance(raw_img, Mapping):
+                fallback = str(raw_img.get("fallback") or "").strip()
+                require_pinned = bool(raw_img.get("requirePinned", not bool(fallback)))
+                if fallback and not require_pinned:
+                    continue
+            return False
+        return True
+    if mode == "compose-bundle":
+        inline_compose = str(render_spec.get("composeYaml") or "").strip()
+        if not inline_compose:
+            return False
+        try:
+            parsed = yaml.safe_load(inline_compose)
+        except yaml.YAMLError:
+            return False
+        services = parsed.get("services") if isinstance(parsed, Mapping) else None
+        if not isinstance(services, Mapping) or not services:
+            return False
+        for svc_name, svc_cfg in services.items():
+            if str(svc_name) in covered_defaults:
+                continue
+            if not isinstance(svc_cfg, Mapping) or not str(svc_cfg.get("image") or "").strip():
+                return False
+        return True
+    return False
+
+
 def _addon_view(
     state: Mapping[str, Any],
     spec: Mapping[str, Any],
@@ -273,14 +322,15 @@ def _addon_view(
 ) -> Dict[str, Any]:
     addon_id = str(spec["id"])
     addon_kind = str(spec.get("kind") or "compose")
-    required = bool(spec.get("required", False))
+    is_official = str(spec.get("source") or "official") == "official"
+    required = bool(spec.get("required", False)) if is_official else False
     stack = str(spec["stack"])
     saved = _saved_addon_entry(state, addon_id)
     kind, record = _deployment_record(state, stack)
     installed = _deployment_active(record)
     bundle_status: Optional[Dict[str, Any]] = None
 
-    if addon_kind == "static-bundle":
+    if addon_kind == "static-bundle" and is_official:
         from . import dashboard_bundle
 
         bundle_status = dashboard_bundle.dashboard_bundle_status()
@@ -348,7 +398,12 @@ def _addon_view(
 
     status = "running" if installed else ("configured" if has_saved else "not_installed")
     default_images = spec.get("defaultImages") if isinstance(spec.get("defaultImages"), Mapping) else {}
-    can_apply_in_place = bool(addon_kind == "static-bundle" or (installed and compose_yaml.strip()) or default_images)
+    can_apply_in_place = bool(
+        (addon_kind == "static-bundle" and is_official)
+        or (installed and compose_yaml.strip())
+        or default_images
+        or _spec_has_inline_images(spec)
+    )
 
     view: Dict[str, Any] = {
         "id": addon_id,
@@ -528,6 +583,54 @@ def handle_addon_get(token: str, addon_id: str) -> Dict[str, Any]:
     }
 
 
+def _validate_register_conflicts(persisted: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    clean_id = str(spec["id"])
+    stack = str(spec["stack"])
+    if clean_id in official_addon_ids():
+        raise LumaError(f"cannot overwrite official addon {clean_id!r}")
+    if is_reserved_stack_name(stack):
+        raise LumaError(f"custom addon stack {stack!r} is a reserved system stack name")
+
+    official_catalog = load_addon_catalog(custom_specs={}, extra_dir="")
+    official_stacks = {str(item["stack"]) for item in official_catalog.values()}
+    if stack in official_stacks:
+        raise LumaError(f"custom addon stack {stack!r} conflicts with an official addon stack")
+
+    catalog = _catalog_for_state(persisted)
+    existing_catalog_spec = catalog.get(clean_id)
+    if existing_catalog_spec is not None and existing_catalog_spec.get("source") == "local":
+        raise LumaError(f"cannot overwrite local drop-in addon {clean_id!r}")
+
+    for other_id, other_spec in catalog.items():
+        if other_id != clean_id and str(other_spec.get("stack") or "") == stack:
+            raise LumaError(f"custom addon stack {stack!r} conflicts with existing addon {other_id!r}")
+
+    custom_map = _custom_specs_map(persisted)
+    existing_raw_custom = custom_map.get(clean_id)
+    existing_custom_stack = ""
+    if existing_catalog_spec is not None and existing_catalog_spec.get("source") == "custom":
+        existing_custom_stack = str(existing_catalog_spec.get("stack") or "")
+    elif isinstance(existing_raw_custom, Mapping):
+        existing_custom_stack = str(existing_raw_custom.get("stack") or "")
+
+    saved_entry = _saved_addon_entry(persisted, clean_id)
+    prior_stacks = {s for s in (existing_custom_stack, str(saved_entry.get("stack") or "")) if s}
+    for prior_stack in prior_stacks:
+        if prior_stack != stack:
+            _pk, prec = _deployment_record(persisted, prior_stack)
+            if _deployment_active(prec):
+                raise LumaError(
+                    f"cannot change stack of installed addon {clean_id!r} from {prior_stack!r} to {stack!r}; "
+                    "uninstall it first"
+                )
+
+    _dk, dep_rec = _deployment_record(persisted, stack)
+    if _deployment_active(dep_rec):
+        updating_same_stack = bool(existing_custom_stack and existing_custom_stack == stack)
+        if not updating_same_stack:
+            raise LumaError(f"custom addon stack {stack!r} conflicts with an existing active deployment")
+
+
 def handle_addon_register(token: str, body: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate and register a custom ``luma.addon/v1`` plugin manifest in Control state."""
     state = load_state()
@@ -543,15 +646,10 @@ def handle_addon_register(token: str, body: Mapping[str, Any]) -> Dict[str, Any]
         raise LumaError("register payload requires a non-empty 'manifest' YAML string or 'spec' object")
 
     clean_id = spec["id"]
-    if clean_id in official_addon_ids():
-        raise LumaError(f"cannot overwrite official addon {clean_id!r}")
-
-    official_catalog = load_addon_catalog(custom_specs={}, extra_dir="")
-    official_stacks = {str(item["stack"]) for item in official_catalog.values()}
-    if spec["stack"] in official_stacks:
-        raise LumaError(f"custom addon stack {spec['stack']!r} conflicts with an official addon stack")
+    _validate_register_conflicts(state, spec)
 
     def mutate(persisted: Dict[str, Any]) -> None:
+        _validate_register_conflicts(persisted, spec)
         custom_map = persisted.setdefault("customAddons", {})
         if not isinstance(custom_map, dict):
             custom_map = {}
@@ -691,7 +789,8 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
     if control_url_env and ctl_url:
         merged_secrets[control_url_env] = ctl_url
 
-    if spec["auth"].get("needsControlDeployToken"):
+    is_official = str(spec.get("source") or "") == "official"
+    if is_official and spec["auth"].get("needsControlDeployToken"):
         deploy_tok = str(state.get("deployToken") or "").strip()
         if deploy_tok and not str(merged_secrets.get("LUMA_DEPLOY_TOKEN") or "").strip():
             merged_secrets["LUMA_DEPLOY_TOKEN"] = deploy_tok
@@ -708,10 +807,14 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
         if field.get("defaultFrom") == "originSuffixes" and domain and not str(clean_config.get(fkey) or "").strip():
             clean_config[fkey] = derive_origin_suffixes(domain)
 
-    # Inherit saved Control registry / Git credentials when declared by spec['integrations'].
+    # Inherit saved Control registry / Git credentials when declared by official spec['integrations'].
     inherited: List[str] = []
     integrations = spec.get("integrations") if isinstance(spec.get("integrations"), Mapping) else {}
-    cred_reuse = {str(item).strip().lower() for item in (integrations.get("credentialReuse") or [])}
+    cred_reuse = (
+        {str(item).strip().lower() for item in (integrations.get("credentialReuse") or [])}
+        if is_official
+        else set()
+    )
     inherit_obj = body.get("inherit") if isinstance(body.get("inherit"), Mapping) else {}
 
     if "registry" in cred_reuse:
@@ -901,7 +1004,7 @@ def is_static_bundle_addon(addon_id: str) -> bool:
     except LumaError:
         state = {}
     spec = _spec_for_state(state, addon_id)
-    return str(spec.get("kind") or "compose") == "static-bundle"
+    return str(spec.get("source") or "") == "official" and str(spec.get("kind") or "compose") == "static-bundle"
 
 
 def _resolve_static_bundle_urls(
@@ -945,7 +1048,7 @@ def handle_addon_bundle_apply(
     require_token(state, token, token_type="deploy")
     spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
-    if str(spec.get("kind") or "") != "static-bundle":
+    if str(spec.get("source") or "") != "official" or str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} is not a static-bundle addon")
     if body.get("config") or body.get("preset"):
         handle_addon_configure(token, clean_id, {**dict(body), "requireComplete": False})
@@ -980,7 +1083,7 @@ def handle_addon_bundle_upload(
     require_token(state, token, token_type="deploy")
     spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
-    if str(spec.get("kind") or "") != "static-bundle":
+    if str(spec.get("source") or "") != "official" or str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not accept static bundle uploads")
     installed = dashboard_bundle.install_dashboard_bundle_bytes(
         raw_bytes,
@@ -1006,7 +1109,7 @@ def handle_addon_bundle_rollback(
     require_token(state, token, token_type="deploy")
     spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
-    if str(spec.get("kind") or "") != "static-bundle":
+    if str(spec.get("source") or "") != "official" or str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not support static bundle rollback")
     rolled = dashboard_bundle.rollback_dashboard_bundle(str(body.get("releaseId") or "").strip())
     return {
@@ -1023,7 +1126,7 @@ def handle_addon_bundle_check_update(token: str, addon_id: str) -> Dict[str, Any
     require_token(state, token, token_type="deploy")
     spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
-    if str(spec.get("kind") or "") != "static-bundle":
+    if str(spec.get("source") or "") != "official" or str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not support static bundle update checks")
     bundle_url, manifest_url = _resolve_static_bundle_urls(state, spec)
     return dashboard_bundle.check_remote_dashboard_update(manifest_url, bundle_url=bundle_url)

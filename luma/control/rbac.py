@@ -698,6 +698,9 @@ def required_permissions(method: str, path: str) -> tuple[str, ...]:
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:settings:write",)
     if p == "/v1/cdn" or p.startswith("/v1/cdn/"):
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:settings:write",)
+    p_clean = p.rstrip("/") or "/"
+    if p_clean == "/v1/addons/register" or re.fullmatch(r"/v1/addons/[^/]+/unregister", p_clean):
+        return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:security:write",)
     if p == "/v1/addons" or p.startswith("/v1/addons/"):
         return ("cluster:read",) if m in _SAFE_METHODS else ("cluster:addons:write",)
     if p.startswith("/v1/dashboard/addons/eye/"):

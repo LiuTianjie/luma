@@ -367,6 +367,64 @@ class EncryptedPersistence(KeyFixture):
             self.assertNotIn("nonproduction-key", tok_raw)
             self.assertEqual(database.decode_secret(conn, tok_raw, "alert_outbox", 99, "action_token"), CANARY)
 
+    def test_rotate_key_rolls_back_key_file_and_nomad_variable_on_partial_failure(self):
+        self.enable()
+        original = self.data()
+        state.save_state(original)
+        initial_key_text = secret_storage.KEY_FILE.read_text(encoding="utf-8")
+        initial_var_items = copy.deepcopy(self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"])
+        initial_profile = json.loads(secret_storage.profile_path().read_text(encoding="utf-8"))
+
+        real_private_write = nomad_security.private_write
+
+        # Simulate disk failure on secrets.json (after Nomad Variable AND KEY_FILE were written).
+        def fail_on_profile(path: Path, content: str, *, mode: int = 0o600):
+            if Path(path) == secret_storage.profile_path():
+                raise OSError("simulated ENOSPC writing secrets.json")
+            return real_private_write(path, content, mode=mode)
+
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True), \
+             mock.patch.object(nomad_security, "private_write", side_effect=fail_on_profile):
+            with self.assertRaisesRegex(OSError, "ENOSPC"):
+                secret_storage.rotate_key()
+
+        # Both KEY_FILE and Nomad Variable must be rolled back to their pre-rotation state.
+        self.assertEqual(secret_storage.KEY_FILE.read_text(encoding="utf-8"), initial_key_text)
+        self.assertEqual(
+            self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"],
+            initial_var_items,
+        )
+        self.assertEqual(
+            json.loads(secret_storage.profile_path().read_text(encoding="utf-8")),
+            initial_profile,
+        )
+        # Existing encrypted data remains readable and a subsequent rotation succeeds cleanly.
+        self.assertEqual(state.load_state(), original)
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True):
+            rot = secret_storage.rotate_key()
+        self.assertEqual(rot["previousKeyId"], initial_profile["keyId"])
+        self.assertEqual(state.load_state(), original)
+
+        # Also verify rollback when KEY_FILE write itself fails (before secrets.json).
+        pre_second_key = secret_storage.KEY_FILE.read_text(encoding="utf-8")
+        pre_second_var = copy.deepcopy(self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"])
+
+        def fail_on_key_file(path: Path, content: str, *, mode: int = 0o600):
+            if Path(path) == secret_storage.KEY_FILE:
+                raise OSError("simulated read-only key dir")
+            return real_private_write(path, content, mode=mode)
+
+        with mock.patch.object(secret_storage, "_is_host_administrator", return_value=True), \
+             mock.patch.object(nomad_security, "private_write", side_effect=fail_on_key_file):
+            with self.assertRaisesRegex(OSError, "read-only key dir"):
+                secret_storage.rotate_key()
+
+        self.assertEqual(secret_storage.KEY_FILE.read_text(encoding="utf-8"), pre_second_key)
+        self.assertEqual(
+            self.fake.variables["default", secret_storage.KEY_VARIABLE]["Items"],
+            pre_second_var,
+        )
+
 
 class SecretRendering(KeyFixture):
     def setUp(self):

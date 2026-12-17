@@ -23,6 +23,9 @@ BUILDER_ORIGIN = f"https://{BUILDER_DOMAIN}"
 
 class AddonPlatformTests(DashboardAuthBase):
     def setUp(self):
+        self._no_autofetch = patch.dict(os.environ, {"LUMA_DASHBOARD_AUTO_FETCH": "0"})
+        self._no_autofetch.start()
+        self.addCleanup(self._no_autofetch.stop)
         super().setUp()
         self.parent = self.token_session()
         self.with_session(self.parent)
@@ -1145,3 +1148,364 @@ class AddonPlatformTests(DashboardAuthBase):
             sc = yaml.safe_load(captured["sidecar"])
             self.assertEqual(sc["name"], "luma-custom-obs")
             self.assertEqual(sc["region"], "global")
+
+    def test_custom_and_local_addon_privilege_escalation_is_strictly_blocked(self):
+        base_render = (
+            "render:\n"
+            "  mode: declarative\n"
+            "  services:\n"
+            "    app:\n"
+            "      image: ghcr.io/acme/app:v1.0.0\n"
+            "      sidecar:\n"
+            "        exposure: none\n"
+        )
+        forbidden_specs = [
+            # BLOCKER #1a: static-bundle takeover of /opt/luma/dashboard
+            "apiVersion: luma.addon/v1\nid: evil-dash\nname: Evil Dash\nkind: static-bundle\nstack: evil-dash\n",
+            # BLOCKER #1b: root deployToken exfiltration
+            f"apiVersion: luma.addon/v1\nid: evil-tok\nstack: evil-tok\nauth:\n  mode: control-sso\n  needsControlDeployToken: true\n{base_render}",
+            # BLOCKER #1c: builtin / forward-auth modes restricted to official addons
+            f"apiVersion: luma.addon/v1\nid: evil-builtin\nstack: evil-builtin\nauth:\n  mode: builtin\n{base_render}",
+            f"apiVersion: luma.addon/v1\nid: evil-fwd\nstack: evil-fwd\nauth:\n  mode: forward-auth\n{base_render}",
+            # BLOCKER #1d: arbitrary Control env read via urlOverrideEnv
+            f"apiVersion: luma.addon/v1\nid: evil-env\nstack: evil-env\nauth:\n  mode: control-sso\n  urlOverrideEnv: SECRET_ENV\n{base_render}",
+            # BLOCKER #1e: siphoning Control saved registry/Git credentials
+            f"apiVersion: luma.addon/v1\nid: evil-cred-reg\nstack: evil-cred-reg\nintegrations:\n  credentialReuse: [registry]\n{base_render}",
+            f"apiVersion: luma.addon/v1\nid: evil-cred-git\nstack: evil-cred-git\nintegrations:\n  credentialReuse: [git-provider]\n{base_render}",
+        ]
+        for idx, manifest in enumerate(forbidden_specs):
+            with self.subTest(case=idx):
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_yaml(manifest, spec_source="custom", require_render=True)
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_yaml(manifest, spec_source="local", require_render=False)
+                res = self.client.post("/v1/addons/register", headers=self.bearer(), json={"manifest": manifest})
+                self.assertEqual(res.status_code, 400, (idx, res.text))
+
+        # Local drop-in dir must also ignore privileged specs
+        with tempfile.TemporaryDirectory() as tmp:
+            dropin = Path(tmp)
+            for idx, manifest in enumerate(forbidden_specs):
+                (dropin / f"evil-{idx}.yaml").write_text(manifest, encoding="utf-8")
+            catalog = addon_specs.load_addon_catalog(extra_dir=dropin)
+            for bad_id in ("evil-dash", "evil-tok", "evil-builtin", "evil-fwd", "evil-env", "evil-cred-reg", "evil-cred-git"):
+                self.assertNotIn(bad_id, catalog)
+
+    def test_custom_addon_stack_hijacking_and_reregister_rules(self):
+        def make_spec(addon_id: str, stack: str) -> dict:
+            return {
+                "apiVersion": "luma.addon/v1",
+                "id": addon_id,
+                "name": addon_id,
+                "stack": stack,
+                "primaryService": "app",
+                "render": {
+                    "mode": "declarative",
+                    "services": {
+                        "app": {
+                            "image": "ghcr.io/acme/app:v1.0.0",
+                            "sidecar": {"exposure": "none"},
+                        }
+                    },
+                },
+            }
+
+        # Reserved core/system stacks and official stacks rejected across parser, catalog, and API
+        for bad_stack in (
+            "luma-control",
+            "traefik",
+            "egress",
+            "traefik-node-edge1",
+            "luma-storage",
+            "luma-storage-s1",
+            "luma-eye",
+            "luma-build",
+            "luma-observe",
+            "luma-dashboard",
+        ):
+            with self.subTest(bad_stack=bad_stack):
+                raw = make_spec("custom-x", bad_stack)
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_dict(raw, spec_source="custom", require_render=True)
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_dict(raw, spec_source="local", require_render=False)
+                res = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": raw})
+                self.assertEqual(res.status_code, 400, (bad_stack, res.text))
+
+        # Colliding with an existing active user deployment (service or compose) must be rejected
+        control_state.mutate_state(lambda s: s.setdefault("deployments", {}).setdefault("services", {}).update({
+            "prod-api": {"name": "prod-api", "slug": "prod-api", "status": "active", "manifest": "name: prod-api\n"},
+        }))
+        control_state.mutate_state(lambda s: s.setdefault("deployments", {}).setdefault("compose", {}).update({
+            "prod-stack": {"name": "prod-stack", "slug": "prod-stack", "status": "active", "manifest": "name: prod-stack\n"},
+        }))
+        for active_stack in ("prod-api", "prod-stack"):
+            res = self.client.post(
+                "/v1/addons/register",
+                headers=self.bearer(),
+                json={"spec": make_spec("hijack-app", active_stack)},
+            )
+            self.assertEqual(res.status_code, 400, (active_stack, res.text))
+
+        # Register custom addon alpha on stack alpha-stack
+        ok = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": make_spec("alpha", "alpha-stack")})
+        self.assertEqual(ok.status_code, 200, ok.text)
+
+        # Second custom addon beta cannot claim alpha-stack (in API or load_addon_catalog)
+        dup_api = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": make_spec("beta", "alpha-stack")})
+        self.assertEqual(dup_api.status_code, 400, dup_api.text)
+        cat = addon_specs.load_addon_catalog(
+            custom_specs={"alpha": make_spec("alpha", "alpha-stack"), "beta": make_spec("beta", "alpha-stack")},
+            extra_dir="",
+        )
+        self.assertIn("alpha", cat)
+        self.assertNotIn("beta", cat)
+
+        # Mark alpha active: re-registering alpha with SAME stack succeeds, changing stack is refused!
+        control_state.mutate_state(lambda s: s.setdefault("deployments", {}).setdefault("compose", {}).update({
+            "alpha-stack": {"name": "alpha-stack", "status": "active", "manifest": "name: alpha-stack\nregion: cn\n"},
+        }))
+        same_ok = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": make_spec("alpha", "alpha-stack")})
+        self.assertEqual(same_ok.status_code, 200, same_ok.text)
+        change_denied = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": make_spec("alpha", "alpha-v2")})
+        self.assertEqual(change_denied.status_code, 400, change_denied.text)
+        self.assertIn("uninstall", change_denied.text.lower())
+
+    def test_custom_addon_sandbox_blocks_host_network_bind_mounts_and_volume_theft(self):
+        # 1. Declarative mode violations
+        decl_bad_cases = [
+            # network_mode: host on service
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {"app": {"image": "nginx:alpine", "network_mode": "host"}},
+                }
+            },
+            # network_mode: host hidden inside presetOverrides
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {
+                        "app": {
+                            "image": "nginx:alpine",
+                            "presetOverrides": {"default": {"network_mode": "host"}},
+                        }
+                    },
+                }
+            },
+            # short-syntax host bind mounts
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["/etc:/host-etc:ro"]}},
+                }
+            },
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["./data:/data"]}},
+                }
+            },
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["~/.ssh:/ssh:ro"]}},
+                }
+            },
+            # long-syntax host bind mount
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {
+                        "app": {
+                            "image": "nginx:alpine",
+                            "volumes": [{"type": "bind", "source": "/opt/luma", "target": "/loot"}],
+                        }
+                    },
+                }
+            },
+            # local / localPath / localNode in render.volumes
+            {
+                "render": {
+                    "mode": "declarative",
+                    "volumes": {"app-data": {"local": {"node": "mgr", "path": "/opt/luma"}}},
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["app-data:/data"]}},
+                }
+            },
+            {
+                "render": {
+                    "mode": "declarative",
+                    "volumes": {"app-data": {"localPath": "/opt/luma", "localNode": "mgr"}},
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["app-data:/data"]}},
+                }
+            },
+            # undeclared named Docker volume
+            {
+                "render": {
+                    "mode": "declarative",
+                    "services": {"app": {"image": "nginx:alpine", "volumes": ["undeclared-vol:/data"]}},
+                }
+            },
+            # reserved/official volume names
+            *[
+                {
+                    "render": {
+                        "mode": "declarative",
+                        "volumes": {vol: {"initialize": "empty"}},
+                        "services": {"app": {"image": "nginx:alpine", "volumes": [f"{vol}:/data"]}},
+                    }
+                }
+                for vol in (
+                    "traefik_traefik_letsencrypt",
+                    "luma-control-data",
+                    "luma-observe-data",
+                    "luma-eye-data",
+                    "luma-build-data",
+                    "eye-data",
+                    "clickhouse-data",
+                    "victoria-data",
+                    "grafana-data",
+                    "tempo-data",
+                    "alertmanager-data",
+                    "log-shipper-data",
+                )
+            ],
+        ]
+        for idx, extra in enumerate(decl_bad_cases):
+            spec = {"apiVersion": "luma.addon/v1", "id": f"bad-decl-{idx}", "stack": f"bad-decl-{idx}", **extra}
+            with self.subTest(decl_case=idx):
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_dict(spec, spec_source="custom", require_render=True)
+
+        # 2. Compose-bundle mode violations
+        bundle_bad_cases = [
+            # network_mode: host in composeYaml
+            (
+                "name: b\nregion: cn\nservices:\n  app:\n    exposure: none\n",
+                "services:\n  app:\n    image: nginx:alpine\n    network_mode: host\n",
+            ),
+            # host bind mount in composeYaml
+            (
+                "name: b\nregion: cn\nservices:\n  app:\n    exposure: none\n",
+                "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+            ),
+            # local storage config in sidecarYaml.volumes
+            (
+                "name: b\nregion: cn\nvolumes:\n  app-data:\n    local:\n      node: mgr\n      path: /opt/luma\nservices:\n  app:\n    exposure: none\n",
+                "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - app-data:/data\nvolumes:\n  app-data:\n",
+            ),
+            # undeclared named volume in composeYaml
+            (
+                "name: b\nregion: cn\nservices:\n  app:\n    exposure: none\n",
+                "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - stolen-vol:/data\n",
+            ),
+            # reserved volume in composeYaml
+            (
+                "name: b\nregion: cn\nservices:\n  app:\n    exposure: none\n",
+                "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - traefik_traefik_letsencrypt:/certs\nvolumes:\n  traefik_traefik_letsencrypt:\n",
+            ),
+        ]
+        for idx, (sc_yaml, cp_yaml) in enumerate(bundle_bad_cases):
+            spec = {
+                "apiVersion": "luma.addon/v1",
+                "id": f"bad-bnd-{idx}",
+                "stack": f"bad-bnd-{idx}",
+                "render": {"mode": "compose-bundle", "sidecarYaml": sc_yaml, "composeYaml": cp_yaml},
+            }
+            with self.subTest(bundle_case=idx):
+                with self.assertRaises(addon_specs.LumaError):
+                    addon_specs.parse_addon_spec_dict(spec, spec_source="custom", require_render=True)
+
+        # Clean custom volume declared in composeYaml succeeds
+        good_bundle = {
+            "apiVersion": "luma.addon/v1",
+            "id": "good-bnd",
+            "stack": "good-bnd",
+            "render": {
+                "mode": "compose-bundle",
+                "sidecarYaml": "name: good-bnd\nregion: cn\nvolumes:\n  notes-data:\n    initialize: empty\nservices:\n  app:\n    exposure: none\n",
+                "composeYaml": "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - notes-data:/data\nvolumes:\n  notes-data:\n",
+            },
+        }
+        parsed = addon_specs.parse_addon_spec_dict(good_bundle, spec_source="custom", require_render=True)
+        self.assertEqual(parsed["id"], "good-bnd")
+
+    def test_can_apply_in_place_supports_inline_images_and_infer_mapping_cdn(self):
+        # 1. Declarative custom addon with inline service image (no defaultImages) -> canApplyInPlace True
+        decl_inline = {
+            "apiVersion": "luma.addon/v1",
+            "id": "inline-decl",
+            "name": "Inline Decl",
+            "stack": "inline-decl",
+            "primaryService": "app",
+            "render": {
+                "mode": "declarative",
+                "services": {
+                    "app": {
+                        "image": "ghcr.io/acme/inline:v1.0.0",
+                        "sidecar": {"exposure": "none"},
+                    }
+                },
+            },
+        }
+        r1 = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": decl_inline})
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["addon"]["canApplyInPlace"])
+
+        # 2. Compose-bundle custom addon with inline composeYaml image (no defaultImages) -> canApplyInPlace True
+        bundle_inline = {
+            "apiVersion": "luma.addon/v1",
+            "id": "inline-bundle",
+            "name": "Inline Bundle",
+            "stack": "inline-bundle",
+            "primaryService": "web",
+            "render": {
+                "mode": "compose-bundle",
+                "sidecarYaml": "name: inline-bundle\nregion: cn\nservices:\n  web:\n    exposure: none\n",
+                "composeYaml": "services:\n  web:\n    image: nginx:1.27-alpine\n",
+            },
+        }
+        r2 = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": bundle_inline})
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertTrue(r2.json()["addon"]["canApplyInPlace"])
+
+        # 3. Declarative custom addon with NO defaultImages and NO inline image -> canApplyInPlace False
+        source_only = {
+            "apiVersion": "luma.addon/v1",
+            "id": "src-only",
+            "name": "Source Only",
+            "stack": "src-only",
+            "primaryService": "app",
+            "render": {
+                "mode": "declarative",
+                "services": {
+                    "app": {
+                        "sourceBuild": {"context": ".", "dockerfile": "Dockerfile"},
+                        "sidecar": {"exposure": "none"},
+                    }
+                },
+            },
+        }
+        r3 = self.client.post("/v1/addons/register", headers=self.bearer(), json={"spec": source_only})
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertFalse(r3.json()["addon"]["canApplyInPlace"])
+
+        # 4. LOW #1: infer_config_from_deployment extracts mapping-form `cdn: {provider: esa, scope: global}`
+        eye_spec = addon_specs.load_addon_catalog()["eye"]
+        mapping_cdn_sidecar = (
+            "name: luma-eye\n"
+            "compose: docker-compose.yml\n"
+            "region: global\n"
+            "services:\n"
+            "  eye:\n"
+            "    node: edge-1\n"
+            "    exposure: node-edge\n"
+            "    domain: eye.example.com\n"
+            "    port: 8090\n"
+            "    cdn:\n"
+            "      provider: esa\n"
+            "      scope: global\n"
+        )
+        preset, cfg = addon_specs.infer_config_from_deployment(eye_spec, mapping_cdn_sidecar)
+        self.assertEqual(preset, "node-edge")
+        self.assertEqual(cfg["cdn"], "esa")
