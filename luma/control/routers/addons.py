@@ -16,12 +16,21 @@ from ...errors import LumaError
 from ..schemas import (
     AddonApplyRequest,
     AddonConfigureRequest,
+    AddonRecommendPlacementRequest,
+    AddonRegisterRequest,
     AddonRenderRequest,
     AddonRollbackRequest,
     AddonUninstallRequest,
+    AddonUnregisterRequest,
 )
 from ..dashboard_bundle import MAX_COMPRESSED_BYTES
-from .deps import AuthenticatedAPIRoute, not_found_response, raw_binary_body, require_authenticated_token
+from .deps import (
+    AuthenticatedAPIRoute,
+    allow_empty_body,
+    not_found_response,
+    raw_binary_body,
+    require_authenticated_token,
+)
 
 ADDON_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 
@@ -47,6 +56,21 @@ async def get_addons_summary(token: str = Depends(require_authenticated_token)) 
 
     return server._json_response(
         200, await run_in_threadpool(control_addons.handle_addons_summary, token)
+    )
+
+
+@router.post("/v1/addons/register", summary="Register a custom luma.addon/v1 plugin specification")
+async def register_addon(
+    payload: AddonRegisterRequest,
+    token: str = Depends(require_authenticated_token),
+) -> Response:
+    from .. import addons as control_addons, server
+
+    return server._json_response(
+        200,
+        await run_in_threadpool(
+            control_addons.handle_addon_register, token, payload.to_payload()
+        ),
     )
 
 
@@ -260,6 +284,48 @@ async def uninstall_addon(
         200,
         await run_in_threadpool(
             control_addons.handle_addon_uninstall, token, addon_id, payload.to_payload()
+        ),
+    )
+
+
+@router.post("/v1/addons/{addon_id}/unregister", summary="Unregister a custom plugin from the catalog")
+@allow_empty_body
+async def unregister_addon(
+    addon_id: str,
+    _payload: AddonUnregisterRequest,
+    token: str = Depends(require_authenticated_token),
+) -> Response:
+    if not _valid_addon_id(addon_id):
+        return not_found_response()
+    from .. import addons as control_addons, server
+
+    return server._json_response(
+        200,
+        await run_in_threadpool(control_addons.handle_addon_unregister, token, addon_id),
+    )
+
+
+@router.post(
+    "/v1/addons/{addon_id}/recommend-placement",
+    summary="Run the canonical placement engine to rank cluster nodes for an addon",
+)
+@allow_empty_body
+async def recommend_addon_placement_route(
+    addon_id: str,
+    payload: AddonRecommendPlacementRequest,
+    token: str = Depends(require_authenticated_token),
+) -> Response:
+    if not _valid_addon_id(addon_id):
+        return not_found_response()
+    from .. import addons as control_addons, server
+
+    return server._json_response(
+        200,
+        await run_in_threadpool(
+            control_addons.handle_addon_recommend_placement,
+            token,
+            addon_id,
+            payload.to_payload(),
         ),
     )
 

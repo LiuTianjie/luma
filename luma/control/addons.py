@@ -17,6 +17,7 @@ import yaml
 
 from ..addons import (
     DOMAIN_RE,
+    apply_cluster_smart_defaults,
     default_config_for_preset,
     default_preset_id,
     derive_origin_suffixes,
@@ -25,7 +26,12 @@ from ..addons import (
     get_addon_spec,
     infer_config_from_deployment,
     load_addon_catalog,
+    official_addon_ids,
+    parse_addon_spec_dict,
+    parse_addon_spec_yaml,
+    recommend_addon_placement,
     render_addon_manifests,
+    suggested_domain_for_addon,
     validate_addon_config,
     validate_addon_id,
 )
@@ -34,10 +40,21 @@ from ..observe_instrument import manager_placement
 from .state import load_auth_state, load_state, mutate_state, require_token
 
 _PUBLIC_EXPOSURES = frozenset({"cn-edge", "node-edge", "external-edge", "tailscale-relay", "cloudflare-tunnel"})
-_ENV_URL_OVERRIDES = {
-    "builder": "LUMA_BUILD_URL",
-    "eye": "LUMA_EYE_URL",
-}
+
+
+def _custom_specs_map(state: Mapping[str, Any]) -> Dict[str, Any]:
+    raw = state.get("customAddons")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, (Mapping, str))}
+
+
+def _catalog_for_state(state: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return load_addon_catalog(custom_specs=_custom_specs_map(state))
+
+
+def _spec_for_state(state: Mapping[str, Any], addon_id: str) -> Dict[str, Any]:
+    return get_addon_spec(addon_id, custom_specs=_custom_specs_map(state))
 
 
 def _control_url(state: Mapping[str, Any]) -> str:
@@ -107,7 +124,9 @@ def _saved_addon_entry(state: Mapping[str, Any], addon_id: str) -> Dict[str, Any
 def resolve_addon_url(state: Mapping[str, Any], addon_id: str) -> str:
     """Resolve an addon's trusted public origin (or internal URL) without contacting it."""
     clean_id = validate_addon_id(addon_id)
-    env_var = _ENV_URL_OVERRIDES.get(clean_id, "")
+    catalog = _catalog_for_state(state)
+    spec = catalog.get(clean_id)
+    env_var = str((spec.get("auth") or {}).get("urlOverrideEnv") or "").strip() if spec else ""
     if env_var:
         override = str(os.environ.get(env_var) or "").strip().rstrip("/")
         if override:
@@ -116,8 +135,6 @@ def resolve_addon_url(state: Mapping[str, Any], addon_id: str) -> str:
                 return override
             raise LumaError(f"invalid configured URL in {env_var}")
 
-    catalog = load_addon_catalog()
-    spec = catalog.get(clean_id)
     saved = _saved_addon_entry(state, clean_id)
 
     if spec and spec["auth"]["mode"] in {"forward-auth", "builtin"}:
@@ -149,7 +166,7 @@ def resolve_addon_url(state: Mapping[str, Any], addon_id: str) -> str:
 def resolve_addon_sso_target(state: Mapping[str, Any], addon_id: str) -> Dict[str, str]:
     """Return trusted ``{addonId, name, audience, callbackPath}`` for Control SSO."""
     clean_id = validate_addon_id(addon_id)
-    catalog = load_addon_catalog()
+    catalog = _catalog_for_state(state)
     spec = catalog.get(clean_id)
     saved = _saved_addon_entry(state, clean_id)
     if spec is None and not saved:
@@ -222,6 +239,15 @@ def _cluster_node_details(state: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]
         agent_status = _node_agent_status(raw)
         mem_total_bytes = _safe_int(metrics.get("memoryTotalBytes"))
         mem_avail_bytes = _safe_int(metrics.get("memoryAvailableBytes"))
+        raw_disk_pct = metrics.get("diskUsedPercent")
+        disk_used_pct: Optional[float] = None
+        if raw_disk_pct is not None and not isinstance(raw_disk_pct, bool):
+            try:
+                parsed_pct = float(raw_disk_pct)
+                if parsed_pct == parsed_pct and 0.0 <= parsed_pct <= 100.0:
+                    disk_used_pct = round(parsed_pct, 1)
+            except (ValueError, TypeError):
+                disk_used_pct = None
         details.append({
             "name": name,
             "displayName": str(raw.get("displayName") or name),
@@ -233,146 +259,9 @@ def _cluster_node_details(state: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]
             "memoryAvailableMb": round(mem_avail_bytes / 1048576) if mem_avail_bytes else 0,
             "cpuCount": _safe_int(metrics.get("cpuCount")),
             "publicIngressReady": bool(pub.get("enabled")),
+            "diskUsedPercent": disk_used_pct,
         })
     return details, manager_node
-
-
-def _suggested_domain_for_addon(state: Mapping[str, Any], addon_id: str) -> str:
-    if addon_id not in {"builder", "eye"}:
-        return ""
-    ctl_domain = str(state.get("domain") or "").strip().lower().rstrip(".")
-    if not ctl_domain or not DOMAIN_RE.fullmatch(ctl_domain):
-        return ""
-    if ctl_domain in {"localhost", "127.0.0.1"} or all(p.isdigit() for p in ctl_domain.split(".")):
-        return ""
-    parts = [p for p in ctl_domain.split(".") if p]
-    if len(parts) < 2:
-        return ""
-    root = ".".join(parts[-2:]) if len(parts) >= 3 else ctl_domain
-    prefix = "build" if addon_id == "builder" else "eye"
-    candidate = f"{prefix}.{root}"
-    return candidate if candidate != ctl_domain else ""
-
-
-def _choose_smart_node(
-    node_details: List[Dict[str, Any]],
-    *,
-    region: str,
-    addon_id: str,
-    preset_id: str,
-    exposure: str,
-    manager_node: str,
-) -> str:
-    in_region = [n for n in node_details if str(n.get("region") or "") == region]
-    if not in_region:
-        return ""
-    if len(in_region) == 1:
-        return str(in_region[0]["name"])
-    ready = [n for n in in_region if n.get("ready")]
-    pool = ready if ready else in_region
-    if addon_id == "eye" and (preset_id == "node-edge" or exposure == "node-edge"):
-        best = sorted(
-            pool,
-            key=lambda n: (
-                1 if n.get("publicIngressReady") else 0,
-                int(n.get("memoryAvailableMb") or 0),
-                int(n.get("memoryTotalMb") or 0),
-            ),
-            reverse=True,
-        )[0]
-        return str(best["name"])
-    if addon_id == "builder" and manager_node:
-        for n in pool:
-            if n["name"] == manager_node:
-                return manager_node
-    best = sorted(
-        pool,
-        key=lambda n: (
-            int(n.get("memoryAvailableMb") or 0),
-            int(n.get("memoryTotalMb") or 0),
-        ),
-        reverse=True,
-    )[0]
-    return str(best["name"])
-
-
-def _apply_cluster_smart_defaults(
-    state: Mapping[str, Any],
-    spec: Mapping[str, Any],
-    preset_id: str,
-    config: Dict[str, Any],
-    node_details: List[Dict[str, Any]],
-    manager_node: str,
-) -> Dict[str, Any]:
-    """Adapt fresh unconfigured addon defaults to the live cluster's nodes & regions."""
-    if not node_details:
-        return config
-    addon_id = str(spec["id"])
-    updated = dict(config)
-    regions_with_nodes = {str(n.get("region") or "") for n in node_details if str(n.get("region") or "")}
-    manager_region = next((str(n.get("region") or "") for n in node_details if n.get("name") == manager_node), "")
-
-    if addon_id == "observe":
-        if manager_region:
-            updated["region"] = manager_region
-        return updated
-
-    region = str(updated.get("region") or "").strip()
-    exposure = str(updated.get("exposure") or "").strip()
-
-    if addon_id == "builder":
-        if manager_region and (not region or region not in regions_with_nodes or manager_region != "cn"):
-            region = manager_region
-        elif region not in regions_with_nodes and regions_with_nodes:
-            region = sorted(regions_with_nodes)[0]
-        if region:
-            updated["region"] = region
-            if region != "cn" and exposure == "cn-edge":
-                updated["exposure"] = "external-edge"
-                exposure = "external-edge"
-        current_node = str(updated.get("node") or "").strip()
-        node_in_region = any(n["name"] == current_node and n["region"] == region for n in node_details)
-        if not current_node or not node_in_region:
-            picked = _choose_smart_node(
-                node_details,
-                region=region,
-                addon_id=addon_id,
-                preset_id=preset_id,
-                exposure=exposure,
-                manager_node=manager_node,
-            )
-            if picked:
-                updated["node"] = picked
-        return updated
-
-    if addon_id == "eye":
-        if preset_id == "node-edge":
-            pub_regions = [str(n.get("region") or "") for n in node_details if n.get("publicIngressReady") and n.get("region")]
-            if pub_regions and region not in pub_regions:
-                region = pub_regions[0]
-        if region not in regions_with_nodes:
-            region = manager_region or (sorted(regions_with_nodes)[0] if regions_with_nodes else region)
-        if region:
-            updated["region"] = region
-            if region != "cn" and exposure == "cn-edge":
-                updated["exposure"] = "external-edge"
-                exposure = "external-edge"
-        current_node = str(updated.get("node") or "").strip()
-        node_in_region = any(n["name"] == current_node and n["region"] == region for n in node_details)
-        if not current_node or not node_in_region:
-            picked = _choose_smart_node(
-                node_details,
-                region=region,
-                addon_id=addon_id,
-                preset_id=preset_id,
-                exposure=exposure,
-                manager_node=manager_node,
-            )
-            if picked:
-                updated["node"] = picked
-        return updated
-
-    return updated
 
 
 def _addon_view(
@@ -417,8 +306,8 @@ def _addon_view(
     if addon_kind != "static-bundle" and not installed and not has_saved:
         if node_details is None or manager_node is None:
             node_details, manager_node = _cluster_node_details(state)
-        merged_config = _apply_cluster_smart_defaults(
-            state, spec, preset, merged_config, node_details, manager_node
+        merged_config = apply_cluster_smart_defaults(
+            spec, preset, merged_config, node_details, manager_node=manager_node
         )
 
     scoped_all = state.get("scopedSecrets") if isinstance(state.get("scopedSecrets"), Mapping) else {}
@@ -465,6 +354,7 @@ def _addon_view(
         "id": addon_id,
         "name": spec["name"],
         "kind": addon_kind,
+        "source": str(spec.get("source") or "official"),
         "required": required,
         "category": spec["category"],
         "description": spec["description"],
@@ -478,13 +368,17 @@ def _addon_view(
         "preset": preset,
         "url": url,
         "consoleUrl": console_url,
-        "suggestedDomain": _suggested_domain_for_addon(state, addon_id) if addon_kind != "static-bundle" else "",
+        "suggestedDomain": suggested_domain_for_addon(spec, str(state.get("domain") or "")),
         "auth": spec["auth"],
         "ssoReady": sso_ready,
         "ui": spec["ui"],
         "uiCapabilities": list(spec.get("uiCapabilities") or []),
+        "capabilityMeta": dict(spec.get("capabilityMeta") or {}),
         "requirements": spec.get("requirements") or {},
         "effectiveRequirements": effective_requirements(spec, preset),
+        "placement": dict(spec.get("placement") or {}),
+        "integrations": dict(spec.get("integrations") or {}),
+        "sourceBuild": dict(spec.get("sourceBuild") or {}),
         "defaultImages": dict(default_images),
         "bundle": dict(spec.get("bundle") or {}),
         "presets": spec["presets"],
@@ -547,7 +441,7 @@ def _available_credentials(state: Mapping[str, Any]) -> Dict[str, Any]:
 
 def addon_capabilities_summary(state: Mapping[str, Any]) -> Dict[str, Any]:
     """Compact, zero-I/O summary of installed addons and their active UI capabilities."""
-    catalog = load_addon_catalog()
+    catalog = _catalog_for_state(state)
     active: List[str] = []
     capabilities: set[str] = set()
     urls: Dict[str, str] = {}
@@ -602,7 +496,7 @@ def handle_addons_summary(token: str) -> Dict[str, Any]:
 def handle_addons_list(token: str) -> Dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
-    catalog = load_addon_catalog()
+    catalog = _catalog_for_state(state)
     node_details, manager_node = _cluster_node_details(state)
     items = [_addon_view(state, spec, node_details=node_details, manager_node=manager_node) for spec in catalog.values()]
     regions, nodes = _cluster_regions_and_nodes(state)
@@ -620,7 +514,7 @@ def handle_addons_list(token: str) -> Dict[str, Any]:
 def handle_addon_get(token: str, addon_id: str) -> Dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     node_details, manager_node = _cluster_node_details(state)
     regions, nodes = _cluster_regions_and_nodes(state)
     return {
@@ -634,11 +528,100 @@ def handle_addon_get(token: str, addon_id: str) -> Dict[str, Any]:
     }
 
 
+def handle_addon_register(token: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate and register a custom ``luma.addon/v1`` plugin manifest in Control state."""
+    state = load_state()
+    require_token(state, token, token_type="deploy")
+
+    raw_manifest = body.get("manifest")
+    raw_spec = body.get("spec")
+    if isinstance(raw_manifest, str) and raw_manifest.strip():
+        spec = parse_addon_spec_yaml(raw_manifest, source="<register>", spec_source="custom", require_render=True)
+    elif isinstance(raw_spec, Mapping):
+        spec = parse_addon_spec_dict(raw_spec, source="<register>", spec_source="custom", require_render=True)
+    else:
+        raise LumaError("register payload requires a non-empty 'manifest' YAML string or 'spec' object")
+
+    clean_id = spec["id"]
+    if clean_id in official_addon_ids():
+        raise LumaError(f"cannot overwrite official addon {clean_id!r}")
+
+    official_catalog = load_addon_catalog(custom_specs={}, extra_dir="")
+    official_stacks = {str(item["stack"]) for item in official_catalog.values()}
+    if spec["stack"] in official_stacks:
+        raise LumaError(f"custom addon stack {spec['stack']!r} conflicts with an official addon stack")
+
+    def mutate(persisted: Dict[str, Any]) -> None:
+        custom_map = persisted.setdefault("customAddons", {})
+        if not isinstance(custom_map, dict):
+            custom_map = {}
+            persisted["customAddons"] = custom_map
+        custom_map[clean_id] = dict(spec)
+
+    mutate_state(mutate)
+    updated_state = load_state()
+    node_details, manager_node = _cluster_node_details(updated_state)
+    return {
+        "addon": _addon_view(updated_state, spec, node_details=node_details, manager_node=manager_node),
+        "registered": True,
+    }
+
+
+def handle_addon_unregister(token: str, addon_id: str) -> Dict[str, Any]:
+    """Remove a Control-registered custom plugin (refusing official or installed addons)."""
+    state = load_state()
+    require_token(state, token, token_type="deploy")
+    clean_id = validate_addon_id(addon_id)
+
+    if clean_id in official_addon_ids():
+        raise LumaError(f"official addon {clean_id!r} cannot be unregistered")
+
+    custom_map = _custom_specs_map(state)
+    if clean_id not in custom_map:
+        catalog = _catalog_for_state(state)
+        existing = catalog.get(clean_id)
+        if existing and existing.get("source") == "local":
+            raise LumaError(f"addon {clean_id!r} is loaded from a local drop-in file and cannot be unregistered via API")
+        raise LumaError(f"custom addon {clean_id!r} is not registered")
+
+    spec = _spec_for_state(state, clean_id)
+    _kind, record = _deployment_record(state, spec["stack"])
+    if _deployment_active(record):
+        raise LumaError(f"addon {clean_id!r} is currently installed; uninstall it first")
+
+    def mutate(persisted: Dict[str, Any]) -> None:
+        stored_custom = persisted.get("customAddons")
+        if isinstance(stored_custom, dict):
+            stored_custom.pop(clean_id, None)
+        saved_addons = persisted.get("addons")
+        if isinstance(saved_addons, dict):
+            saved_addons.pop(clean_id, None)
+
+    mutate_state(mutate)
+    return {"unregistered": True, "id": clean_id}
+
+
+def handle_addon_recommend_placement(token: str, addon_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+    """Run the canonical placement engine for ``addon_id`` against live cluster nodes."""
+    state = load_state()
+    require_token(state, token, token_type="deploy")
+    spec = _spec_for_state(state, addon_id)
+    node_details, manager_node = _cluster_node_details(state)
+    return recommend_addon_placement(
+        spec,
+        node_details,
+        region=str(body.get("region") or "").strip(),
+        preset_id=str(body.get("preset") or "").strip(),
+        exposure=str(body.get("exposure") or "").strip(),
+        manager_node=manager_node,
+    )
+
+
 def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate and persist addon config + auto-generated/derived scoped secrets."""
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     stack = spec["stack"]
 
@@ -657,12 +640,16 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
     # so required-node validation prompts an explicit choice.
     existing_cfg = dict(current_view["config"])
     target_region = str(raw_config.get("region") or existing_cfg.get("region") or "").strip()
+    has_node_field = any(
+        isinstance(f, Mapping) and str(f.get("key") or "") == "node"
+        for f in (spec.get("configSchema") or [])
+    )
     if target_region and "node" not in raw_config:
         node_region_map = {n["name"]: n["region"] for n in node_details if n.get("region")}
         existing_node = str(existing_cfg.get("node") or "").strip()
         if existing_node and existing_node in node_region_map and node_region_map[existing_node] != target_region:
             existing_cfg["node"] = ""
-        if not str(existing_cfg.get("node") or "").strip() and clean_id in {"eye", "builder"}:
+        if not str(existing_cfg.get("node") or "").strip() and has_node_field:
             region_nodes = [n["name"] for n in node_details if n.get("region") == target_region]
             if len(region_nodes) == 1:
                 existing_cfg["node"] = region_nodes[0]
@@ -714,14 +701,20 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
     if public_url_env and domain:
         merged_secrets[public_url_env] = f"https://{domain}"
 
-    if clean_id == "eye" and domain and not str(clean_config.get("autoOriginSuffixes") or "").strip():
-        clean_config["autoOriginSuffixes"] = derive_origin_suffixes(domain)
+    for field in spec.get("configSchema") or []:
+        if not isinstance(field, Mapping):
+            continue
+        fkey = str(field.get("key") or "")
+        if field.get("defaultFrom") == "originSuffixes" and domain and not str(clean_config.get(fkey) or "").strip():
+            clean_config[fkey] = derive_origin_suffixes(domain)
 
-    # Also inherit saved Control registry / Git credentials when requested for builder
-    # so operators never have to retype registry passwords or Git tokens.
+    # Inherit saved Control registry / Git credentials when declared by spec['integrations'].
     inherited: List[str] = []
-    if clean_id == "builder":
-        inherit_obj = body.get("inherit") if isinstance(body.get("inherit"), Mapping) else {}
+    integrations = spec.get("integrations") if isinstance(spec.get("integrations"), Mapping) else {}
+    cred_reuse = {str(item).strip().lower() for item in (integrations.get("credentialReuse") or [])}
+    inherit_obj = body.get("inherit") if isinstance(body.get("inherit"), Mapping) else {}
+
+    if "registry" in cred_reuse:
         inherit_reg = str(
             inherit_obj.get("registryHost")
             or body.get("inheritRegistryHost")
@@ -742,6 +735,7 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
                 merged_secrets["LUMA_BUILD_REGISTRY_PASSWORD"] = str(reg_cred["password"])
             inherited.append(f"registry:{inherit_reg}")
 
+    if "git-provider" in cred_reuse:
         raw_git_ids = inherit_obj.get("gitProviderIds")
         if raw_git_ids is None:
             raw_git_ids = body.get("inheritGitProviderIds")
@@ -772,7 +766,8 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
                         merged_secrets["GITEA_TOKEN"] = ptoken
                     inherited.append(f"git:{pid}")
 
-        # Mirror non-empty builder registry/gitea config values into builder's scopedSecrets
+    if integrations.get("mirrorConfigEnvToSecrets") or cred_reuse:
+        # Mirror non-empty config values with env bindings into scopedSecrets
         # so existing compose templates referencing ${VAR} continue working seamlessly.
         for field in spec.get("configSchema") or []:
             env_name = str(field.get("env") or "").strip()
@@ -782,7 +777,7 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
             val = clean_config.get(key)
             if val not in (None, ""):
                 merged_secrets[env_name] = str(val)
-        if clean_config.get("registryHost") and not clean_config.get("pushHost"):
+        if "registry" in cred_reuse and clean_config.get("registryHost") and not clean_config.get("pushHost"):
             merged_secrets["LUMA_BUILD_PUSH_HOST"] = str(clean_config["registryHost"])
 
     # Determine canonical URL for SSO audience
@@ -845,7 +840,7 @@ def handle_addon_configure(token: str, addon_id: str, body: Mapping[str, Any]) -
 def handle_addon_render(token: str, addon_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     view = _addon_view(state, spec)
     stack = spec["stack"]
     _kind, record = _deployment_record(state, stack)
@@ -901,7 +896,11 @@ def prepare_addon_apply_body(token: str, addon_id: str, body: Mapping[str, Any])
 
 
 def is_static_bundle_addon(addon_id: str) -> bool:
-    spec = get_addon_spec(addon_id)
+    try:
+        state = load_auth_state()
+    except LumaError:
+        state = {}
+    spec = _spec_for_state(state, addon_id)
     return str(spec.get("kind") or "compose") == "static-bundle"
 
 
@@ -942,14 +941,15 @@ def handle_addon_bundle_apply(
 ) -> Dict[str, Any]:
     from . import dashboard_bundle
 
-    spec = get_addon_spec(addon_id)
+    state = load_state()
+    require_token(state, token, token_type="deploy")
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     if str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} is not a static-bundle addon")
     if body.get("config") or body.get("preset"):
         handle_addon_configure(token, clean_id, {**dict(body), "requireComplete": False})
-    state = load_state()
-    require_token(state, token, token_type="deploy")
+        state = load_state()
     bundle_url, manifest_url = _resolve_static_bundle_urls(state, spec, body)
     installed = dashboard_bundle.install_dashboard_bundle_from_url(
         bundle_url,
@@ -978,7 +978,7 @@ def handle_addon_bundle_upload(
 
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     if str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not accept static bundle uploads")
@@ -1004,7 +1004,7 @@ def handle_addon_bundle_rollback(
 
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     if str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not support static bundle rollback")
@@ -1021,7 +1021,7 @@ def handle_addon_bundle_check_update(token: str, addon_id: str) -> Dict[str, Any
 
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     if str(spec.get("kind") or "") != "static-bundle":
         raise LumaError(f"addon {clean_id!r} does not support static bundle update checks")
@@ -1034,7 +1034,7 @@ def handle_addon_uninstall(token: str, addon_id: str, body: Mapping[str, Any]) -
 
     state = load_state()
     require_token(state, token, token_type="deploy")
-    spec = get_addon_spec(addon_id)
+    spec = _spec_for_state(state, addon_id)
     clean_id = spec["id"]
     if spec.get("required"):
         raise LumaError(f"{clean_id} is a required core addon and cannot be uninstalled")
