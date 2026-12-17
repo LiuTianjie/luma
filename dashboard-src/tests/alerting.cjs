@@ -153,7 +153,7 @@ test("expected signal rules retain explicit scope and enable missing-data alerts
   }
 });
 
-test("webhook channel request validates http(s) URL, allows optional signing secret, and preserves secret on edit", () => {
+test("webhook channel request enforces https:// URL, rejects http://, allows optional signing secret, and preserves secret on edit", () => {
   assert.deepEqual(
     webhookChannelRequest("", " PagerDuty ", true, " https://hooks.example.com/alerts ", ""),
     { id: undefined, name: "PagerDuty", type: "webhook", enabled: true, webhookUrl: "https://hooks.example.com/alerts" },
@@ -164,16 +164,18 @@ test("webhook channel request validates http(s) URL, allows optional signing sec
   );
   // Leaving secret blank on edit omits webhookSecret so Control keeps the saved secret
   assert.deepEqual(
-    webhookChannelRequest("wh-1", "Ops Webhook", false, "http://10.0.0.5:8080/hook", "   "),
-    { id: "wh-1", name: "Ops Webhook", type: "webhook", enabled: false, webhookUrl: "http://10.0.0.5:8080/hook" },
+    webhookChannelRequest("wh-1", "Ops Webhook", false, "https://hooks.example.com/hook", "   "),
+    { id: "wh-1", name: "Ops Webhook", type: "webhook", enabled: false, webhookUrl: "https://hooks.example.com/hook" },
   );
   assert.deepEqual(
     webhookChannelRequest("wh-1", "Ops Webhook", true, "https://hooks.example.com/v2", "rotated-secret"),
     { id: "wh-1", name: "Ops Webhook", type: "webhook", enabled: true, webhookUrl: "https://hooks.example.com/v2", webhookSecret: "rotated-secret" },
   );
   assert.throws(() => webhookChannelRequest("", "Ops", true, "", ""), /Webhook URL/);
-  assert.throws(() => webhookChannelRequest("", "Ops", true, "not-a-url", ""), /valid http/);
-  assert.throws(() => webhookChannelRequest("", "Ops", true, "ftp://hooks.example.com/a", ""), /http/);
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "not-a-url", ""), /valid https:\/\//);
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "http://hooks.example.com/alerts", ""), /Webhook URL must use https:\/\//);
+  assert.throws(() => webhookChannelRequest("wh-1", "Ops", false, "http://10.0.0.5:8080/hook", ""), /Webhook URL must use https:\/\//);
+  assert.throws(() => webhookChannelRequest("", "Ops", true, "ftp://hooks.example.com/a", ""), /Webhook URL must use https:\/\//);
 
   assert.equal(alertChannelTypeLabel("feishu", false), "Feishu Bot");
   assert.equal(alertChannelTypeLabel("feishu", true), "飞书应用机器人");
@@ -329,6 +331,7 @@ test("AlertingPanel renders webhook and Feishu channels, type selector, and webh
   const listEn = renderPanel("en");
   assert.match(listEn, /Feishu Bot/);
   assert.match(listEn, /Webhook/);
+  assert.match(listEn, /generic HTTPS webhooks/);
   assert.match(listEn, /https:\/\/hooks\.example\.com\/signed/);
   assert.match(listEn, /https:\/\/hooks\.example\.com\/unsigned/);
   assert.match(listEn, /Configured \(HMAC-SHA256\)/);
@@ -341,6 +344,7 @@ test("AlertingPanel renders webhook and Feishu channels, type selector, and webh
   const listZh = renderPanel("zh");
   assert.match(listZh, /飞书应用机器人/);
   assert.match(listZh, /通用 Webhook/);
+  assert.match(listZh, /通用 HTTPS Webhook/);
   assert.match(listZh, /已配置 \(HMAC-SHA256\)/);
   assert.match(listZh, /未配置（可选）/);
   assert.match(listZh, /Webhook 已接收/);
@@ -359,6 +363,9 @@ test("AlertingPanel renders webhook and Feishu channels, type selector, and webh
   assert.match(createWebhookEn, /Channel type/);
   assert.match(createWebhookEn, /Feishu Bot/);
   assert.match(createWebhookEn, /Webhook/);
+  assert.match(createWebhookEn, /any HTTPS endpoint/);
+  assert.match(createWebhookEn, /HTTPS endpoint receiving POST JSON alert payloads/);
+  assert.ok(!createWebhookEn.includes("HTTP(S)"));
   assert.match(createWebhookEn, /alert-channel-webhook-url/);
   assert.match(createWebhookEn, /alert-channel-webhook-secret/);
   assert.match(createWebhookEn, /Signing Secret \(optional\)/);
@@ -370,6 +377,9 @@ test("AlertingPanel renders webhook and Feishu channels, type selector, and webh
   assert.match(createWebhookZh, /渠道类型/);
   assert.match(createWebhookZh, /飞书应用机器人/);
   assert.match(createWebhookZh, /通用 Webhook/);
+  assert.match(createWebhookZh, /向任意 HTTPS 接口推送/);
+  assert.match(createWebhookZh, /HTTPS 接口地址/);
+  assert.ok(!createWebhookZh.includes("HTTP(S)"));
   assert.match(createWebhookZh, /签名密钥（可选）/);
   assert.match(createWebhookZh, /X-Luma-Signature-256/);
 

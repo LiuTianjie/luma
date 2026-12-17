@@ -314,12 +314,12 @@ export function sortNodesForAddon(
   const isMgr = (n: AddonNodeDetail) => Boolean(n.isManager || (opts.managerNode && n.name === opts.managerNode));
   return [...nodes].sort((a, b) => {
     if (a.ready !== b.ready) return a.ready ? -1 : 1;
-    if (preferIngress && a.publicIngressReady !== b.publicIngressReady) {
-      return a.publicIngressReady ? -1 : 1;
-    }
     const aDiskHigh = isDiskPressured(a);
     const bDiskHigh = isDiskPressured(b);
     if (aDiskHigh !== bDiskHigh) return aDiskHigh ? 1 : -1;
+    if (preferIngress && a.publicIngressReady !== b.publicIngressReady) {
+      return a.publicIngressReady ? -1 : 1;
+    }
     if (preferManager) {
       const aMgr = isMgr(a);
       const bMgr = isMgr(b);
@@ -327,8 +327,61 @@ export function sortNodesForAddon(
     }
     if (a.memoryAvailableMb !== b.memoryAvailableMb) return b.memoryAvailableMb - a.memoryAvailableMb;
     if (a.memoryTotalMb !== b.memoryTotalMb) return b.memoryTotalMb - a.memoryTotalMb;
+    if (aDiskHigh && bDiskHigh) {
+      const aPct = a.diskUsedPercent ?? 0;
+      const bPct = b.diskUsedPercent ?? 0;
+      if (aPct !== bPct) return aPct - bPct;
+    }
     return a.name.localeCompare(b.name);
   });
+}
+
+export function resolveOrderedRegionNodes(
+  baseNodeDetails: AddonNodeDetail[],
+  serverRecommendedNodes: AddonNodeDetail[] | null | undefined,
+  opts: {
+    region?: string;
+    addonId?: string;
+    presetId?: string;
+    exposure?: string;
+    managerNode?: string;
+    placement?: AddonPlacement;
+    pinPolicy?: string;
+  },
+): AddonNodeDetail[] {
+  const region = opts.region || "";
+  const baseInRegion = region
+    ? baseNodeDetails.filter((n) => n.region === region)
+    : baseNodeDetails;
+  if (serverRecommendedNodes && serverRecommendedNodes.length > 0) {
+    const serverInRegion = region
+      ? serverRecommendedNodes.filter((n) => n.region === region)
+      : serverRecommendedNodes;
+    if (serverInRegion.length > 0) {
+      const baseByName = new Map(baseNodeDetails.map((n) => [n.name, n]));
+      const ordered: AddonNodeDetail[] = [];
+      const seen = new Set<string>();
+      for (const node of serverInRegion) {
+        ordered.push({ ...(baseByName.get(node.name) || {}), ...node });
+        seen.add(node.name);
+      }
+      const extras = baseInRegion.filter((n) => !seen.has(n.name));
+      if (extras.length > 0) {
+        ordered.push(...sortNodesForAddon(extras, opts));
+      }
+      return ordered;
+    }
+  }
+  return sortNodesForAddon(baseInRegion, opts);
+}
+
+export function resolveAutoInstallAddon(
+  addons: readonly AddonItem[] | undefined,
+  installParam: string,
+  canManageAddons: boolean,
+): AddonItem | null {
+  if (!canManageAddons || !installParam || !addons?.length) return null;
+  return addons.find((item) => item.id === installParam) || null;
 }
 
 export function pickBestNode(
@@ -396,25 +449,32 @@ export function hasBuilderRunsCapability(addon: Pick<AddonItem, "uiCapabilities"
   return Boolean(addon.uiCapabilities?.includes("builder.runs"));
 }
 
-const CUSTOM_ADDON_YAML_TEMPLATE = `apiVersion: luma.addon/v1
+export const CUSTOM_ADDON_YAML_TEMPLATE = `apiVersion: luma.addon/v1
 id: my-plugin
 name: My Custom Plugin
+kind: compose
 category: tools
 stack: luma-my-plugin
 primaryService: app
-sourceDir: my-plugin
 description:
   en: Custom third-party service plugin.
   zh: 自定义第三方扩展插件。
 auth:
-  mode: control-sso
+  mode: none
 ui:
   icon: package
   openMode: external
 placement:
+  subdomainPrefix: plugin
+  regionStrategy: any
   nodeStrategy: max-memory
+defaultImages:
+  app: traefik/whoami:v1.10.3
 presets:
   - id: default
+    label:
+      en: Standard
+      zh: 标准部署
     defaultRegion: cn
     defaultExposure: cn-edge
 configSchema:
@@ -423,7 +483,46 @@ configSchema:
     group: placement
     tier: basic
     required: true
-    placeholder: plugin.example.com`;
+    placeholder: plugin.example.com
+    label:
+      en: Domain
+      zh: 访问域名
+  - key: region
+    type: region
+    group: placement
+    tier: basic
+    required: true
+    default: cn
+    label:
+      en: Region
+      zh: 调度区域
+  - key: exposure
+    type: select
+    group: placement
+    tier: basic
+    required: true
+    default: cn-edge
+    options:
+      - cn-edge
+      - node-edge
+      - external-edge
+      - tailscale-relay
+      - cloudflare-tunnel
+    label:
+      en: Exposure Mode
+      zh: 流量入口模式
+render:
+  mode: declarative
+  requiredConfig:
+    - domain
+  services:
+    app:
+      sidecar:
+        exposure: "{exposure}"
+        domain: "{domain}"
+        port: 80
+        replicas: 1
+      restart: unless-stopped`;
 
 export function loc(text: LocalizedText | undefined, lang: Lang, fallback = ""): string {
   if (!text) return fallback;
@@ -472,6 +571,7 @@ export function AddonsPage({
   const zh = lang === "zh";
   const principal = usePrincipal();
   const canManageAddons = hasPermission(principal, "cluster:addons:write");
+  const canManageCustomPlugins = hasPermission(principal, "cluster:security:write");
   const { path, navigate } = useRouter();
   const searchParams = useSearchParams();
   const [data, setData] = useState<AddonsPayload | null>(null);
@@ -536,11 +636,17 @@ export function AddonsPage({
   const effectiveNodeDetails = useMemo(() => {
     const base = data?.nodeDetails || [];
     if (!placementNodeDetails || placementNodeDetails.length === 0) return base;
-    const byName = new Map(base.map((n) => [n.name, n]));
+    const baseByName = new Map(base.map((n) => [n.name, n]));
+    const merged: AddonNodeDetail[] = [];
+    const seen = new Set<string>();
     for (const n of placementNodeDetails) {
-      byName.set(n.name, { ...(byName.get(n.name) || {}), ...n });
+      merged.push({ ...(baseByName.get(n.name) || {}), ...n });
+      seen.add(n.name);
     }
-    return [...byName.values()];
+    for (const n of base) {
+      if (!seen.has(n.name)) merged.push(n);
+    }
+    return merged;
   }, [data?.nodeDetails, placementNodeDetails]);
 
   useEffect(() => () => {
@@ -553,8 +659,9 @@ export function AddonsPage({
       params: { region: string; preset?: string; exposure?: string },
       allowAutoSelectNode: boolean,
     ) => {
-      if (!params.region || !addon.configSchema.some((f) => f.type === "node")) return;
+      if (!canManageAddons || !params.region || !addon.configSchema.some((f) => f.type === "node")) return;
       recommendAbortRef.current?.abort();
+      setPlacementNodeDetails(null);
       const controller = new AbortController();
       recommendAbortRef.current = controller;
       const seq = ++recommendSeqRef.current;
@@ -593,7 +700,7 @@ export function AddonsPage({
         if (err instanceof ApiError && err.status === 404) return;
       }
     },
-    [token],
+    [canManageAddons, token],
   );
 
   const closeEditor = useCallback(() => {
@@ -681,6 +788,7 @@ export function AddonsPage({
   }, [loadAddons]);
 
   const openEditor = useCallback((addon: AddonItem, payload?: AddonsPayload | null) => {
+    if (!canManageAddons) return;
     recommendAbortRef.current?.abort();
     setPlacementNodeDetails(null);
     setPlacementRequirements(null);
@@ -746,19 +854,24 @@ export function AddonsPage({
         autoSelectedNode || !addon.installed,
       );
     }
-  }, [syncPlacementRecommendation]);
+  }, [canManageAddons, syncPlacementRecommendation]);
 
   // Auto-open the install modal when navigated via /addons?install=<id>
   const installParam = searchParams.get("install") || "";
   useEffect(() => {
     if (!installParam || !data?.addons.length || handledInstallParam.current === installParam) return;
-    const found = data.addons.find((item) => item.id === installParam);
+    if (!canManageAddons) {
+      handledInstallParam.current = installParam;
+      navigate(path, { replace: true });
+      return;
+    }
+    const found = resolveAutoInstallAddon(data.addons, installParam, canManageAddons);
     if (found) {
       handledInstallParam.current = installParam;
       openEditor(found, data);
       navigate(path, { replace: true });
     }
-  }, [installParam, data, openEditor, navigate, path]);
+  }, [installParam, data, canManageAddons, openEditor, navigate, path]);
 
   const handlePresetChange = (nextPreset: string) => {
     setPreset(nextPreset);
@@ -1113,6 +1226,7 @@ export function AddonsPage({
 
   const handleRegisterCustomPlugin = async (ev: FormEvent) => {
     ev.preventDefault();
+    if (!canManageCustomPlugins) return;
     const manifest = registerManifest.trim();
     if (!manifest) {
       setRegisterError(zh ? "请输入 luma.addon/v1 插件清单 YAML。" : "Please enter a luma.addon/v1 plugin manifest YAML.");
@@ -1136,7 +1250,7 @@ export function AddonsPage({
   };
 
   const handleUnregisterCustomPlugin = async () => {
-    if (!unregistering) return;
+    if (!canManageCustomPlugins || !unregistering) return;
     setUnregisterBusy(true);
     setError("");
     try {
@@ -1212,10 +1326,8 @@ export function AddonsPage({
       const nodeDetails = effectiveNodeDetails;
       const selectedRegion = formConfig.region || "";
       const managerNode = data?.managerNode || "";
-      const rawInRegion = selectedRegion
-        ? nodeDetails.filter((n) => n.region === selectedRegion)
-        : nodeDetails;
-      const sortedRegionNodes = sortNodesForAddon(rawInRegion, {
+      const sortedRegionNodes = resolveOrderedRegionNodes(data?.nodeDetails || [], placementNodeDetails, {
+        region: selectedRegion,
         addonId: editing.id,
         presetId: preset,
         exposure: formConfig.exposure || "",
@@ -1565,7 +1677,7 @@ export function AddonsPage({
           ],
           action: (
             <div className="flex flex-wrap items-center gap-2">
-              {canManageAddons ? (
+              {canManageCustomPlugins ? (
                 <Button
                   size="sm"
                   onClick={() => {
@@ -2031,7 +2143,7 @@ export function AddonsPage({
                             <Trash2 className="size-3.5" />
                           </Button>
                         ) : null}
-                        {canManageAddons && !addon.installed && addon.source === "custom" ? (
+                        {canManageCustomPlugins && !addon.installed && addon.source === "custom" ? (
                           <Button
                             size="sm"
                             variant="ghost"
@@ -2054,7 +2166,7 @@ export function AddonsPage({
       )}
 
       {/* 3-tier Schema-driven Configuration Dialog */}
-      <Dialog open={Boolean(editing)} onOpenChange={(open) => { if (!open && !saving) closeEditor(); }}>
+      <Dialog open={canManageAddons && Boolean(editing)} onOpenChange={(open) => { if (!open && !saving) closeEditor(); }}>
         <DialogContent className="flex max-h-[86dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
           {editing ? (
             <form
@@ -2484,7 +2596,7 @@ export function AddonsPage({
 
       {/* Register custom plugin dialog */}
       <Dialog
-        open={registerOpen}
+        open={canManageCustomPlugins && registerOpen}
         onOpenChange={(open) => {
           if (!open && !registering) {
             setRegisterOpen(false);
@@ -2568,7 +2680,7 @@ export function AddonsPage({
 
       {/* Unregister custom plugin confirmation */}
       <AlertDialog
-        open={Boolean(unregistering)}
+        open={canManageCustomPlugins && Boolean(unregistering)}
         onOpenChange={(open) => {
           if (!open && !unregisterBusy) setUnregistering(null);
         }}

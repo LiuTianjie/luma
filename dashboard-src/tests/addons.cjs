@@ -19,9 +19,15 @@ let addonsState = {
   preset: "",
   formConfig: {},
   bundleUpdates: {},
+  placementNodeDetails: null,
   registerOpen: false,
 };
 let addonsStateSlot = 0;
+let routerSearch = "";
+let routerNavCalls = [];
+let captureEffects = false;
+let capturedEffects = [];
+let setEditingCalls = [];
 
 const cache = new Map();
 function load(filename) {
@@ -42,19 +48,34 @@ function load(filename) {
           if (slot === 3) return [addonsState.notice, () => {}];
           if (slot === 4) return ["", () => {}];
           if (slot === 5) return [addonsState.builderStatus, () => {}];
-          if (slot === 7 && addonsState.editing !== undefined) return [addonsState.editing, () => {}];
+          if (slot === 7 && addonsState.editing !== undefined) {
+            return [addonsState.editing, (v) => setEditingCalls.push(v)];
+          }
           if (slot === 8 && addonsState.preset !== undefined) return [addonsState.preset, () => {}];
           if (slot === 9 && addonsState.formConfig !== undefined) return [addonsState.formConfig, () => {}];
           if (slot === 23) return [addonsState.bundleUpdates, () => {}];
+          if (slot === 25 && addonsState.placementNodeDetails !== undefined) {
+            return [addonsState.placementNodeDetails, () => {}];
+          }
           if (slot === 27 && addonsState.registerOpen !== undefined) return [addonsState.registerOpen, () => {}];
           return [typeof initial === "function" ? initial() : initial, () => {}];
+        },
+        useEffect(fn, deps) {
+          if (captureEffects) capturedEffects.push({ fn, deps });
+          return React.useEffect(fn, deps);
         },
       };
     }
     if (name.endsWith("/router") || name === "../router") {
       return {
-        useRouter: () => ({ path: "/addons", search: "", navigate() {} }),
-        useSearchParams: () => new URLSearchParams(""),
+        useRouter: () => ({
+          path: "/addons",
+          search: routerSearch,
+          navigate(to, opts) {
+            routerNavCalls.push({ to, opts });
+          },
+        }),
+        useSearchParams: () => new URLSearchParams(routerSearch),
         toHref: (value) => `/dashboard${value}`,
         isPlainLeftClick: () => true,
         spaLink: (to) => ({ href: `/dashboard${to}`, onClick() {} }),
@@ -108,15 +129,18 @@ function load(filename) {
 const { PrincipalProvider } = load("lib/rbacContext.tsx");
 const {
   AddonsPage,
+  CUSTOM_ADDON_YAML_TEMPLATE,
   addonSupportsCredentialReuse,
   fieldTier,
   fmtMemory,
   hasBuilderRunsCapability,
   loc,
   pickBestNode,
+  resolveAutoInstallAddon,
   resolveCapabilityLabel,
   resolveEffectiveRequirements,
   resolveNodeStrategy,
+  resolveOrderedRegionNodes,
   resolveRegionStrategy,
   sortNodesForAddon,
 } = load("pages/AddonsPage.tsx");
@@ -128,6 +152,37 @@ const OWNER = {
   role: "owner",
   appScopes: ["*"],
   permissions: ["*"],
+};
+
+const ADMIN = {
+  id: "usr_admin",
+  username: "alice",
+  displayName: "Alice",
+  role: "admin",
+  appScopes: ["*"],
+  permissions: [
+    "cluster:read",
+    "cluster:nodes:write",
+    "cluster:settings:write",
+    "cluster:maintenance:write",
+    "cluster:addons:write",
+    "app:read",
+    "app:deploy",
+    "app:operate",
+    "observe:read",
+    "observe:write",
+    "rbac:read",
+    "tokens:self",
+  ],
+};
+
+const DEPLOYER = {
+  id: "usr_dep",
+  username: "bob",
+  displayName: "Bob",
+  role: "deployer",
+  appScopes: ["*"],
+  permissions: ["cluster:read", "app:read", "app:deploy", "app:operate", "observe:read", "tokens:self"],
 };
 
 const VIEWER = {
@@ -400,15 +455,47 @@ test("sortNodesForAddon and pickBestNode use declarative placement.nodeStrategy 
     maxMemSorted.map((n) => n.name),
     ["healthy-worker", "healthy-edge", "full-disk-huge", "offline-clean"],
   );
-  // public-ingress prefers healthy public-ingress node over disk-pressured public-ingress node
+  // public-ingress ranks disk_healthy ABOVE publicIngressReady (matching backend recommend_addon_placement)
   const pubSorted = sortNodesForAddon(diskNodes, { placement: { nodeStrategy: "public-ingress" } });
   assert.deepEqual(
     pubSorted.map((n) => n.name),
+    ["healthy-edge", "healthy-worker", "full-disk-huge", "offline-clean"],
+  );
+  // manager strategy ranks disk_healthy ABOVE isManager (matching backend recommend_addon_placement)
+  const mgrSorted = sortNodesForAddon(diskNodes, { managerNode: "full-disk-huge", placement: { nodeStrategy: "manager" } });
+  assert.deepEqual(
+    mgrSorted.map((n) => n.name),
+    ["healthy-worker", "healthy-edge", "full-disk-huge", "offline-clean"],
+  );
+  // When both nodes are disk-pressured with equal memory, lower diskUsedPercent ranks higher
+  const tiedDiskNodes = [
+    { name: "disk-95", displayName: "disk-95", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 4096, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 95 },
+    { name: "disk-86", displayName: "disk-86", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 4096, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 86 },
+  ];
+  assert.deepEqual(
+    sortNodesForAddon(tiedDiskNodes, { placement: { nodeStrategy: "max-memory" } }).map((n) => n.name),
+    ["disk-86", "disk-95"],
+  );
+
+  // resolveOrderedRegionNodes preserves authoritative server order from POST /recommend-placement without re-sorting
+  const serverOrdered = [diskNodes[1], diskNodes[0], diskNodes[2]];
+  const preserved = resolveOrderedRegionNodes(diskNodes, serverOrdered, {
+    region: "cn",
+    placement: { nodeStrategy: "max-memory" },
+  });
+  assert.deepEqual(
+    preserved.map((n) => n.name),
     ["healthy-edge", "full-disk-huge", "healthy-worker", "offline-clean"],
   );
-  // manager strategy deprioritizes disk-pressured manager behind healthy worker
-  const mgrSorted = sortNodesForAddon(diskNodes, { managerNode: "full-disk-huge", placement: { nodeStrategy: "manager" } });
-  assert.equal(mgrSorted[0].name, "healthy-worker");
+  // Falls back to aligned local sortNodesForAddon when server recommendation is absent or for another region
+  const fallbackOrdered = resolveOrderedRegionNodes(diskNodes, null, {
+    region: "cn",
+    placement: { nodeStrategy: "public-ingress" },
+  });
+  assert.deepEqual(
+    fallbackOrdered.map((n) => n.name),
+    ["healthy-edge", "healthy-worker", "full-disk-huge", "offline-clean"],
+  );
 });
 
 function renderAddons(principal, lang = "en") {
@@ -614,6 +701,19 @@ test("AddonsPage renders custom third-party plugins, capabilityMeta, source badg
   assert.ok(!viewerEn.includes("Register Plugin"));
   assert.ok(!viewerEn.includes('aria-label="Unregister Acme CI"'));
 
+  // Admin has cluster:addons:write (can install/configure/uninstall) but lacks cluster:security:write (owner-only register/unregister)
+  const adminEn = renderAddons(ADMIN, "en");
+  assert.match(adminEn, />Install</);
+  assert.match(adminEn, />Configure</);
+  assert.ok(adminEn.includes('aria-label="Uninstall Acme Runner Hub"'));
+  assert.ok(!adminEn.includes("Register Plugin"));
+  assert.ok(!adminEn.includes('aria-label="Unregister Acme CI"'));
+  assert.ok(!adminEn.includes(">Unregister<"));
+
+  const adminZh = renderAddons(ADMIN, "zh");
+  assert.ok(!adminZh.includes("注册自定义插件"));
+  assert.ok(!adminZh.includes("移除插件定义"));
+
   // Declarative credential reuse panels inside configuration modal (enabled by integrations.credentialReuse, not addon.id)
   addonsState = {
     ...addonsState,
@@ -637,7 +737,7 @@ test("AddonsPage renders custom third-party plugins, capabilityMeta, source badg
   assert.ok(!noReuseModalHtml.includes("Reuse saved Control registry credential"));
   assert.ok(!noReuseModalHtml.includes("Reuse saved Control Git credentials"));
 
-  // Register Plugin modal renders luma.addon/v1 YAML textarea
+  // Register Plugin modal renders luma.addon/v1 YAML textarea for owner, and stays closed for admin/viewer
   addonsState = {
     ...addonsState,
     editing: null,
@@ -647,6 +747,118 @@ test("AddonsPage renders custom third-party plugins, capabilityMeta, source badg
   assert.match(registerModalHtml, /Register Custom Plugin/);
   assert.match(registerModalHtml, /luma\.addon\/v1/);
   assert.match(registerModalHtml, /custom-addon-manifest/);
+  const adminRegisterModalHtml = renderAddons(ADMIN, "en");
+  assert.ok(!adminRegisterModalHtml.includes("custom-addon-manifest"));
+});
+
+test("CUSTOM_ADDON_YAML_TEMPLATE is a valid declarative luma.addon/v1 compose manifest with defaultImages and render", () => {
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^apiVersion:\s*luma\.addon\/v1$/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^kind:\s*compose$/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^auth:\n\s+mode:\s*none$/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^defaultImages:\n\s+app:\s*traefik\/whoami:v1\.10\.3$/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^placement:/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^presets:/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^configSchema:/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /^render:\n\s+mode:\s*declarative$/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\bservices:\n\s+app:/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\bsidecar:/m);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\bexposure:\s*"\{exposure\}"/);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\bdomain:\s*"\{domain\}"/);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\bport:\s*80\b/);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\breplicas:\s*1\b/);
+  assert.match(CUSTOM_ADDON_YAML_TEMPLATE, /\brestart:\s*unless-stopped\b/);
+});
+
+test("AddonsPage guards /addons?install=<id> deep-link for viewer and deployer roles without triggering recommend-placement", () => {
+  const observeWithNode = {
+    ...SAMPLE_ADDONS_PAYLOAD.addons[2],
+    configSchema: [
+      { key: "region", type: "region", group: "placement", tier: "basic", required: true, default: "cn" },
+      { key: "node", type: "node", group: "placement", tier: "basic", required: true, default: "" },
+    ],
+  };
+  const payload = {
+    ...SAMPLE_ADDONS_PAYLOAD,
+    nodeDetails: [
+      { name: "mgr-1", displayName: "mgr-1", region: "cn", isManager: true, agentStatus: "ready", ready: true, memoryTotalMb: 8192, memoryAvailableMb: 4096, cpuCount: 4, publicIngressReady: true, diskUsedPercent: 30 },
+      { name: "worker-1", displayName: "worker-1", region: "cn", isManager: false, agentStatus: "ready", ready: true, memoryTotalMb: 16384, memoryAvailableMb: 12000, cpuCount: 4, publicIngressReady: false, diskUsedPercent: 35 },
+    ],
+    addons: [SAMPLE_ADDONS_PAYLOAD.addons[0], SAMPLE_ADDONS_PAYLOAD.addons[1], observeWithNode],
+  };
+
+  // Pure helper guard
+  assert.equal(resolveAutoInstallAddon(payload.addons, "observe", false), null);
+  assert.equal(resolveAutoInstallAddon(payload.addons, "observe", true)?.id, "observe");
+  assert.equal(resolveAutoInstallAddon(payload.addons, "missing", true), null);
+
+  // Effect-level guard: viewer and deployer visiting /addons?install=observe do not open editor or call /recommend-placement
+  const originalFetch = global.fetch;
+  const fetchUrls = [];
+  global.fetch = async (url) => {
+    fetchUrls.push(String(url));
+    return new Response(JSON.stringify({ nodes: payload.nodeDetails, recommendedNode: "worker-1" }), { status: 200 });
+  };
+  try {
+    for (const restrictedPrincipal of [VIEWER, DEPLOYER]) {
+      routerSearch = "install=observe";
+      routerNavCalls = [];
+      setEditingCalls = [];
+      capturedEffects = [];
+      fetchUrls.length = 0;
+      addonsState = {
+        data: payload,
+        loading: false,
+        error: "",
+        notice: "",
+        builderStatus: null,
+        editing: null,
+        preset: "",
+        formConfig: {},
+        bundleUpdates: {},
+        placementNodeDetails: null,
+        registerOpen: false,
+      };
+      captureEffects = true;
+      renderAddons(restrictedPrincipal, "en");
+      captureEffects = false;
+      // The ?install= effect is the last registered useEffect in AddonsPage
+      const installEffect = capturedEffects.at(-1);
+      assert.ok(installEffect, "expected ?install= effect to be registered");
+      installEffect.fn();
+      assert.equal(setEditingCalls.length, 0, `${restrictedPrincipal.role} must not auto-open install modal`);
+      assert.equal(
+        fetchUrls.filter((u) => u.includes("recommend-placement")).length,
+        0,
+        `${restrictedPrincipal.role} must not call /recommend-placement`,
+      );
+      assert.deepEqual(routerNavCalls, [{ to: "/addons", opts: { replace: true } }]);
+    }
+
+    // Admin with cluster:addons:write DOES auto-open install modal and trigger /recommend-placement
+    routerSearch = "install=observe";
+    routerNavCalls = [];
+    setEditingCalls = [];
+    capturedEffects = [];
+    fetchUrls.length = 0;
+    captureEffects = true;
+    renderAddons(ADMIN, "en");
+    captureEffects = false;
+    capturedEffects.at(-1).fn();
+    assert.equal(setEditingCalls.length, 1);
+    assert.equal(setEditingCalls[0].id, "observe");
+    assert.ok(fetchUrls.some((u) => u.includes("/v1/addons/observe/recommend-placement")));
+    assert.deepEqual(routerNavCalls, [{ to: "/addons", opts: { replace: true } }]);
+
+    // Even if editing state were forced, viewer cannot render the configuration dialog
+    addonsState = { ...addonsState, editing: observeWithNode };
+    const viewerForcedDialog = renderAddons(VIEWER, "en");
+    assert.ok(!viewerForcedDialog.includes("Save &amp; install"));
+    assert.ok(!viewerForcedDialog.includes("Install Luma Observe"));
+  } finally {
+    captureEffects = false;
+    routerSearch = "";
+    global.fetch = originalFetch;
+  }
 });
 
 test("AddonsPage.tsx contains zero hardcoded addon.id checks for eye, builder, or observe", () => {

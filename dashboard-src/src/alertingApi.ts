@@ -99,10 +99,10 @@ export function webhookChannelRequest(id: string, name: string, enabled: boolean
   try {
     parsed = new URL(url);
   } catch {
-    throw new Error("Webhook URL must be a valid http(s) URL / Webhook URL 须为有效的 http(s) 地址");
+    throw new Error("Webhook URL must be a valid https:// URL / Webhook URL 须为有效的 https:// 地址");
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Webhook URL must use http:// or https:// / Webhook URL 须使用 http:// 或 https://");
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error("Webhook URL must use https:// / Webhook URL 须使用 https://");
   }
   return {
     id: id || undefined,
