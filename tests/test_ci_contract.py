@@ -138,6 +138,17 @@ class SourceGateTests(unittest.TestCase):
                 repo = img_str.split(":", 1)[0]
                 self.assertIn(repo, published, f"{spec_path.name} references unpublished GHCR image {image!r}")
 
+        # Bundled observe compose template must also have zero floating :latest tags
+        observe_bundle = yaml.safe_load(
+            (ROOT / "luma/assets/addons/observe/docker-compose.yml").read_text(encoding="utf-8")
+        ) or {}
+        for svc_name, svc_cfg in (observe_bundle.get("services") or {}).items():
+            img_str = str((svc_cfg or {}).get("image") or "").strip()
+            self.assertFalse(
+                img_str.endswith(":latest"),
+                f"bundled observe/docker-compose.yml service {svc_name} must not use :latest ({img_str!r})",
+            )
+
     def test_centralized_image_versions_have_no_floating_latest(self):
         from luma import __version__, image_versions
 

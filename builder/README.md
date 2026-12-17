@@ -94,7 +94,7 @@ luma builder token create arm64-builder --weight 100 --cache-mode read-only
     -e LUMA_BUILD_URL="https://build.example.com" \
     -e LUMA_RUNNER_TOKEN="lbr_xxx" \
     -e LUMA_RUNNER_CACHE_KEEP_GB="30" \
-    ghcr.io/liutianjie/luma-build-runner:v0.2.76
+    ghcr.io/liutianjie/luma-build-runner:v0.2.77
   ```
 
 - **macOS 机器（如 Apple Silicon / `arm64-builder` 跑 OrbStack 原生 ARM64 构建，直接用 `luma` CLI）**：
@@ -126,4 +126,4 @@ PYTHONPATH=builder .venv/bin/python -m unittest discover -s builder/tests -p 'te
 
 ## 独立发版
 
-使用 `python scripts/bump-builder-version.py` 更新 builder 版本，提交后推送 `builder-v0.2.76` tag。`Publish Builder` CI 发布 GitHub Release 包制品和 `ghcr.io/liutianjie/luma-build-server:v0.2.76`、`ghcr.io/liutianjie/luma-build-runner:v0.2.76`，不自动部署。先升级 Luma/Control，再由操作员部署 builder；详见[发版指南](../docs/maintainers/release.zh-CN.md#independent-builder-release)。
+使用 `python scripts/bump-builder-version.py` 更新 builder 版本，提交后推送 `builder-v0.2.77` tag。`Publish Builder` CI 发布 GitHub Release 包制品和 `ghcr.io/liutianjie/luma-build-server:v0.2.77`、`ghcr.io/liutianjie/luma-build-runner:v0.2.77`，不自动部署。先升级 Luma/Control，再由操作员部署 builder；详见[发版指南](../docs/maintainers/release.zh-CN.md#independent-builder-release)。

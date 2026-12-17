@@ -353,8 +353,8 @@ The `builder/` package is versioned separately from Luma/Control. Its release wo
 python scripts/bump-builder-version.py
 python scripts/bump-builder-version.py --check
 # Commit the prepared sources before tagging.
-git tag builder-v0.2.76
-git push origin main builder-v0.2.76
+git tag builder-v0.2.77
+git push origin main builder-v0.2.77
 ```
 
-The `Publish Builder` workflow is the sole publisher of `ghcr.io/liutianjie/luma-build-server` and `ghcr.io/liutianjie/luma-build-runner` (both `linux/amd64,linux/arm64`). Tagging `builder-v0.2.76` publishes `:v0.2.76` and `:latest` plus the GitHub Release distributions; `main` pushes touching `builder/**` or canonical runner files keep `:latest` updated without colliding with Luma `v*` release tags. Luma continues to use its own `vX.Y.Z` tag, PyPI package and Control-image workflows. Publish and verify both releases; the operator upgrades Control/CLI first and deploys builder afterward. Runner join requires the new builder API. Old runner processes also need the new CLI/image for deletion-triggered exit.
+The `Publish Builder` workflow is the sole publisher of `ghcr.io/liutianjie/luma-build-server` and `ghcr.io/liutianjie/luma-build-runner` (both `linux/amd64,linux/arm64`). Tagging `builder-v0.2.77` publishes `:v0.2.76` and `:latest` plus the GitHub Release distributions; `main` pushes touching `builder/**` or canonical runner files keep `:latest` updated without colliding with Luma `v*` release tags. Luma continues to use its own `vX.Y.Z` tag, PyPI package and Control-image workflows. Publish and verify both releases; the operator upgrades Control/CLI first and deploys builder afterward. Runner join requires the new builder API. Old runner processes also need the new CLI/image for deletion-triggered exit.

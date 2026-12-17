@@ -34,7 +34,10 @@ VERSION_REFERENCE_PATTERNS = [
     re.compile(r"(luma-control:v)\d+\.\d+\.\d+"),
     re.compile(r"(--install-ref v)\d+\.\d+\.\d+"),
 ]
-ADDON_SPEC_FILES = sorted((ROOT / "luma" / "assets" / "addons").glob("*.yaml"))
+ADDON_SPEC_FILES = [
+    *sorted((ROOT / "luma" / "assets" / "addons").glob("*.yaml")),
+    ROOT / "luma" / "assets" / "addons" / "observe" / "docker-compose.yml",
+]
 ADDON_IMAGE_PATTERNS = [
     re.compile(r"(luma-eye:v)\d+\.\d+\.\d+"),
     re.compile(r"(luma-eye-clickhouse:v)\d+\.\d+\.\d+"),

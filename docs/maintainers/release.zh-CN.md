@@ -264,8 +264,8 @@ luma version --local
 python scripts/bump-builder-version.py
 python scripts/bump-builder-version.py --check
 # Commit the prepared sources before tagging.
-git tag builder-v0.2.76
-git push origin main builder-v0.2.76
+git tag builder-v0.2.77
+git push origin main builder-v0.2.77
 ```
 
-`Publish Builder` 流程是 `ghcr.io/liutianjie/luma-build-server` 与 `ghcr.io/liutianjie/luma-build-runner`（均为 `linux/amd64,linux/arm64` 多架构）的唯一发布入口：推送 `builder-v0.2.76` tag 时产出 `ghcr.io/liutianjie/luma-build-server:v0.2.76`、`ghcr.io/liutianjie/luma-build-runner:v0.2.76` 及 `:latest` 与 GitHub Release 发行包；`main` 分支修改 `builder/**` 或 canonical runner 文件时自动更新多架构 `:latest`，不与 Luma `v*` 标签冲突。Luma 继续使用自己的 `vX.Y.Z` tag、PyPI 包和 Control 镜像流程。分别发布并验证后，由操作员先升级 Control/CLI，再部署 builder。Runner join 依赖新版 builder API；旧 runner 进程也需要升级 CLI 或镜像，才能在服务端删除后自动退出。
+`Publish Builder` 流程是 `ghcr.io/liutianjie/luma-build-server` 与 `ghcr.io/liutianjie/luma-build-runner`（均为 `linux/amd64,linux/arm64` 多架构）的唯一发布入口：推送 `builder-v0.2.77` tag 时产出 `ghcr.io/liutianjie/luma-build-server:v0.2.77`、`ghcr.io/liutianjie/luma-build-runner:v0.2.77` 及 `:latest` 与 GitHub Release 发行包；`main` 分支修改 `builder/**` 或 canonical runner 文件时自动更新多架构 `:latest`，不与 Luma `v*` 标签冲突。Luma 继续使用自己的 `vX.Y.Z` tag、PyPI 包和 Control 镜像流程。分别发布并验证后，由操作员先升级 Control/CLI，再部署 builder。Runner join 依赖新版 builder API；旧 runner 进程也需要升级 CLI 或镜像，才能在服务端删除后自动退出。
