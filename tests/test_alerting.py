@@ -957,19 +957,67 @@ class GenericWebhookAlertingTest(unittest.TestCase):
             'https://169.254.169.254/latest/meta-data',
             'https://100.64.0.1/hook',
             'https://0.0.0.0/hook',
+            # Non-canonical / integer / octal / hex / shorthand IPv4 forms
+            'https://2130706433/hook',
+            'https://127.1/hook',
+            'https://127.0.1/hook',
+            'https://0x7f000001/hook',
+            'https://0177.0.0.1/hook',
+            'https://0/hook',
+            # IPv6 mapped, 6to4, Teredo, NAT64, non-global, and zone-scoped literals
+            'https://[::ffff:127.0.0.1]/hook',
+            'https://[::ffff:10.0.0.1]/hook',
+            'https://[2002:7f00:0001::1]/hook',
+            'https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook',
+            'https://[64:ff9b::127.0.0.1]/hook',
+            'https://[64:ff9b::93.184.216.34]/hook',
+            'https://[64:ff9b:1::127.0.0.1]/hook',
+            'https://[fe80::1%25eth0]/hook',
+            'https://192.0.2.1/hook',
         ]
         for url in rejected:
             with self.subTest(url=url), self.assertRaises(LumaError):
                 notifications.validate_webhook_url(url)
 
-        # DNS resolution to private IP must also be rejected at send time.
-        with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('10.1.2.3', 443))]):
-            with self.assertRaises(notifications.WebhookError) as exc:
-                notifications.send_webhook('https://rebind.example.com/hook', '', '{"kind":"test"}', 'deliv-1')
-            self.assertEqual(exc.exception.category, 'invalid_url')
-            self.assertFalse(exc.exception.retryable)
+        import ipaddress as _ipaddress
+        self.assertFalse(notifications._is_disallowed_ip(_ipaddress.ip_address('93.184.216.34')))
+        self.assertFalse(notifications._is_disallowed_ip(_ipaddress.ip_address('2606:2800:220:1:248:1893:25c8:1946')))
+        for bad_ip in (
+            '100.64.0.1',
+            '192.0.2.1',
+            '::ffff:127.0.0.1',
+            '2002:7f00:0001::1',
+            '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+            '64:ff9b::127.0.0.1',
+            '64:ff9b::93.184.216.34',
+            '64:ff9b:1::10.0.0.1',
+        ):
+            with self.subTest(bad_ip=bad_ip):
+                self.assertTrue(notifications._is_disallowed_ip(_ipaddress.ip_address(bad_ip)))
 
-        # Opt-in override allows private HTTPS targets (still rejects http://).
+        # DNS resolution to private IP (or split public+private) must be rejected at send time.
+        for dns_res in (
+            [(2, 1, 6, '', ('10.1.2.3', 443))],
+            [(2, 1, 6, '', ('93.184.216.34', 443)), (2, 1, 6, '', ('127.0.0.1', 443))],
+            [(10, 1, 6, '', ('64:ff9b::127.0.0.1', 443, 0, 0))],
+        ):
+            with patch('socket.getaddrinfo', return_value=dns_res):
+                with self.assertRaises(notifications.WebhookError) as exc:
+                    notifications.send_webhook('https://rebind.example.com/hook', '', '{"kind":"test"}', 'deliv-1')
+                self.assertEqual(exc.exception.category, 'invalid_url')
+                self.assertFalse(exc.exception.retryable)
+
+        # DNS resolution failure must FAIL CLOSED (never fall through to unchecked urlopen).
+        import socket as _socket
+        with patch('socket.getaddrinfo', side_effect=_socket.gaierror('temporary failure')), \
+             patch('urllib.request.build_opener') as build:
+            with self.assertRaises(notifications.WebhookError) as exc:
+                notifications.send_webhook('https://dns-fail.example.com/hook', '', '{"kind":"test"}', 'deliv-2')
+            self.assertEqual(exc.exception.category, 'unavailable')
+            self.assertTrue(exc.exception.retryable)
+            build.assert_not_called()
+
+        # Opt-in override allows private HTTPS targets (still rejects http:// and non-canonical numeric hosts).
         with patch.dict(os.environ, {'LUMA_ALLOW_PRIVATE_WEBHOOKS': '1'}):
             self.assertEqual(
                 notifications.validate_webhook_url('https://100.64.0.5:8443/hook'),
@@ -977,6 +1025,56 @@ class GenericWebhookAlertingTest(unittest.TestCase):
             )
             with self.assertRaises(LumaError):
                 notifications.validate_webhook_url('http://100.64.0.5:8443/hook')
+            with self.assertRaises(LumaError):
+                notifications.validate_webhook_url('https://2130706433/hook')
+
+    def test_webhook_pinned_ip_connect_eliminates_dns_rebinding_toctou(self):
+        import socket as _socket
+        from unittest.mock import MagicMock
+
+        fake_raw_sock = MagicMock()
+        fake_tls_sock = MagicMock()
+        sent_chunks: list[bytes] = []
+
+        def capture_sendall(data: bytes):
+            sent_chunks.append(bytes(data))
+
+        fake_tls_sock.sendall.side_effect = capture_sendall
+        fake_tls_sock.makefile.return_value = io.BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+        )
+        fake_ctx = MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls_sock
+
+        # First DNS query returns public IP; a hypothetical second DNS call would return 127.0.0.1!
+        getaddrinfo_calls = []
+
+        def rebinding_getaddrinfo(host, port, *args, **kwargs):
+            getaddrinfo_calls.append((host, port))
+            if len(getaddrinfo_calls) == 1:
+                return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, '', ('93.184.216.34', port))]
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, '', ('127.0.0.1', port))]
+
+        with patch('socket.getaddrinfo', side_effect=rebinding_getaddrinfo), \
+             patch('socket.socket', return_value=fake_raw_sock) as sock_cls, \
+             patch('ssl.create_default_context', return_value=fake_ctx):
+            notifications.send_webhook(
+                'https://hooks.example.com/alert',
+                'top-secret',
+                json.dumps({'kind': 'test', 'fallback': 'ping'}),
+                'deliv-pin-1',
+            )
+
+        # DNS MUST be queried exactly ONCE (no second lookup on connect!).
+        self.assertEqual(getaddrinfo_calls, [('hooks.example.com', 443)])
+        sock_cls.assert_called_once_with(_socket.AF_INET, _socket.SOCK_STREAM)
+        # TCP socket MUST connect directly to the validated IP, never the hostname.
+        fake_raw_sock.connect.assert_called_once_with(('93.184.216.34', 443))
+        # TLS SNI + certificate verification MUST target the original hostname.
+        fake_ctx.wrap_socket.assert_called_once_with(fake_raw_sock, server_hostname='hooks.example.com')
+        # HTTP Host header MUST carry the original hostname.
+        wire = b''.join(sent_chunks).decode('utf-8', errors='replace')
+        self.assertIn('Host: hooks.example.com\r\n', wire)
 
     def test_webhook_hmac_signature_and_transport_error_classification(self):
         import hashlib

@@ -5412,6 +5412,8 @@ def handle_deployment(token: str, body: Dict[str, Any], *, progress: Callable[[d
     runtime_config = _config_with_state_nodes(config, state)
     service = _load_service_manifest(manifest)
     rbac.require_app_access(service.slug, service.name)
+    if _is_system_stack(service.slug):
+        raise LumaError(f"system stack cannot be deployed via application deployment: {service.slug}")
     require_region_exposure(state, service.region, service.exposure)
     effective_engine = _require_nomad_engine(service.engine or str(body.get("engine") or config.defaults.get("engine") or "nomad"))
     _require_nomad_engine(effective_engine)
@@ -5662,6 +5664,8 @@ def handle_deployment_preview(token: str, body: Dict[str, Any]) -> Dict[str, Any
     finally:
         service_path.unlink(missing_ok=True)
     rbac.require_app_access(service.slug, service.name)
+    if _is_system_stack(service.slug):
+        raise LumaError(f"system stack cannot be deployed via application deployment: {service.slug}")
     require_region_exposure(state, service.region, service.exposure)
     effective_engine = _require_nomad_engine(service.engine or str(body.get("engine") or config.defaults.get("engine") or "nomad"))
     _require_nomad_engine(effective_engine)
@@ -7799,7 +7803,8 @@ def handle_route_sentinel(token: str, body: Dict[str, Any] | None = None) -> Dic
 
 
 def _is_system_stack(stack: str) -> bool:
-    return stack in SYSTEM_STACKS or stack.startswith("luma-storage")
+    clean = str(stack or "").strip().lower()
+    return clean in SYSTEM_STACKS or clean.startswith(("luma-storage", "traefik-node-"))
 
 
 @_serialize_deploy
@@ -7816,6 +7821,8 @@ def handle_compose_deployment(token: str, body: Dict[str, Any], *, progress: Cal
     runtime_config = _config_with_state_nodes(config, state)
     deployment = _load_compose_request(body, source_name)
     rbac.require_app_access(deployment.slug, deployment.name)
+    if _is_system_stack(deployment.slug):
+        raise LumaError(f"system stack cannot be deployed via compose deployment: {deployment.slug}")
     _require_compose_regions(state, deployment)
     previous_record = dict(_compose_deployment_record(state, deployment.slug) or {})
     _ensure_deployment_slug_available(state, "compose", deployment.slug, deployment.name)
@@ -8114,6 +8121,8 @@ def handle_compose_deployment_preview(token: str, body: Dict[str, Any]) -> Dict[
     runtime_config = _config_with_state_nodes(config, state)
     deployment = _load_compose_request(body, source_name)
     rbac.require_app_access(deployment.slug, deployment.name)
+    if _is_system_stack(deployment.slug):
+        raise LumaError(f"system stack cannot be deployed via compose deployment: {deployment.slug}")
     _require_compose_regions(state, deployment)
     deployment, body = _bind_compose_local_storage(config, state, deployment, body, inspect_runtime=False, warnings=[])
     _require_nomad_engine(str(config.defaults.get("engine") or "nomad"))

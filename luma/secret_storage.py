@@ -198,27 +198,46 @@ def rotate_key() -> dict[str, Any]:
             "key": new_key,
             "retiredKeys": retired_keys,
         }
+        previous_key_text = KEY_FILE.read_text(encoding="utf-8")
+        previous_items = _variable_items(document)
         client = _client(administrator=True)
         from .nomad_secrets import read_variable, validate_workload_acl, write_variable
         validate_workload_acl(client)
         current = read_variable(client, KEY_VARIABLE)
-        if current is not None and current.get("Items") != _variable_items(document):
+        if current is not None and current.get("Items") != previous_items:
             raise LumaError("Nomad storage key differs from the private recovery key; no key was overwritten")
         items = _variable_items(updated_document)
-        write_variable(client, KEY_VARIABLE, items, previous=current)
-        confirmed = read_variable(client, KEY_VARIABLE)
-        if confirmed is None or confirmed.get("Items") != items:
-            raise LumaError("rotated storage key could not be verified")
-        private_write(KEY_FILE, _json(updated_document) + "\n")
-        retired_ids = list(dict.fromkeys([*(existing.get("retiredKeyIds") or []), previous_id]))
-        settings: dict[str, Any] = {
-            "schema": 1,
-            "format": FORMAT,
-            "keyId": new_id,
-            "keyVariable": KEY_VARIABLE,
-            "retiredKeyIds": retired_ids,
-        }
-        private_write(profile_path(), _json(settings) + "\n")
+        written_var = write_variable(client, KEY_VARIABLE, items, previous=current)
+        key_file_written = False
+        confirmed: dict[str, Any] | None = None
+        try:
+            confirmed = read_variable(client, KEY_VARIABLE)
+            if confirmed is None or confirmed.get("Items") != items:
+                raise LumaError("rotated storage key could not be verified")
+            private_write(KEY_FILE, _json(updated_document) + "\n")
+            key_file_written = True
+            retired_ids = list(dict.fromkeys([*(existing.get("retiredKeyIds") or []), previous_id]))
+            settings: dict[str, Any] = {
+                "schema": 1,
+                "format": FORMAT,
+                "keyId": new_id,
+                "keyVariable": KEY_VARIABLE,
+                "retiredKeyIds": retired_ids,
+            }
+            private_write(profile_path(), _json(settings) + "\n")
+        except Exception:
+            if key_file_written:
+                try:
+                    private_write(KEY_FILE, previous_key_text)
+                except Exception:
+                    pass
+            try:
+                latest = read_variable(client, KEY_VARIABLE) or confirmed or written_var
+                write_variable(client, KEY_VARIABLE, previous_items, previous=latest)
+            except Exception:
+                pass
+            _keys.clear()
+            raise
         _keys.clear()
         return {
             "previousKeyId": previous_id,

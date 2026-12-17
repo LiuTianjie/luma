@@ -33,6 +33,7 @@ from .compose_network import (
     NETWORK_CONTAINER,
     macos_compose_network_tasks,
     macos_compose_ports,
+    region_has_mac_node,
     uses_macos_compose_network,
 )
 from .errors import LumaError
@@ -624,6 +625,7 @@ def render_compose_job(
     extra_hosts = [f"{svc}:127.0.0.1" for svc in services.keys()]
     host_network = _compose_host_network(services, deployment)
     mac_network = uses_macos_compose_network(deployment, node_records)
+    target_has_mac = region_has_mac_node(deployment, node_records)
     dns_by_service = {
         str(svc_name): parse_dns_servers(body.get("dns"), field_name=f"compose service {svc_name} dns")
         for svc_name, body in services.items()
@@ -857,7 +859,19 @@ def render_compose_job(
                     "Checks": [health_check],
                 }
             )
-        elif exposure == "none" and health_check is not None and not host_network and not mac_network:
+        elif (
+            exposure == "none"
+            and health_check is not None
+            and not host_network
+            and not mac_network
+            and not target_has_mac
+            and (
+                len(services) > 1
+                or bool(override and override.port)
+                or bool(body.get("expose"))
+                or bool(body.get("ports"))
+            )
+        ):
             internal_port = _compose_internal_port(body, override)
             if internal_port is not None:
                 port_str = str(internal_port)

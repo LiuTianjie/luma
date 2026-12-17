@@ -1054,6 +1054,100 @@ services:
         self.assertEqual(svc_tcp["PortLabel"], "6379")
         self.assertEqual(svc_tcp["Checks"][0]["Type"], "tcp")
 
+    def test_internal_healthcheck_skips_macos_and_single_loopback_worker_but_keeps_multiservice(self):
+        from luma.compose_network import region_has_mac_node
+
+        mac_nodes = {
+            "mac-mini": {"name": "mac-mini", "region": "home", "platform": "darwin/arm64"},
+            "linux-home": {"name": "linux-home", "region": "home", "platform": "linux/amd64"},
+        }
+        compose_with_expose = """
+services:
+  db:
+    image: clickhouse/clickhouse-server:24
+    expose:
+      - "8123"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+"""
+        # 1. Single-service exposure:none pinned to a Mac node -> NO bridge network, NO alloc check.
+        dep_mac_pin = write_deployment(
+            "name: mac-db\ncompose: docker-compose.yml\nregion: home\nservices:\n  db:\n    node: mac-mini\n    exposure: none\n",
+            compose_with_expose,
+        )
+        self.assertTrue(region_has_mac_node(dep_mac_pin, mac_nodes))
+        job_mac_pin = render_compose_job(cfg(), dep_mac_pin, as_json=False, node_records=mac_nodes)["Job"]
+        self.assertNotIn("Networks", job_mac_pin["TaskGroups"][0])
+        self.assertNotIn("Services", job_mac_pin["TaskGroups"][0])
+        self.assertEqual(job_mac_pin["Update"]["HealthCheck"], "task_states")
+
+        # 2. Single-service exposure:none unpinned in a region containing a Mac node -> NO bridge/alloc check.
+        dep_mac_region = write_deployment(
+            "name: home-db\ncompose: docker-compose.yml\nregion: home\nservices:\n  db:\n    exposure: none\n",
+            compose_with_expose,
+        )
+        self.assertTrue(region_has_mac_node(dep_mac_region, mac_nodes))
+        job_mac_region = render_compose_job(cfg(), dep_mac_region, as_json=False, node_records=mac_nodes)["Job"]
+        self.assertNotIn("Networks", job_mac_region["TaskGroups"][0])
+        self.assertNotIn("Services", job_mac_region["TaskGroups"][0])
+        self.assertEqual(job_mac_region["Update"]["HealthCheck"], "task_states")
+
+        # 3. Explicitly pinned to a Linux node in a mixed region -> Linux alloc check STILL emitted.
+        dep_linux_pin = write_deployment(
+            "name: linux-db\ncompose: docker-compose.yml\nregion: home\nservices:\n  db:\n    node: linux-home\n    exposure: none\n",
+            compose_with_expose,
+        )
+        self.assertFalse(region_has_mac_node(dep_linux_pin, mac_nodes))
+        job_linux_pin = render_compose_job(cfg(), dep_linux_pin, as_json=False, node_records=mac_nodes)["Job"]
+        self.assertEqual(job_linux_pin["TaskGroups"][0]["Networks"][0]["Mode"], "bridge")
+        self.assertEqual(job_linux_pin["TaskGroups"][0]["Services"][0]["AddressMode"], "alloc")
+        self.assertEqual(job_linux_pin["Update"]["HealthCheck"], "checks")
+
+        # 4. Single-service loopback-only Linux worker (no override.port, no expose, no ports) -> task_states.
+        loopback_worker = """
+services:
+  worker:
+    image: ghcr.io/acme/worker:1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/healthz || exit 1"]
+      interval: 10s
+      timeout: 2s
+"""
+        dep_loopback = write_deployment(
+            "name: loopback-worker\ncompose: docker-compose.yml\nregion: cn\nservices:\n  worker:\n    exposure: none\n",
+            loopback_worker,
+        )
+        job_loopback = render_compose_job(cfg(), dep_loopback, as_json=False)["Job"]
+        self.assertNotIn("Networks", job_loopback["TaskGroups"][0])
+        self.assertNotIn("Services", job_loopback["TaskGroups"][0])
+        self.assertEqual(job_loopback["Update"]["HealthCheck"], "task_states")
+
+        # 5. Multi-service Linux stack where internal DB has healthcheck without expose/ports -> alloc check emitted!
+        multiservice_compose = """
+services:
+  app:
+    image: ghcr.io/acme/app:1
+  db:
+    image: clickhouse/clickhouse-server:24
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+"""
+        dep_multi = write_deployment(
+            "name: multi-stack\ncompose: docker-compose.yml\nregion: cn\nservices:\n  app:\n    exposure: none\n  db:\n    exposure: none\n",
+            multiservice_compose,
+        )
+        job_multi = render_compose_job(cfg(), dep_multi, as_json=False)["Job"]
+        self.assertEqual(job_multi["TaskGroups"][0]["Networks"][0]["Mode"], "bridge")
+        svc_multi = job_multi["TaskGroups"][0]["Services"][0]
+        self.assertEqual(svc_multi["Name"], "multi-stack-db-health")
+        self.assertEqual(svc_multi["AddressMode"], "alloc")
+        self.assertEqual(svc_multi["PortLabel"], "8123")
+        self.assertEqual(job_multi["Update"]["HealthCheck"], "checks")
+
     def test_unimplemented_compose_directives_emit_non_fatal_warnings(self):
         compose = """
 services:

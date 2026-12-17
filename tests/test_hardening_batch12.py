@@ -333,5 +333,39 @@ class HostCliHandlersTests(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue()), expected)
 
 
+class SystemStackDeploymentGuardTests(unittest.TestCase):
+    def test_compose_and_service_deployments_reject_system_stacks(self):
+        from luma.control import server as control_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "control"
+            cfg_path = root / "luma.yaml"
+            cfg_path.write_text("defaults:\n  engine: nomad\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"LUMA_CONTROL_STATE_DIR": str(state_dir), "LUMA_CONTROL_CONFIG": str(cfg_path)},
+                clear=False,
+            ):
+                init = state.init_state(domain="luma.example.com", cluster_id="sys-guard", overwrite=True)
+                token = init["deployToken"]
+                for sys_stack in ("luma-control", "traefik", "egress", "traefik-node-edge1", "luma-storage-s1"):
+                    with self.subTest(stack=sys_stack):
+                        compose_body = {
+                            "sourceName": "luma.compose.yml",
+                            "manifest": f"name: {sys_stack}\nregion: cn\nservices:\n  web:\n    exposure: none\n",
+                            "composeContent": "services:\n  web:\n    image: nginx:alpine\n",
+                        }
+                        with self.assertRaisesRegex(LumaError, "system stack"):
+                            control_server.handle_compose_deployment(token, compose_body)
+                        with self.assertRaisesRegex(LumaError, "system stack"):
+                            control_server.handle_compose_deployment_preview(token, compose_body)
+                        svc_body = {
+                            "manifest": f"name: {sys_stack}\nimage: nginx:alpine\nregion: cn\nexposure: none\nport: 80\n",
+                        }
+                        with self.assertRaisesRegex(LumaError, "system stack"):
+                            control_server.handle_deployment(token, svc_body)
+
+
 if __name__ == "__main__":
     unittest.main()
