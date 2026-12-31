@@ -383,6 +383,14 @@ def cmd_switch(operation_id: str, install_home: str) -> int:
     if not record:
         raise LumaError(f"lifecycle operation not found: {operation_id}")
     switch_operation(record)
+    # The initiating agent may still render the previous release's watchdog.
+    # Install only after the target runtime has passed the cutover checks.
+    from .agent import _node_tailscale_watchdog_install_command
+    from .local import LocalExecutor
+    try:
+        LocalExecutor().sudo(_node_tailscale_watchdog_install_command(), timeout=60)
+    except LumaError as exc:
+        print(f"Node agent updated, watchdog refresh failed: {exc}", file=sys.stderr)
     return 0
 
 

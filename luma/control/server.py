@@ -7531,17 +7531,6 @@ def handle_manager_update_start(token: str, body: Dict[str, Any]) -> Dict[str, A
     control_image = _prepared_control_image(state, install_ref, control_image)
     baseline = _manager_update_baseline(state, domain)
     node_name, _record = _manager_update_target(state)
-    nodes = state.get("nodes") if isinstance(state.get("nodes"), dict) else {}
-    watchdog_peers = sorted(
-        {
-            str(record.get("tailscaleIP") or "").strip()
-            for name, record in nodes.items()
-            if str(name) != node_name
-            and isinstance(record, dict)
-            and _node_agent_is_ready(record)
-            and str(record.get("tailscaleIP") or "").strip()
-        }
-    )
     operation_id = f"manager-op-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
     operation: Dict[str, Any] = {
         "schemaVersion": "luma.manager-update-operation/v1",
@@ -7564,7 +7553,6 @@ def handle_manager_update_start(token: str, body: Dict[str, Any]) -> Dict[str, A
         "installRef": install_ref,
         "controlImage": control_image,
         "domain": domain,
-        "tailscaleWatchdogPeers": watchdog_peers,
     }
     if install_proxy:
         start_payload["proxy"] = install_proxy

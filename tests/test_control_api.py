@@ -51,17 +51,13 @@ class ControlApiTests(unittest.TestCase):
                         install_ref="v0.1.173",
                         control_image="ghcr.io/liutianjie/luma-control:v0.1.173",
                         domain="luma.example.com",
-                        watchdog_peers=["100.64.0.14"],
                     )
                 invocation = run.call_args.args[0]
                 self.assertEqual(invocation[0], "systemd-run")
                 self.assertIn("--property=Type=exec", invocation)
                 self.assertIn(str(executable), invocation)
                 self.assertIn("--setenv=LUMA_USER_HOME=" + str(Path(tmp) / "home" / "tao"), invocation)
-                self.assertIn(
-                    "--setenv=LUMA_TAILSCALE_WATCHDOG_PEERS=100.64.0.14",
-                    invocation,
-                )
+                self.assertNotIn("LUMA_TAILSCALE_WATCHDOG_PEERS", " ".join(invocation))
                 self.assertNotIn("management-token", " ".join(invocation))
 
                 update_id = str(result["updateId"])
@@ -128,10 +124,7 @@ class ControlApiTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[2], "start-manager-update")
         self.assertEqual(run.call_args.kwargs["required_capability"], "manager-update-v1")
         self.assertEqual(run.call_args.args[3]["domain"], "luma.example.com")
-        self.assertEqual(
-            run.call_args.args[3]["tailscaleWatchdogPeers"],
-            ["100.64.0.14"],
-        )
+        self.assertNotIn("tailscaleWatchdogPeers", run.call_args.args[3])
 
 
     def test_agent_mirrors_control_image_with_proxy_and_verifies_digest(self):

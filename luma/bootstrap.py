@@ -30,6 +30,7 @@ from .image_versions import DEFAULT_EGRESS_IMAGE, default_control_image
 from .io import dump_yaml, load_yaml
 from .local import LocalExecutor
 from .profiles import Profile
+from .tailscale_watchdog import probe_command
 from .registry import image_uses_mutable_latest_tag, registry_host_from_image
 from .remote import RemoteExecutor
 from .nomad_security import nomad_token
@@ -1122,39 +1123,10 @@ def _mac_mesh_interface(remote: Executor, address: str, *, peer: str = "") -> st
     raise LumaError("cannot identify the Tailscale utun interface; Nomad was not started")
 
 
-def configure_tailscale_watchdog(
-    remote: Executor, *, peers: list[str] | tuple[str, ...] | None = None
-) -> str:
+def configure_tailscale_watchdog(remote: Executor) -> str:
+    """Discover current peers on each run, preserving operator overrides."""
     if _is_darwin(remote):
         return "Tailscale watchdog skipped on macOS"
-    requested_peers = peers
-    if requested_peers is None:
-        requested_peers = [
-            value.strip()
-            for value in os.environ.get(
-                "LUMA_TAILSCALE_WATCHDOG_PEERS", ""
-            ).split(",")
-            if value.strip()
-        ]
-    safe_peers = sorted(
-        {
-            value
-            for value in requested_peers
-            if re.fullmatch(r"100(?:\.[0-9]{1,3}){3}", value)
-            or re.fullmatch(r"fd7a:115c:a1e0:[0-9a-fA-F:]+", value)
-        }
-    )
-    peers_value = ",".join(safe_peers)
-    watchdog_environment = (
-        "install -d -m 755 /etc/default; "
-        "cat > /etc/default/luma-tailscale-watchdog <<'EOF'\n"
-        f"LUMA_TAILSCALE_WATCHDOG_PEERS={peers_value}\n"
-        "LUMA_TAILSCALE_WATCHDOG_PORT=0\n"
-        "EOF\n"
-        "chmod 600 /etc/default/luma-tailscale-watchdog; "
-        if safe_peers
-        else ""
-    )
     remote.sudo(
         "set -euo pipefail; "
         "if ! command -v systemctl >/dev/null 2>&1 || ! command -v tailscale >/dev/null 2>&1; then "
@@ -1165,39 +1137,10 @@ def configure_tailscale_watchdog(
         f"cat > {ROOT}/watchdog/tailscale-watchdog.sh <<'EOF'\n"
         "#!/bin/sh\n"
         "set -eu\n"
-        "threshold=${LUMA_TAILSCALE_WATCHDOG_THRESHOLD:-3}\n"
-        "port=${LUMA_TAILSCALE_WATCHDOG_PORT:-0}\n"
+        "ports=${LUMA_TAILSCALE_WATCHDOG_PORT:-0}\n"
         "peers=${LUMA_TAILSCALE_WATCHDOG_PEERS:-}\n"
         f"control_state={ROOT}/control/control.json\n"
         'if [ -n "${LUMA_CONTROL_STATE_DIR:-}" ]; then control_state="$LUMA_CONTROL_STATE_DIR/control.json"; fi\n'
-        "state_dir=/run/luma\n"
-        "state_file=$state_dir/tailscale-watchdog.failures\n"
-        "mkdir -p \"$state_dir\"\n"
-        "log() { printf '%s %s\\n' \"$(date -Is)\" \"$*\"; }\n"
-        "tcp_probe() {\n"
-        "  host=\"$1\"\n"
-        "  if command -v nc >/dev/null 2>&1; then\n"
-        "    nc -z -w 3 \"$host\" \"$port\" >/dev/null 2>&1\n"
-        "  elif command -v timeout >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then\n"
-        "    timeout 3 bash -c \"</dev/tcp/$host/$port\" >/dev/null 2>&1\n"
-        "  else\n"
-        "    log 'skip: no TCP probe command available'\n"
-        "    return 0\n"
-        "  fi\n"
-        "}\n"
-        "is_tailnet_addr() {\n"
-        "  case \"$1\" in\n"
-        "    100.*) return 0 ;;\n"
-        "    fd7a:115c:a1e0:*) return 0 ;;\n"
-        "    *) return 1 ;;\n"
-        "  esac\n"
-        "}\n"
-        "if ! systemctl is-active --quiet tailscaled; then\n"
-        "  log 'tailscaled inactive; restarting'\n"
-        "  systemctl restart tailscaled\n"
-        "  echo 0 > \"$state_file\"\n"
-        "  exit 0\n"
-        "fi\n"
         "if [ -z \"$peers\" ] && command -v python3 >/dev/null 2>&1; then\n"
         f"  peers=$({shlex.quote(sys.executable)} - \"$control_state\" <<'PY'\n"
         "import ipaddress, json, pathlib, sqlite3, sys, time\n"
@@ -1251,56 +1194,14 @@ def configure_tailscale_watchdog(
         "PY\n"
         "  )\n"
         "fi\n"
-        "local_ips=$(tailscale ip 2>/dev/null || true)\n"
-        "peers=$(printf '%s' \"$peers\" | tr ',' ' ')\n"
-        "checked=0\n"
-        "bad=0\n"
-        "for addr in $peers; do\n"
-        "  [ -n \"$addr\" ] || continue\n"
-        "  is_tailnet_addr \"$addr\" || continue\n"
-        "  is_local=0\n"
-        "  for local_addr in $local_ips; do\n"
-        "    [ \"$addr\" != \"$local_addr\" ] || is_local=1\n"
-        "  done\n"
-        "  [ \"$is_local\" -eq 0 ] || continue\n"
-        "  checked=$((checked + 1))\n"
-        "  if ! tailscale ping --timeout=3s --c 2 \"$addr\" >/dev/null 2>&1; then\n"
-        "    bad=$((bad + 1))\n"
-        "    log \"tailnet ping failed: $addr\"\n"
-        "    continue\n"
-        "  fi\n"
-        "  if [ \"$port\" -gt 0 ] && ! tcp_probe \"$addr\"; then\n"
-        "    bad=$((bad + 1))\n"
-        "    log \"tailnet TCP probe failed: $addr:$port\"\n"
-        "  fi\n"
-        "done\n"
-        "if [ \"$checked\" -eq 0 ]; then\n"
-        "  log 'skip: no configured reachable Tailscale peers to validate'\n"
-        "  exit 0\n"
-        "fi\n"
-        "if [ \"$bad\" -eq 0 ]; then\n"
-        "  echo 0 > \"$state_file\"\n"
-        "  exit 0\n"
-        "fi\n"
-        "count=0\n"
-        "[ -f \"$state_file\" ] && count=$(cat \"$state_file\" 2>/dev/null || echo 0)\n"
-        "case \"$count\" in ''|*[!0-9]*) count=0 ;; esac\n"
-        "count=$((count + 1))\n"
-        "echo \"$count\" > \"$state_file\"\n"
-        "log \"tailnet TCP unhealthy: $bad/$checked peers failed, consecutive=$count/$threshold\"\n"
-        "if [ \"$count\" -ge \"$threshold\" ]; then\n"
-        "  log 'restarting tailscaled after consecutive tailnet TCP failures'\n"
-        "  systemctl restart tailscaled\n"
-        "  echo 0 > \"$state_file\"\n"
-        "fi\n"
+        f"{probe_command('manager')}"
         "EOF\n"
         f"chmod 755 {ROOT}/watchdog/tailscale-watchdog.sh; "
-        + watchdog_environment
-        + "cat > /etc/systemd/system/luma-tailscale-watchdog.service <<'EOF'\n"
+        "cat > /etc/systemd/system/luma-tailscale-watchdog.service <<'EOF'\n"
         "[Unit]\n"
         "Description=Luma Tailscale TCP watchdog\n"
         "After=network-online.target tailscaled.service nomad.service\n"
-        "Wants=network-online.target tailscaled.service\n"
+        "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"

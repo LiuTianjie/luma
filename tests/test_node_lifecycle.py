@@ -33,6 +33,18 @@ class NodeLifecycleTests(unittest.TestCase):
         ins.restore_shim(self.install, self.bin)
         self.assertEqual((self.bin / "luma").read_text(), "new-shim\n")
 
+    def test_verified_target_refreshes_watchdog_only_after_success(self):
+        with patch.object(life, "read_operation", return_value={"id": "update"}), patch.object(
+            life, "switch_operation", side_effect=[LumaError("rolled back"), None]
+        ), patch("luma.agent._node_tailscale_watchdog_install_command", return_value="install"), patch(
+            "luma.local.LocalExecutor.sudo"
+        ) as sudo:
+            with self.assertRaises(LumaError):
+                life.cmd_switch("update", str(self.home))
+            sudo.assert_not_called()
+            life.cmd_switch("update", str(self.home))
+            sudo.assert_called_once_with("install", timeout=60)
+
     def test_start_cutover_records_operation_and_calls_spawner(self):
         spawned = []
         record = life.start_cutover(

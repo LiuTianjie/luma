@@ -241,15 +241,9 @@ nc -vz <server-tailscale-ip> 4647
 nc -vz <server-tailscale-ip> 4648
 ```
 
-If `tailscale ping` works but `4647` (RPC) times out, the tailnet data path can be wedged while Tailscale still appears online. Restart Tailscale on the side that cannot reach peer TCP:
+Check `tailscale status` locally first. If only one peer fails, check whether it is online and compare connectivity from a second node. If ping works but TCP port `4647` times out, check the Nomad RPC listener on the destination, network policy and firewall rules.
 
-```bash
-sudo systemctl restart tailscaled
-# macOS:
-sudo launchctl kickstart -k system/W5364U7YZB.io.tailscale.ipn.macsys.network-extension
-```
-
-Manager and node updates install Tailscale watchdogs that perform these checks and restart local Tailscale only after consecutive failures. If a client stays `disconnected` past its `max_client_disconnect` window, Nomad reschedules the allocations elsewhere (subject to the job's region/node constraints).
+Look for `peer:` (reported offline), `path:` (ping failed) or `tcp:` (ping succeeded but TCP failed) in watchdog logs. Only repeated, independently verified `local:` daemon failures trigger recovery. Update both the manager and workers to replace older watchdog scripts. If a client stays `disconnected` past its `max_client_disconnect` window, Nomad reschedules the allocations elsewhere (subject to the job's region/node constraints).
 
 ## Not logged in
 

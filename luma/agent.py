@@ -47,6 +47,7 @@ from .installer import luma_installer_command, validate_install_ref
 from .installation import runtime_record, installer_environment
 from .local import LocalExecutor, LocalResult
 from .service import slugify
+from .tailscale_watchdog import probe_command
 
 
 DEFAULT_AGENT_CONFIG = Path("/opt/luma/node-agent/agent.json")
@@ -981,7 +982,7 @@ def _agent_service_command(config_path: Path, *, executable: str | None = None, 
 def _node_tailscale_watchdog_install_command(os_value: str | None = None) -> str:
     os_name = os_value or node_agent_os()
     script_path = "/opt/luma/node-agent/tailscale-watchdog.sh"
-    script = _node_tailscale_watchdog_script(os_name)
+    script = _node_tailscale_watchdog_script()
     if os_name == "darwin":
         plist = "/Library/LaunchDaemons/io.luma.tailscale-watchdog.plist"
         plist_body = _node_tailscale_watchdog_launchd_plist(script_path)
@@ -1004,7 +1005,7 @@ def _node_tailscale_watchdog_install_command(os_value: str | None = None) -> str
         "[Unit]\n"
         "Description=Luma node Tailscale watchdog\n"
         "After=network-online.target tailscaled.service nomad.service\n"
-        "Wants=network-online.target tailscaled.service\n"
+        "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
@@ -1035,46 +1036,23 @@ def _node_tailscale_watchdog_install_command(os_value: str | None = None) -> str
     )
 
 
-def _node_tailscale_watchdog_script(os_name: str) -> str:
-    if os_name == "darwin":
-        restart = (
-            "launchctl kickstart -k system/W5364U7YZB.io.tailscale.ipn.macsys.network-extension >/dev/null 2>&1 || "
-            "launchctl kickstart -k system/io.tailscale.ipn.macsys.network-extension >/dev/null 2>&1 || "
-            "killall Tailscale >/dev/null 2>&1 || true"
-        )
-    else:
-        restart = "systemctl restart tailscaled"
-    return f"""#!/bin/sh
+def _node_tailscale_watchdog_script() -> str:
+    """Use the same local recovery policy on workers and managers."""
+    return """#!/bin/sh
 set -eu
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 export PATH
-threshold=${{LUMA_NODE_TAILSCALE_WATCHDOG_THRESHOLD:-3}}
-ports="${{LUMA_NODE_TAILSCALE_WATCHDOG_PORTS:-4647}}"
-configured_managers="${{LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS:-}}"
-state_dir=/var/run/luma
-state_file=$state_dir/node-tailscale-watchdog.failures
-mkdir -p "$state_dir"
-log() {{ printf '%s %s\\n' "$(date -Is)" "$*"; }}
-tcp_probe() {{
-  host="$1"
-  port="$2"
-  if command -v nc >/dev/null 2>&1; then
-    nc -z -w 3 "$host" "$port" >/dev/null 2>&1
-  elif command -v timeout >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then
-    timeout 3 bash -c "</dev/tcp/$host/$port" >/dev/null 2>&1
-  else
-    log 'skip: no TCP probe command available'
-    return 0
-  fi
-}}
-is_tailnet_addr() {{
+ports="${LUMA_NODE_TAILSCALE_WATCHDOG_PORTS:-4647}"
+configured_managers="${LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS:-}"
+log() { printf '%s %s\\n' "$(date -Is)" "$*"; }
+is_tailnet_addr() {
   case "$1" in
     100.*) return 0 ;;
     fd7a:115c:a1e0:*) return 0 ;;
     *) return 1 ;;
   esac
-}}
-manager_hosts() {{
+}
+manager_hosts() {
   if [ -n "$configured_managers" ]; then
     printf '%s\\n' "$configured_managers" | tr ',' '\\n'
   else
@@ -1085,48 +1063,16 @@ manager_hosts() {{
   fi |
   while IFS= read -r addr; do
     [ -n "$addr" ] || continue
-    host=${{addr#*://}}
-    host=${{host%%/*}}
-    host=${{host%:*}}
+    host=${addr#*://}
+    host=${host%%/*}
+    host=${host%:*}
     is_tailnet_addr "$host" && printf '%s\\n' "$host"
   done |
   sort -u
-}}
-managers=$(manager_hosts)
-[ -n "$managers" ] || {{ log 'skip: no Tailscale Nomad servers'; exit 0; }}
-checked=0
-bad=0
-for host in $managers; do
-  if ! tailscale ping --timeout=3s --c 2 "$host" >/dev/null 2>&1; then
-    checked=$((checked + 1))
-    bad=$((bad + 1))
-    log "manager Tailscale ping failed: $host"
-    continue
-  fi
-  for port in $ports; do
-    checked=$((checked + 1))
-    if ! tcp_probe "$host" "$port"; then
-      bad=$((bad + 1))
-      log "manager TCP probe failed: $host:$port"
-    fi
-  done
-done
-if [ "$bad" -eq 0 ]; then
-  echo 0 > "$state_file"
-  exit 0
-fi
-count=0
-[ -f "$state_file" ] && count=$(cat "$state_file" 2>/dev/null || echo 0)
-case "$count" in ''|*[!0-9]*) count=0 ;; esac
-count=$((count + 1))
-echo "$count" > "$state_file"
-log "manager tailnet unhealthy: $bad/$checked checks failed, consecutive=$count/$threshold"
-if [ "$count" -ge "$threshold" ]; then
-  log 'restarting local Tailscale after consecutive manager connectivity failures'
-  {restart}
-  echo 0 > "$state_file"
-fi
-"""
+}
+peers=$(manager_hosts)
+[ -n "$peers" ] || { log 'skip: no Tailscale Nomad servers'; exit 0; }
+""" + probe_command("node")
 
 
 def _node_tailscale_watchdog_launchd_plist(script_path: str) -> str:
@@ -2510,10 +2456,6 @@ def _execute_agent_task_impl(
             control_image=str(payload.get("controlImage") or ""),
             domain=str(payload.get("domain") or ""),
             proxy=str(payload.get("proxy") or ""),
-            watchdog_peers=[
-                str(value)
-                for value in payload.get("tailscaleWatchdogPeers") or []
-            ],
         )
     if action == "manager-update-status":
         return manager_control_update_status(update_id=str(payload.get("updateId") or ""))
@@ -3314,7 +3256,6 @@ def update_luma_install(
     if target and str(target.get("version") or "") == installed_version:
         emit("Package installed; starting independent node-agent cutover.")
         from .node_lifecycle import start_cutover
-        os_value = node_agent_os()
         executable = _installed_luma_executable()
         try:
             executor = LocalExecutor()
@@ -3326,10 +3267,6 @@ def update_luma_install(
             raise LumaError(
                 f"Luma installer finished but node agent service refresh failed: {exc}"
             ) from exc
-        try:
-            LocalExecutor().sudo(_node_tailscale_watchdog_install_command(os_value), timeout=60)
-        except Exception:
-            pass
         try:
             operation = start_cutover(
                 install_home=layout[1],
@@ -3440,7 +3377,6 @@ def start_manager_control_update(
     control_image: str,
     domain: str,
     proxy: str = "",
-    watchdog_peers: list[str] | tuple[str, ...] = (),
 ) -> Dict[str, Any]:
     if node_agent_os() != "linux" or not shutil.which("systemd-run"):
         raise LumaError("managed control-plane update requires Linux systemd")
@@ -3535,20 +3471,6 @@ def start_manager_control_update(
             env_val = os.environ.get(proxy_key)
             if env_val is not None and env_val.strip():
                 environment[proxy_key] = env_val.strip()
-    safe_watchdog_peers = sorted(
-        {
-            str(value).strip()
-            for value in watchdog_peers
-            if re.fullmatch(r"100(?:\.[0-9]{1,3}){3}", str(value).strip())
-            or re.fullmatch(
-                r"fd7a:115c:a1e0:[0-9a-fA-F:]+", str(value).strip()
-            )
-        }
-    )
-    if safe_watchdog_peers:
-        environment["LUMA_TAILSCALE_WATCHDOG_PEERS"] = ",".join(
-            safe_watchdog_peers
-        )
     if layout:
         user_home, install_home, bin_dir = layout
         environment.update(

@@ -313,7 +313,11 @@ Fleet updates run up to four nodes at a time. A node whose installer or reconnec
 
 On a joined node, `luma update` refreshes the CLI and the node agent. A node whose agent is too old for fleet updates is reported as skipped; run `luma update` on it once. For an old node without saved agent metadata, pass `--control-url https://luma.example.com --token <node-join-token>`.
 
-Managers and nodes run a small Tailscale watchdog that restarts Tailscale after consecutive peer failures, without touching Docker, Nomad or applications.
+Manager and worker watchdogs distinguish failures of the local Tailscale daemon from peer and network failures. Offline peers, unanswered pings and unreachable TCP ports never count toward local recovery, even if every peer is unreachable.
+
+By default, three consecutive checks must identify the same local failure. On Linux the watchdog can start an enabled `tailscaled` unit in the `failed` state. When both local queries (`tailscale status --json` and `tailscale ip -4`) time out repeatedly for the same running process, it can restart that Linux service or the identified macOS network extension. It rechecks immediately before acting and waits at least 15 minutes between recovery attempts. A stopped service, login prompt or inconclusive result does not trigger recovery.
+
+The manager checks nodes with a recent online agent heartbeat on each run. Control updates no longer save a snapshot of online peers. To switch an existing installation to automatic discovery, remove any obsolete `LUMA_TAILSCALE_WATCHDOG_PEERS` override from `/etc/default/luma-tailscale-watchdog`. Updates preserve this file. Check `journalctl -u luma-tailscale-watchdog.service` for results.
 
 ## Builder Lifecycle
 
@@ -323,9 +327,9 @@ For joined cluster nodes, `luma node join` installs the node agent service. Linu
 
 Node join, agent updates and the standalone installer share the service definitions and node Tailscale watchdog installation in `luma/agent.py`. The standalone installer only refreshes a node with an existing `agent.json`; it does not turn an ordinary CLI client into a joined node or build runner. Machine-specific startup patches outside the source tree are not part of the installation procedure.
 
-On Linux, `luma-node-tailscale-watchdog.timer` starts checking about two minutes after boot and then about once a minute. It reads Manager addresses from Nomad configuration, checks Tailscale connectivity and actual TCP ports, and restarts local Tailscale after three consecutive failures by default. Check this layer when services have started but Control still reports the node offline. An SSH connection and the agent's connection to its Manager are separate paths.
+On Linux, `luma-node-tailscale-watchdog.timer` starts checking about two minutes after boot and then about once a minute. It reads manager addresses from Nomad configuration and reports local status errors, failed Tailscale pings and failed TCP probes separately. Check this layer when services have started but Control still reports the node offline.
 
-The Linux node watchdog reads `/etc/default/luma-node-tailscale-watchdog`, which installation and updates preserve. Set `LUMA_NODE_TAILSCALE_WATCHDOG_THRESHOLD` (default `3`), `LUMA_NODE_TAILSCALE_WATCHDOG_PORTS` (space-separated, default `4647`), or `LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS` (comma-separated tailnet addresses; unset means read Nomad). Changes take effect on the next timer run.
+The Linux node watchdog reads `/etc/default/luma-node-tailscale-watchdog` on each run. Installation and updates preserve this file. Set `LUMA_NODE_TAILSCALE_WATCHDOG_PORTS` (space-separated, default `4647`) or `LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS` (comma-separated tailnet addresses, defaults to Nomad configuration). Use `LUMA_NODE_TAILSCALE_WATCHDOG_THRESHOLD` on workers or `LUMA_TAILSCALE_WATCHDOG_THRESHOLD` on the manager to set the number of consecutive local failures (default `3`).
 
 ```bash
 systemctl is-enabled luma-node-agent.service luma-node-tailscale-watchdog.timer

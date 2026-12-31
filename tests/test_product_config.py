@@ -533,9 +533,9 @@ class ProductConfigTests(unittest.TestCase):
 
         self.assertIn("luma-node-tailscale-watchdog.service", command)
         self.assertIn("luma-node-tailscale-watchdog.timer", command)
-        self.assertIn("systemctl restart tailscaled", command)
+        self.assertNotIn("systemctl restart tailscaled", command)
+        self.assertNotIn("Wants=network-online.target tailscaled.service", command)
         self.assertIn("LUMA_NODE_TAILSCALE_WATCHDOG_PORTS:-4647", command)
-        self.assertIn("tailscale ping --timeout=3s --c 2", command)
         self.assertNotIn("docker info --format", command)
 
     def test_node_agent_install_includes_macos_tailscale_watchdog(self):
@@ -546,7 +546,7 @@ class ProductConfigTests(unittest.TestCase):
         self.assertIn("/opt/homebrew/bin:/usr/local/bin", command)
         self.assertIn("launchctl bootstrap system", command)
         self.assertIn("launchctl kickstart -k system/io.luma.tailscale-watchdog", command)
-        self.assertIn("W5364U7YZB.io.tailscale.ipn.macsys.network-extension", command)
+        self.assertNotIn("killall Tailscale", command)
 
     def test_node_agent_install_command_installs_watchdog_after_agent(self):
         with patch("luma.agent.node_agent_os", return_value="linux"):
@@ -619,14 +619,13 @@ class ProductConfigTests(unittest.TestCase):
         self.assertEqual(tuple(str(part) for part in shim_layout or ()), ("/Users/alice", "/Users/alice/.local/share/luma", "/Users/alice/.local/bin"))
 
     def test_node_watchdog_script_checks_nomad_server_rpc(self):
-        script = _node_tailscale_watchdog_script("linux")
+        script = _node_tailscale_watchdog_script()
 
         self.assertIn("retry_join", script)
         self.assertIn('PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"', script)
         self.assertIn("4647", script)
-        self.assertIn("manager TCP probe failed", script)
-        self.assertIn("manager Tailscale ping failed", script)
-        self.assertIn("systemctl restart tailscaled", script)
+        self.assertIn('-I - node "$peers" "$ports"', script)
+        subprocess.run(["/bin/sh", "-n"], input=script, text=True, check=True)
 
     def test_node_agent_container_stats_parse_nomad_alloc_stats(self):
         allocation_id = "e3e43c17-59ac-1c40-1973-02ef2c05a4d2"
@@ -1489,29 +1488,25 @@ class ProductConfigTests(unittest.TestCase):
         remote.run_result.return_value = Mock(code=0, output="Linux\n")
         remote.sudo.return_value = ""
 
-        result = configure_tailscale_watchdog(
-            remote, peers=["100.64.0.14", "not-a-tailnet-address"]
-        )
+        # Old agents passed the current node list into the installer during upgrades.
+        with patch.dict(os.environ, {"LUMA_TAILSCALE_WATCHDOG_PEERS": "100.64.0.14"}):
+            result = configure_tailscale_watchdog(remote)
 
         self.assertEqual(result, "Tailscale watchdog installed")
         command = remote.sudo.call_args.args[0]
         self.assertIn("luma-tailscale-watchdog.service", command)
         self.assertIn("luma-tailscale-watchdog.timer", command)
-        self.assertIn("tailscale ping --timeout=3s --c 2", command)
-        self.assertIn("port=${LUMA_TAILSCALE_WATCHDOG_PORT:-0}", command)
-        self.assertIn(
-            "LUMA_TAILSCALE_WATCHDOG_PEERS=100.64.0.14", command
-        )
-        self.assertNotIn("not-a-tailnet-address", command)
-        self.assertIn('log "tailnet ping failed: $addr"', command)
-        self.assertIn('if [ "$port" -gt 0 ]', command)
+        self.assertIn("ports=${LUMA_TAILSCALE_WATCHDOG_PORT:-0}", command)
+        self.assertNotIn("100.64.0.14", command)
+        self.assertIn("EnvironmentFile=-/etc/default/luma-tailscale-watchdog", command)
+        self.assertIn('-I - manager "$peers" "$ports"', command)
+        subprocess.run(["/bin/bash", "-n"], input=command, text=True, check=True)
         self.assertIn("control_state=/opt/luma/control/control.json", command)
         self.assertIn("state.get('nodes')", command)
         self.assertIn('300', command)
-        self.assertIn("local_ips=$(tailscale ip", command)
         self.assertNotIn("addr=${addr%%:*}", command)
-        self.assertIn("threshold=${LUMA_TAILSCALE_WATCHDOG_THRESHOLD:-3}", command)
-        self.assertIn("systemctl restart tailscaled", command)
+        self.assertNotIn("systemctl restart tailscaled", command)
+        self.assertNotIn("Wants=network-online.target tailscaled.service", command)
         self.assertIn("systemctl enable --now luma-tailscale-watchdog.timer", command)
 
     def test_new_config_model_reads_nodes_and_provider_dns(self):

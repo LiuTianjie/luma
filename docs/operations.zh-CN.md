@@ -304,7 +304,11 @@ luma update fleet --include-manager          # explicit repair only
 
 在已加入的节点上，`luma update` 刷新 CLI 和节点 agent。agent 版本过旧、不支持批量升级的节点会被报告为跳过；在该节点上执行一次 `luma update` 即可。没有保存 agent 元数据的旧节点，加上 `--control-url https://luma.example.com --token <node-join-token>`。
 
-Manager 和节点都运行一个小的 Tailscale 看门狗，连续探测对端失败后重启 Tailscale，不影响 Docker、Nomad 或应用。
+Manager 和工作节点上的看门狗会区分本机 Tailscale 服务故障、对端离线和网络连通性异常。即使所有对端都不可达，ping 超时、对端离线和 TCP 端口探测失败也不会计入本机恢复次数。
+
+默认连续三轮确认同一个本机故障才会自动恢复。Linux 上，已启用的 `tailscaled` 服务进入 `failed` 状态时，看门狗会尝试启动它。同一进程的 `tailscale status --json` 和 `tailscale ip -4` 两项本机查询持续超时时，看门狗会尝试重启对应的 Linux 服务或已确认运行的 macOS 网络扩展。每次处理前会再核实一次，两次恢复至少间隔 15 分钟。手动停止、需要登录或无法确定原因时不自动处理。
+
+Manager 每轮只探测近期有在线心跳的节点。Control 更新时不再把当时在线的节点写成固定名单。升级会保留 `/etc/default/luma-tailscale-watchdog`。如果旧版本留下的 `LUMA_TAILSCALE_WATCHDOG_PEERS` 已经过时，移除该项即可恢复自动发现。用 `journalctl -u luma-tailscale-watchdog.service` 查看记录。
 
 ## Builder 的安装与重启恢复 {#builder-lifecycle}
 
@@ -314,9 +318,9 @@ Manager 和节点都运行一个小的 Tailscale 看门狗，连续探测对端�
 
 加入节点、agent 更新和独立安装脚本复用 `luma/agent.py` 中的服务定义及节点 Tailscale 看门狗安装逻辑。独立安装脚本只会刷新已有 `agent.json` 的节点，不会把普通 CLI 客户端变成集群节点或构建 Runner。不要在单台机器上另加无源码的启动补丁作为正常安装步骤。
 
-Linux 的 `luma-node-tailscale-watchdog.timer` 在开机约两分钟后开始检查，随后约每分钟检查一次。它从 Nomad 配置读取 Manager 地址，检查 Tailscale 连通性和实际 TCP 端口，默认连续三次失败才重启本机 Tailscale。进程已经启动但控制面仍显示离线时，先检查这一层；SSH 可达和 agent 到 Manager 可达是不同的连接。
+Linux 的 `luma-node-tailscale-watchdog.timer` 在开机约两分钟后开始检查，随后约每分钟检查一次。它从 Nomad 配置读取 Manager 地址，分别记录本机状态查询失败、Tailscale ping 失败和 TCP 端口探测失败。进程已启动但控制面仍显示离线时，可以先查看这些记录。
 
-节点看门狗的 Linux 配置文件是 `/etc/default/luma-node-tailscale-watchdog`，安装和升级保留该文件。可设置 `LUMA_NODE_TAILSCALE_WATCHDOG_THRESHOLD`（默认 `3`）、`LUMA_NODE_TAILSCALE_WATCHDOG_PORTS`（空格分隔，默认 `4647`）和 `LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS`（逗号分隔的 tailnet 地址；留空时读取 Nomad）。下一次定时执行会读取配置。
+工作节点每轮检查都会读取 `/etc/default/luma-node-tailscale-watchdog`，安装和升级会保留该文件。可设置 `LUMA_NODE_TAILSCALE_WATCHDOG_PORTS`（空格分隔，默认 `4647`）和 `LUMA_NODE_TAILSCALE_WATCHDOG_MANAGERS`（逗号分隔的 tailnet 地址，留空时读取 Nomad）。工作节点可用 `LUMA_NODE_TAILSCALE_WATCHDOG_THRESHOLD`、Manager 可用 `LUMA_TAILSCALE_WATCHDOG_THRESHOLD` 设置连续本机故障的判定次数（默认 `3`）。
 
 ```bash
 systemctl is-enabled luma-node-agent.service luma-node-tailscale-watchdog.timer

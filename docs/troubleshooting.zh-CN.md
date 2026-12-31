@@ -232,15 +232,9 @@ nc -vz <server-tailscale-ip> 4647
 nc -vz <server-tailscale-ip> 4648
 ```
 
-如果 `tailscale ping` 正常，但 `4647`（RPC）超时，可能是 Tailscale 看起来在线、实际 tailnet 数据路径已卡住。在无法连接对端 TCP 的一侧重启 Tailscale：
+先在本机运行 `tailscale status`。如果只有一个对端探测失败，检查它是否在线，并从另一台节点对比连通性。如果 ping 正常但 TCP 端口 `4647` 超时，检查目标机器上的 Nomad RPC 监听、网络访问策略和防火墙规则。
 
-```bash
-sudo systemctl restart tailscaled
-# macOS:
-sudo launchctl kickstart -k system/W5364U7YZB.io.tailscale.ipn.macsys.network-extension
-```
-
-Manager 和节点更新会安装执行这些检查的 Tailscale 看门狗，仅在连续失败后重启本地 Tailscale。如果 client 断开超过 `max_client_disconnect` 窗口，Nomad 会在满足 job 区域/节点约束的其他位置重新调度 allocation。
+看门狗日志会用 `peer:` 标记对端报告离线，用 `path:` 标记 ping 失败，用 `tcp:` 标记 ping 成功但端口不通。只有连续确认的 `local:` 本机守护进程故障才会触发自动恢复。升级 Manager 和工作节点后，各自的旧脚本才会被替换。如果 client 断开超过 `max_client_disconnect` 窗口，Nomad 会在满足 job 区域/节点约束的其他位置重新调度 allocation。
 
 ## 尚未登录 {#not-logged-in}
 
